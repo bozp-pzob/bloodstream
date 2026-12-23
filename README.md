@@ -120,6 +120,31 @@ time. They publish a pre-encoded 1080p30 H.264 clip with a one-second GOP.
   (Ubuntu packages `python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-plugins-base
   gstreamer1.0-plugins-good gstreamer1.0-libav`).
 
+## Pipeline library design
+
+The end state is a GStreamer-style pipeline library — elements connected
+by pads, negotiated over caps — but with Blood's guarantees at every
+layer: affine types make pad ownership and frame handoff static (no
+use-after-free or double-free classes of bug), tasks are scoped, and
+the filter kernel is generated code tuned per-architecture.
+
+Phases:
+
+1. **Elements and pads** — `Source` (demux/decode), `Filter` (GPU or
+   native pixel transform), `Sink` (file/output). Typed pads carry
+   frames; the typed arena (`FramePool`) hands AVFrame ownership between
+   elements without copies.
+2. **Caps and negotiation** — formats and dimensions negotiated at link
+   time; a `convert` element (swscale fallback) is auto-inserted when
+   producer and consumer disagree.
+3. **Native Blood kernels** — SIMD pixel transforms in Blood itself,
+   replacing the C filter; the C layer stays only for demux/decode and
+   CUDA upload/download.
+4. **Scheduling** — bounded queues with back-pressure between elements
+   (already proven in soak: four concurrent 1080p feeds, zero drops),
+   per-element latency metrics, and live reconfiguration.
+5. **UI** — a preview window fed by the same sink interface.
+
 ## Limits
 
 Each process reads one stream. Resolution must remain fixed during a
