@@ -122,27 +122,58 @@ time. They publish a pre-encoded 1080p30 H.264 clip with a one-second GOP.
 
 ## Pipeline library design
 
-The end state is a GStreamer-style pipeline library — elements connected
-by pads, negotiated over caps — but with Blood's guarantees at every
-layer: affine types make pad ownership and frame handoff static (no
-use-after-free or double-free classes of bug), tasks are scoped, and
-the filter kernel is generated code tuned per-architecture.
+The end state is a video pipeline library that keeps GStreamer's mental
+model — stages connected edge-to-edge — but moves almost all of its
+machinery from runtime to compile time. GStreamer's elements, pads and
+caps exist to work around what C cannot express: without a type system
+across plugin boundaries it needs runtime caps negotiation, without an
+ownership system it refcounts every buffer, and without scoped tasks it
+needs a state machine and sentinel-based EOS. Blood can express all of
+that directly, so the library is built as typed stage composition
+instead:
+
+1. **Caps as types.** A stage's frame type carries its pixel format and
+   dimensions as type parameters — `Video<NV12, 1920, 1080>` — and a
+   stage composes only when its input type matches the previous stage's
+   output. "Caps negotiation" is a compile error, not a runtime
+   `NOT_NEGOTIATED`. A `Supports<T>` trait picks the kernel for each
+   format; where no native kernel exists, the builder inserts a
+   swscale `convert` stage automatically, so no runtime format branch
+   ever reaches the pixel loop. Each filter kernel monomorphizes per
+   format, dropping the dispatch switch entirely.
+2. **Linear frame ownership.** Frame slots are affine values handed
+   exclusively through bounded channels — the discipline the CLI already
+   uses, now proven by the type system. There are no buffer refcount
+   atomics, no use-after-free or double-free classes of bug, and the
+   decoder never writes a slot until the consumer returns it.
+3. **Stages as scoped tasks.** Every edge is a bounded channel with
+   back-pressure; every stage is a task forked inside one `all { ... }`
+   group. Early stop, latest-mode frame dropping and reconnect become
+   structured cancellation (`race`), and teardown is structural — no
+   state machine, no sentinel values, no manual flush protocol.
+4. **Effects in the signatures.** Stages declare what they can fail
+   with (`fails { DecodeError }`) and what they need (`needs`), so the
+   compiler enumerates failure paths instead of returning flow enums
+   and hoping callers check them.
+5. **DAGs for the rest.** Linear chains do not cover A/V merge at a
+   sink or fan-out to preview and encode. A graph builder gives each
+   edge its type, so a mismatched connection is again a compile error.
+   Users who need pipelines assembled at runtime get a thin dynamic
+   dispatcher over the same monomorphized stages.
 
 Phases:
 
-1. **Elements and pads** — `Source` (demux/decode), `Filter` (GPU or
-   native pixel transform), `Sink` (file/output). Typed pads carry
-   frames; the typed arena (`FramePool`) hands AVFrame ownership between
-   elements without copies.
-2. **Caps and negotiation** — formats and dimensions negotiated at link
-   time; a `convert` element (swscale fallback) is auto-inserted when
-   producer and consumer disagree.
-3. **Native Blood kernels** — SIMD pixel transforms in Blood itself,
-   replacing the C filter; the C layer stays only for demux/decode and
-   CUDA upload/download.
-4. **Scheduling** — bounded queues with back-pressure between elements
-   (already proven in soak: four concurrent 1080p feeds, zero drops),
-   per-element latency metrics, and live reconfiguration.
+1. **Typed stage core** — the `Video<F, W, H>` frame type, bounded
+   channel edges, and a `FramePool` arena that hands AVFrame ownership
+   between stages without copies; the existing decoder becomes the
+   `Source` stage.
+2. **Kernel specialization** — SIMD pixel transforms in Blood itself,
+   monomorphized per format via `Supports<T>`, replacing the C filter;
+   the C layer stays only for demux/decode and CUDA upload/download.
+3. **Conversion and graphs** — the swscale `convert` stage inserted by
+   the builder, and the typed DAG builder covering fan-out and A/V sync.
+4. **Scheduling** — per-stage latency metrics, live reconfiguration,
+   and a small runtime dispatcher for pipelines built from config.
 5. **UI** — a preview window fed by the same sink interface.
 
 ## Limits
