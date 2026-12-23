@@ -1,0 +1,289 @@
+#include "cuda_filter.h"
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/time.h>
+#include <libavutil/hwcontext.h>
+#include <libswscale/swscale.h>
+
+typedef struct {
+    AVFormatContext *input;
+    AVCodecContext *codec;
+    AVFrame *frames[3];
+    CudaFilter *filter;
+    AVFrame *download;
+    AVFrame *gray;
+    atomic_bool cancelled;
+    AVPacket *packet;
+    struct SwsContext *scale;
+    int video, width, height;
+    AVRational time_base;
+    int64_t deadline;
+} Decoder;
+
+static int interrupted(void *opaque) {
+    Decoder *d = opaque;
+    return atomic_load(&d->cancelled) || av_gettime_relative() >= d->deadline;
+}
+
+static int report(const char *stage, int error) {
+    char message[AV_ERROR_MAX_STRING_SIZE];
+    av_strerror(error, message, sizeof message);
+    fprintf(stderr, "%s: %s\n", stage, message);
+    return -1;
+}
+
+void veins_close(Decoder *d) {
+    cuda_filter_free(d->filter);
+    sws_freeContext(d->scale);
+    av_packet_free(&d->packet);
+    av_frame_free(&d->gray);
+    av_frame_free(&d->download);
+    for (int i = 0; i < 3; ++i) av_frame_free(&d->frames[i]);
+    avcodec_free_context(&d->codec);
+    avformat_close_input(&d->input);
+    av_free(d);
+}
+
+// Explicit hardware requests must never silently fall back to CPU decoding.
+static enum AVPixelFormat cuda_format(AVCodecContext *ctx, const enum AVPixelFormat *formats) {
+    (void)ctx;
+    for (; *formats != AV_PIX_FMT_NONE; ++formats)
+        if (*formats == AV_PIX_FMT_CUDA) return *formats;
+    return AV_PIX_FMT_NONE;
+}
+
+static int enable_cuda(AVCodecContext *ctx, const AVCodec *codec) {
+    for (int i = 0; ; ++i) {
+        const AVCodecHWConfig *config = avcodec_get_hw_config(codec, i);
+        if (!config) return AVERROR(ENOSYS);
+        if (config->device_type == AV_HWDEVICE_TYPE_CUDA &&
+            config->pix_fmt == AV_PIX_FMT_CUDA &&
+            (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
+            ctx->get_format = cuda_format;
+            ctx->thread_count = 1;
+            ctx->extra_hw_frames = 3;
+            return av_hwdevice_ctx_create(&ctx->hw_device_ctx, AV_HWDEVICE_TYPE_CUDA,
+                                          NULL, NULL, 0);
+        }
+    }
+}
+
+Decoder *veins_open(const uint8_t *source, size_t len, uint32_t cuda) {
+    if (!len || memchr(source, 0, len)) {
+        report("input", AVERROR(EINVAL));
+        return NULL;
+    }
+    // This CLI owns the process. Suppress libav diagnostics that may echo URLs.
+    av_log_set_level(AV_LOG_QUIET);
+    Decoder *d = av_mallocz(sizeof *d);
+    if (!d) return NULL;
+    int rc = AVERROR(ENOMEM);
+    const char *stage = "allocate decoder";
+    d->input = avformat_alloc_context();
+    atomic_init(&d->cancelled, 0);
+    for (int i = 0; i < 3; ++i) {
+        d->frames[i] = av_frame_alloc();
+        if (!d->frames[i]) goto fail;
+    }
+    d->packet = av_packet_alloc();
+    if (!d->input || !d->packet) goto fail;
+
+    char *url = av_strndup((const char *)source, len);
+    if (!url) goto fail;
+    d->input->interrupt_callback = (AVIOInterruptCB){interrupted, d};
+    d->deadline = av_gettime_relative() + 15000000;
+    AVDictionary *options = NULL;
+    av_dict_set(&options, "rtsp_transport", "tcp", 0);
+    stage = "open input";
+    rc = avformat_open_input(&d->input, url, NULL, &options);
+    av_dict_free(&options);
+    av_free(url);
+    if (rc < 0) goto fail;
+
+    // We consume timestamps directly and do not need a frame rate estimate.
+    int live = !strcmp(d->input->iformat->name, "rtsp");
+    if (live) d->input->fps_probe_size = 0;
+    stage = "probe streams";
+    rc = avformat_find_stream_info(d->input, NULL);
+    if (rc < 0) goto fail;
+    stage = "find video";
+    rc = av_find_best_stream(d->input, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    if (rc < 0) goto fail;
+    d->video = rc;
+    AVCodecParameters *params = d->input->streams[d->video]->codecpar;
+    const AVCodec *codec = avcodec_find_decoder(params->codec_id);
+    if (!codec) {
+        rc = AVERROR_DECODER_NOT_FOUND;
+        goto fail;
+    }
+    stage = "open decoder";
+    d->codec = avcodec_alloc_context3(codec);
+    if (!d->codec) {
+        rc = AVERROR(ENOMEM);
+        goto fail;
+    }
+    rc = avcodec_parameters_to_context(d->codec, params);
+    if (rc < 0) goto fail;
+    d->time_base = d->input->streams[d->video]->time_base;
+    d->codec->pkt_timebase = d->time_base;
+    d->codec->thread_count = 0;
+    // Avoid frame-thread buffering on live streams.
+    if (live)
+        d->codec->thread_type = FF_THREAD_SLICE;
+    if (cuda) {
+        stage = "initialize CUDA decoder";
+        rc = enable_cuda(d->codec, codec);
+        if (rc < 0) goto fail;
+        stage = "open CUDA decoder";
+    }
+    rc = avcodec_open2(d->codec, codec, NULL);
+    if (rc < 0) goto fail;
+    d->width = d->codec->width;
+    d->height = d->codec->height;
+    if (d->width <= 0 || d->height <= 0 ||
+        (int64_t)d->width * d->height > 8192LL * 8192) {
+        stage = "unsupported dimensions";
+        rc = AVERROR(EINVAL);
+        goto fail;
+    }
+    printf("codec=%s width=%d height=%d decoder=%s\n", codec->name, d->width, d->height,
+           cuda ? "cuda" : "cpu");
+    fflush(stdout);
+    return d;
+fail:
+    report(stage, rc);
+    veins_close(d);
+    return NULL;
+}
+
+uint64_t veins_width(Decoder *d) { return d->width; }
+uint64_t veins_height(Decoder *d) { return d->height; }
+
+void veins_cancel(Decoder *d) { atomic_store(&d->cancelled, 1); }
+
+int64_t veins_pts(Decoder *d, uint32_t slot) {
+    if (slot >= 3) return AV_NOPTS_VALUE;
+    int64_t pts = d->frames[slot]->best_effort_timestamp;
+    if (pts == AV_NOPTS_VALUE) return pts;
+    return av_rescale_q(pts, d->time_base, AV_TIME_BASE_Q);
+}
+
+// Only the consumer touches the converter and scratch frame. Keep padding for
+// swscale SIMD writes outside the tightly packed Blood output.
+static AVFrame *gray_plane(Decoder *d, AVFrame *f) {
+    switch (f->format) {
+    case AV_PIX_FMT_YUV420P:
+    case AV_PIX_FMT_YUV422P:
+    case AV_PIX_FMT_YUV444P:
+    case AV_PIX_FMT_NV12:
+    case AV_PIX_FMT_GRAY8:
+        return f;
+    default:
+        break;
+    }
+    if (!d->gray) {
+        d->gray = av_frame_alloc();
+        if (!d->gray) return NULL;
+        d->gray->format = AV_PIX_FMT_GRAY8;
+        d->gray->width = d->width;
+        d->gray->height = d->height;
+        if (av_frame_get_buffer(d->gray, 32) < 0) return NULL;
+    }
+    d->scale = sws_getCachedContext(d->scale, f->width, f->height, f->format,
+        f->width, f->height, AV_PIX_FMT_GRAY8, SWS_BILINEAR, NULL, NULL, NULL);
+    if (!d->scale) return NULL;
+    int rows = sws_scale(d->scale, (const uint8_t *const *)f->data, f->linesize,
+                         0, f->height, d->gray->data, d->gray->linesize);
+    return rows == f->height ? d->gray : NULL;
+}
+
+int32_t veins_device_filter(Decoder *d, uint32_t slot) {
+    if (slot >= 3) return -1;
+    return cuda_filter_run(&d->filter, d->frames[slot]);
+}
+
+int32_t veins_snapshot(Decoder *d, uint8_t *dst, size_t size) {
+    return cuda_filter_snapshot(d->filter, dst, size);
+}
+
+typedef void (*Filter)(const uint8_t *, size_t, uint64_t, uint64_t, uint8_t *, size_t);
+
+// The callback borrows the plane only while this slot belongs to the consumer.
+int32_t veins_render(Decoder *d, uint32_t slot, Filter filter, uint8_t *dst, size_t length) {
+    if (slot >= 3 || length != (size_t)d->width * d->height)
+        return report("invalid render target", AVERROR(EINVAL));
+    AVFrame *source = d->frames[slot];
+    // Transfer only frames actually requested by the consumer. A discarded
+    // slot or a decode-only run never needs a host copy.
+    if (source->format == AV_PIX_FMT_CUDA) {
+        if (!d->download) d->download = av_frame_alloc();
+        if (!d->download) return report("allocate download frame", AVERROR(ENOMEM));
+        if (d->download->format != ((AVHWFramesContext *)source->hw_frames_ctx->data)->sw_format)
+            av_frame_unref(d->download);
+        int rc = av_hwframe_transfer_data(d->download, source, 0);
+        if (rc < 0) return report("download CUDA frame", rc);
+        source = d->download;
+    }
+    AVFrame *f = gray_plane(d, source);
+    if (!f) return report("convert frame", AVERROR_INVALIDDATA);
+    ptrdiff_t stride = f->linesize[0];
+    if (stride < 0) {
+        for (int y = 0; y < f->height; ++y)
+            filter(f->data[0] + y * stride, f->width, f->width, f->width,
+                   dst + (size_t)y * f->width, f->width);
+    } else {
+        size_t span = (size_t)(f->height - 1) * stride + f->width;
+        filter(f->data[0], span, f->width, stride, dst, length);
+    }
+    return 0;
+}
+
+// Only the producer uses the demuxer, packet and codec. Slot ownership is
+// transferred via Blood channels. A slot is reused only after processing.
+int32_t veins_next(Decoder *d, uint32_t slot) {
+    if (slot >= 3) return report("invalid slot", AVERROR(EINVAL));
+    AVFrame *frame = d->frames[slot];
+    d->deadline = av_gettime_relative() + 10000000;
+    for (;;) {
+        int rc = avcodec_receive_frame(d->codec, frame);
+        if (rc == 0) {
+            if (d->codec->hw_device_ctx && frame->format != AV_PIX_FMT_CUDA)
+                return report("CUDA decoding unavailable", AVERROR(ENOSYS));
+            if (frame->width != d->width || frame->height != d->height)
+                return report("frame size changed", AVERROR(EINVAL));
+            return 1;
+        }
+        if (rc == AVERROR_EOF) return 0;
+        if (rc != AVERROR(EAGAIN)) return report("receive frame", rc);
+
+        // The decoder requested input. At demux EOF send a null packet once
+        // so reordered frames are returned by subsequent receive calls.
+        for (;;) {
+            if (atomic_load(&d->cancelled)) return -1;
+            if (interrupted(d)) {
+                report("read timeout", AVERROR(ETIMEDOUT));
+                return -2;
+            }
+            rc = av_read_frame(d->input, d->packet);
+            if (rc == AVERROR_EOF) {
+                rc = avcodec_send_packet(d->codec, NULL);
+                break;
+            }
+            if (rc < 0) {
+                if (atomic_load(&d->cancelled)) return -1;
+                report("read packet", rc);
+                return -2;
+            }
+            if (d->packet->stream_index == d->video) {
+                rc = avcodec_send_packet(d->codec, d->packet);
+                av_packet_unref(d->packet);
+                break;
+            }
+            av_packet_unref(d->packet);
+        }
+        if (rc < 0) return report("send packet", rc);
+    }
+}

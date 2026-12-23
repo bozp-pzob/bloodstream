@@ -1,0 +1,14 @@
+Package {
+    name: "veins"
+    version: "0.1.0"
+    entry: "veins.main"
+    ffi: Ffi {
+        symbols: ["veins_*"]
+        common: Link {
+            c_sources: ["decoder.c", "cuda_filter.c"]
+            include_dirs: [".deps/include"]
+            lib_dirs: [".deps/lib"]
+            libs: ["avformat", "avcodec", "avutil", "swscale", "dl"]
+        }
+    }
+}

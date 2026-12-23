@@ -1,0 +1,343 @@
+"""Deterministic file checks and optional loopback and throughput runs."""
+import os
+import re
+import resource
+import select
+import statistics
+import subprocess as sp
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+
+FFMPEG = ["ffmpeg", "-nostdin", "-loglevel", "error"]
+SOURCE = ["-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30"]
+ENCODER = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "30"]
+
+
+def run(source, limit, output=None, *, flags=(), timeout=60):
+    cmd = ["./veins", *flags, source, str(limit)]
+    if output:
+        cmd.append(output)
+    log = sp.check_output(cmd, text=True, timeout=timeout)
+    print(log, end="")
+    return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", log)}
+
+
+def file_test(tmp):
+    clip = tmp / "clip.mp4"
+    output = tmp / "last.pgm"
+    # Padded rows, non-SIMD tail, interleaved audio and delayed video frames.
+    sp.run(FFMPEG + ["-f", "lavfi", "-i", "testsrc2=s=322x182:r=30",
+                     "-f", "lavfi", "-i", "sine", "-t", "1", "-c:v", "libx264",
+                     "-bf", "3", "-c:a", "aac", clip], check=True)
+    ref = sp.check_output(FFMPEG + ["-i", clip, "-vf", "extractplanes=y,negate",
+                                    "-f", "rawvideo", "-"])
+    size = 322 * 182
+    assert len(ref) == 30 * size
+    for limit in (7, 40):
+        metrics = run(clip, limit, output)
+        n = min(limit, 30)
+        assert metrics["frames"] == n
+        assert output.read_bytes() == b"P5\n322 182\n255\n" + ref[(n-1)*size:n*size]
+
+    latest = run(clip, 40, output, flags=["--latest"])
+    assert latest["decoded"] == latest["frames"] + latest["dropped"] == 30
+    assert output.read_bytes() == b"P5\n322 182\n255\n" + ref[-size:]
+
+    # Packed RGB exercises the swscale fallback.
+    rgb = tmp / "rgb.bmp"
+    sp.run(FFMPEG + ["-f", "lavfi", "-i", "color=white:s=64x48",
+                     "-frames:v", "1", rgb], check=True)
+    assert run(rgb, 1, output)["frames"] == 1
+    assert output.read_bytes() == b"P5\n64 48\n255\n" + bytes(64 * 48)
+
+    decode = sp.check_output(["./veins", "--decode-only", clip, "40"], text=True, timeout=5)
+    assert "frames=30 " in decode and "transform_ns_per_frame=0" in decode
+
+    # Force a producer error while the consumer is waiting for more frames.
+    changed = tmp / "resize.h264"
+    with changed.open("wb") as stream:
+        for dims in ("320x180", "160x90"):
+            sp.run(FFMPEG + ["-f", "lavfi", "-i", f"testsrc2=s={dims}:r=30",
+                             "-c:v", "libx264", "-tune", "zerolatency",
+                             "-frames:v", "15", "-f", "h264", "-"], stdout=stream, check=True)
+    failed = sp.run(["./veins", changed, "40"], capture_output=True, timeout=5)
+    assert failed.returncode == 1 and b"frame size changed" in failed.stderr, failed
+    assert b"frames=" not in failed.stdout
+
+    # Closing the consumer must wake a producer waiting for a free slot.
+    with open("/dev/full", "wb") as full:
+        failed = sp.run(["./veins", clip, "40"], stdout=full, stderr=sp.PIPE, timeout=5)
+        assert failed.returncode == 1 and b"trap" not in failed.stderr, failed
+
+    for args in ([], [tmp / "missing"], [clip, "0"], [clip, "1", clip],
+                 ["--decode-only"], ["--decode-only", clip, "1", output],
+                 ["--reconnect", "0", clip], ["--reconnect", "1", clip],
+                 ["--reconnect", "101", clip], ["--unknown", clip], ["--host-filter", clip],
+                 ["--cuda", "--host-filter", "--decode-only", clip]):
+        result = sp.run(["./veins", *args], capture_output=True, timeout=5)
+        assert result.returncode == 1 and b"trap" not in result.stderr, result
+
+
+@contextmanager
+def background(command, tmp):
+    proc = sp.Popen(command, cwd=tmp)
+    try:
+        time.sleep(0.6)
+        if proc.poll() is not None:
+            raise RuntimeError(f"{command[0]} exited during startup")
+        yield
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except sp.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+@contextmanager
+def live_server(tmp):
+    url = "rtsp://127.0.0.1:18554/test"
+    config = tmp / "local.yml"
+    config.write_text("""logLevel: warn
+rtspAddress: 127.0.0.1:18554
+rtspTransports: [tcp]
+rtmp: false
+hls: false
+webrtc: false
+srt: false
+moq: false
+paths:
+  all_others:
+""")
+    # Encode once so the publisher does not compete with the readers for CPU.
+    clip = tmp / "source.mp4"
+    sp.run(FFMPEG + SOURCE + ENCODER + ["-frames:v", "150", clip], check=True)
+    with background(["mediamtx", config], tmp):
+        yield url, clip
+
+
+def publisher(clip, url):
+    return background(FFMPEG + ["-re", "-stream_loop", "-1", "-i", clip, "-c", "copy",
+                                "-f", "rtsp", "-rtsp_transport", "tcp", url], clip.parent)
+
+
+@contextmanager
+def live_source(tmp):
+    with live_server(tmp) as (url, clip), publisher(clip, url):
+        yield url
+
+
+def rtsp(tmp):
+    with live_source(tmp) as url:
+        output = tmp / "live.pgm"
+        metrics = run(url, 150, output)
+        assert metrics["frames"] == 150
+        assert output.stat().st_size == len(b"P5\n1920 1080\n255\n") + 1920 * 1080
+
+
+def reconnect(tmp):
+    with live_server(tmp) as (url, clip), ExitStack() as stack:
+        output = tmp / "reconnected.pgm"
+        with publisher(clip, url):
+            proc = stack.enter_context(sp.Popen(
+                ["./veins", "--reconnect", "6", url, "90", output],
+                stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0))
+            stack.callback(proc.kill)
+            # Stop only after the first connection has delivered frames.
+            before = b""
+            deadline = time.monotonic() + 10
+            while b"frame=30 " not in before:
+                assert select.select([proc.stdout], [], [], max(0, deadline - time.monotonic()))[0]
+                part = proc.stdout.read(4096)
+                assert part, before
+                before += part
+        time.sleep(0.8)
+        with publisher(clip, url):
+            after, errors = proc.communicate(timeout=25)
+        log = before + after
+        print(log.decode(), errors.decode())
+        assert proc.returncode == 0 and log.count(b"codec=h264") >= 2
+        assert re.search(rb"frames=90 decoded=90 dropped=0 retries=[1-6] ", log)
+        assert output.read_bytes().startswith(b"P5\n1920 1080\n255\n")
+        failed = sp.run(["./veins", "--reconnect", "2", url + "-absent", "1"],
+                        capture_output=True, timeout=10)
+        assert failed.returncode == 1 and failed.stderr.count(b"reconnect=") == 2
+        assert b"retry budget exhausted" in failed.stderr
+
+
+def soak(tmp):
+    seconds = int(os.environ.get("SECONDS_PER_STREAM", "60"))
+    assert seconds >= 1
+    frames = seconds * 30
+    flags = ["--cuda"] if os.environ.get("CUDA") == "1" else []
+    with live_server(tmp) as (base, clip), ExitStack() as stack:
+        urls = [f"{base}{i}" for i in range(4)]
+        clips = [clip]
+        for i, filt in enumerate(("hflip", "vflip", "hflip,vflip")):
+            path = tmp / f"source{i}.mp4"
+            sp.run(FFMPEG + ["-i", clip, "-vf", filt] + ENCODER + [path], check=True)
+            clips.append(path)
+        for source, url in zip(clips, urls):
+            stack.enter_context(publisher(source, url))
+
+        def reader(i):
+            output = tmp / f"cam{i}.pgm"
+            cmd = ["./veins", *flags, urls[i], str(frames), output]
+            log = sp.check_output(cmd, text=True, timeout=seconds + 30)
+            assert f"frames={frames} decoded={frames} dropped=0 retries=0 " in log, log
+            if flags:
+                assert f"gpu_frames={frames} downloads=1 " in log, log
+            assert output.stat().st_size == 1920 * 1080 + len(b"P5\n1920 1080\n255\n")
+            print(f"camera={i} {log.splitlines()[-1]}", flush=True)
+
+        with ThreadPoolExecutor(4) as pool:
+            start = time.perf_counter()
+            list(pool.map(reader, range(4)))
+            print(f"frames_total={4 * frames} wall_s={time.perf_counter() - start:.2f}")
+
+
+def cuda(tmp):
+    clip = tmp / "cuda.mp4"
+    sp.run(FFMPEG + SOURCE + ENCODER + ["-frames:v", "90", clip], check=True)
+    cpu = tmp / "cpu.pgm"
+    gpu = tmp / "gpu.pgm"
+    run(clip, 90, cpu)
+    for options, gpu_frames, downloads in ((["--cuda"], 90, 1),
+                                           (["--cuda", "--host-filter"], 0, 90)):
+        stats = run(clip, 90, gpu, flags=options)
+        assert stats["frames"] == 90 and stats["gpu_frames"] == gpu_frames
+        assert stats["downloads"] == downloads and gpu.read_bytes() == cpu.read_bytes()
+    filtered = run(clip, 90, flags=["--cuda"])
+    assert filtered["gpu_frames"] == 90 and filtered["downloads"] == 0
+    decoded = run(clip, 90, flags=["--cuda", "--decode-only"])
+    assert decoded["frames"] == 90 and decoded["transform_ns_per_frame"] == 0
+    assert decoded["gpu_frames"] == decoded["downloads"] == 0
+
+    # Both dimensions extend past a whole number of 32x8 thread blocks.
+    padded = tmp / "padded.mp4"
+    sp.run(FFMPEG + ["-f", "lavfi", "-i", "testsrc2=size=322x182:rate=30",
+                     "-c:v", "libx264", "-bf", "3", "-frames:v", "30", padded], check=True)
+    for limit in (7, 40):
+        run(padded, limit, cpu)
+        stats = run(padded, limit, gpu, flags=["--cuda", "--latest"])
+        assert stats["gpu_frames"] == stats["frames"] and stats["downloads"] == 1
+        assert stats["decoded"] == min(30, limit)
+        assert gpu.read_bytes() == cpu.read_bytes()
+    hidden = sp.run(["./veins", "--cuda", clip, "1"], capture_output=True, timeout=10,
+                    env={**os.environ, "CUDA_VISIBLE_DEVICES": "-1"})
+    assert hidden.returncode == 1 and b"CUDA" in hidden.stderr, hidden
+
+
+def latency(tmp):
+    # Start both builds against the same GOP so keyframe wait is comparable.
+    baseline = os.environ["BASELINE"]
+    samples = {"baseline": [], "current": []}
+    with live_source(tmp) as url, ThreadPoolExecutor(2) as pool:
+        def first_frame(binary):
+            log = sp.check_output([binary, url, "1"], text=True, timeout=30)
+            return int(re.search(r"first_frame_us=(\d+)", log).group(1)) / 1000
+
+        for trial in range(6):
+            pair = [("baseline", baseline), ("current", "./veins")]
+            if trial % 2:
+                pair.reverse()
+            results = pool.map(first_frame, [binary for _, binary in pair])
+            for (name, _), ms in zip(pair, results):
+                samples[name].append(ms)
+                print(f"trial={trial + 1} build={name} first_frame_ms={ms:.1f}")
+    for name, times in samples.items():
+        print(f"build={name} median_first_frame_ms={statistics.median(times):.1f}")
+
+
+def child_cpu():
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
+
+
+def multi(tmp):
+    readers, frames = 4, 120
+    with live_source(tmp) as url, ThreadPoolExecutor(readers) as pool:
+        commands = {
+            "veins": ["./veins", "--decode-only", url, str(frames)],
+            "ffmpeg": FFMPEG + ["-rtsp_transport", "tcp", "-thread_type", "slice",
+                                "-i", url, "-frames:v", str(frames), "-vsync", "0",
+                                "-progress", "pipe:1", "-f", "null", "-"],
+            "gstreamer": [sys.executable, "tests/gst_decode.py", url, str(frames)],
+        }
+
+        def read(cmd):
+            log = sp.check_output(cmd, text=True, timeout=30)
+            counts = re.findall(r"^frames?=(\d+)(?: |$)", log, re.MULTILINE)
+            assert counts and int(counts[-1]) == frames, log
+
+        # The publisher and server stay alive across groups. RUSAGE_CHILDREN
+        # includes only reaped clients during each measurement.
+        samples = {name: [] for name in commands}
+        order = list(commands)
+        for trial in range(3):
+            for name in order:
+                cpu = child_cpu()
+                start = time.perf_counter()
+                list(pool.map(read, [commands[name]] * readers))
+                elapsed = time.perf_counter() - start
+                ms = (child_cpu() - cpu) * 1000 / (frames * readers)
+                samples[name].append(ms)
+                print(f"trial={trial + 1} tool={name} readers={readers} frames_each={frames} "
+                      f"wall_s={elapsed:.3f} cpu_ms_per_frame={ms:.3f}", flush=True)
+            order = order[1:] + order[:1]
+        for name, times in samples.items():
+            print(f"tool={name} median_cpu_ms_per_frame={statistics.median(times):.3f}")
+
+
+def bench(tmp):
+    clip = tmp / "bench.mp4"
+    sp.run(FFMPEG + SOURCE + ENCODER + ["-frames:v", "300", clip], check=True)
+    commands = {
+        "veins": ["./veins", clip, "300"],
+        "ffmpeg": FFMPEG + ["-i", clip, "-vf", "extractplanes=y,negate",
+                            "-frames:v", "300", "-progress", "pipe:1", "-f", "null", "-"],
+    }
+    cuda_bench = os.environ.get("CUDA") == "1"
+    if cuda_bench:
+        commands = {
+            "device": ["./veins", "--cuda", clip, "300"],
+            "host": ["./veins", "--cuda", "--host-filter", clip, "300"],
+        }
+    transforms = {name: [] for name in commands}
+    samples = {name: [] for name in commands}
+    # Warm both paths, then alternate order to reduce bias from CPU temperature.
+    for trial in range(7):
+        order = list(commands)
+        if trial % 2:
+            order.reverse()
+        for name in order:
+            start = time.perf_counter()
+            log = sp.check_output(commands[name], text=True, timeout=60)
+            elapsed = time.perf_counter() - start
+            marker = "frame=300\n" if name == "ffmpeg" else "frames=300 "
+            assert marker in log, log
+            if cuda_bench:
+                metrics = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", log)}
+                assert metrics["downloads"] == (300 if name == "host" else 0), log
+                assert metrics["gpu_frames"] == (300 if name == "device" else 0), log
+                if trial:
+                    transforms[name].append(metrics["transform_ns_per_frame"] / 1000)
+            if trial:
+                samples[name].append(300 / elapsed)
+                print(f"trial={trial} tool={name} wall_fps={300 / elapsed:.1f}")
+    for name, rates in samples.items():
+        print(f"tool={name} median_wall_fps={statistics.median(rates):.1f}")
+        if cuda_bench:
+            print(f"tool={name} median_transform_us={statistics.median(transforms[name]):.1f}")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        tests = {"file": file_test, "rtsp": rtsp, "bench": bench, "multi": multi, "latency": latency}
+        tests.update(cuda=cuda, reconnect=reconnect, soak=soak)
+        tests[sys.argv[1]](Path(directory))
