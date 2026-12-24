@@ -104,6 +104,25 @@ def file_test(tmp):
     assert cfg_out.read_bytes() == header + dark_ref
     assert cfg_tee.read_bytes() == b"P6\n322 182\n255\n" + b"".join(bytes([255 - b, 255 - b, 255 - b]) for b in dark_ref)
 
+    # FakeSink (--sink fake / --fakesink): full filter pipeline, zero disk I/O.
+    fake_stats = run(clip, 30, flags=["--fakesink"])
+    assert fake_stats["frames"] == 30 and fake_stats["sink_frames"] == 30
+    assert fake_stats["sink_bytes"] == 30 * size and fake_stats["transform_ns_per_frame"] > 0
+
+    # PreviewSink (--sink preview:16x6): live ANSI truecolor half-block preview.
+    preview_log = sp.check_output(
+        ["./veins", "--sink", "preview:16x6", "--metrics", str(clip), "7"],
+        text=True, timeout=15)
+    assert "\x1b[38;2;" in preview_log and "\u2580" in preview_log, preview_log
+    assert "veins preview frame=7 size=322x182" in preview_log, preview_log
+    assert "sink=preview sink_frames=7 " in preview_log and "stage=sink count=7 " in preview_log, preview_log
+
+    # Explicit FileSink (--sink file:PATH).
+    file_sink_out = tmp / "sink_file.pgm"
+    file_sink_stats = run(clip, 7, flags=["--sink", f"file:{file_sink_out}"])
+    assert file_sink_stats["frames"] == 7
+    assert file_sink_out.read_bytes() == header + ref[(7 - 1) * size:7 * size]
+
     # Packed RGB exercises the swscale fallback.
     rgb = tmp / "rgb.bmp"
     sp.run(FFMPEG + ["-f", "lavfi", "-i", "color=white:s=64x48",
@@ -142,7 +161,12 @@ def file_test(tmp):
                  ["--tee", f"copy={tmp / 't.pgm'}", "--decode-only", clip],
                  ["--reconfig"], ["--reconfig", "0=invert", clip],
                  ["--reconfig", "5=invert", "--decode-only", clip],
-                 ["--config"], ["--config", tmp / "missing.json"]):
+                 ["--config"], ["--config", tmp / "missing.json"],
+                 ["--sink"], ["--sink", "bogus", clip],
+                 ["--fakesink", clip, "1", output],
+                 ["--fakesink", "--decode-only", clip],
+                 ["--rtsp-sink", "http://bad", clip],
+                 ["--sink", f"file:{output}", clip, "1", output]):
         result = sp.run(["./veins", *args], capture_output=True, timeout=5)
         assert result.returncode == 1 and b"trap" not in result.stderr, result
 
@@ -203,6 +227,50 @@ def rtsp(tmp):
         metrics = run(url, 150, output)
         assert metrics["frames"] == 150
         assert output.stat().st_size == len(b"P5\n1920 1080\n255\n") + 1920 * 1080
+
+
+def rtspsink(tmp):
+    with live_source(tmp) as src_url:
+        pub_url = "rtsp://127.0.0.1:18554/published"
+        pub = sp.Popen(
+            ["./veins", "--filter", "invert", "--metrics", "--sink", pub_url, src_url, "150"],
+            stdout=sp.PIPE, stderr=sp.PIPE, text=True)
+        try:
+            # Wait for the relay publisher to connect and emit its first frame.
+            deadline = time.monotonic() + 10
+            ready = False
+            pub_head = ""
+            while time.monotonic() < deadline:
+                if pub.poll() is not None:
+                    raise RuntimeError(f"publisher exited early: {pub.stderr.read()}")
+                if select.select([pub.stdout], [], [], 0.2)[0]:
+                    line = pub.stdout.readline()
+                    pub_head += line
+                    if "frame=1 " in line:
+                        ready = True
+                        break
+            assert ready, pub_head
+            time.sleep(0.5)
+            relayed = tmp / "relayed.pgm"
+            reader_stats = run(pub_url, 45, relayed, timeout=20)
+            assert reader_stats["frames"] == 45
+            assert relayed.stat().st_size == len(b"P5\n1920 1080\n255\n") + 1920 * 1080
+            pub_tail, pub_err = pub.communicate(timeout=25)
+            pub_log = pub_head + pub_tail
+            print(pub_log, end="")
+            assert pub.returncode == 0, pub_err
+            assert "frames=150 " in pub_log and "sink=rtsp sink_frames=150 " in pub_log, pub_log
+            assert "stage=sink count=150 " in pub_log, pub_log
+        finally:
+            if pub.poll() is None:
+                pub.kill()
+                pub.wait()
+
+        # Publishing to a closed port must fail cleanly without trapping.
+        bad = sp.run(
+            ["./veins", "--sink", "rtsp://127.0.0.1:18559/unreachable", src_url, "5"],
+            capture_output=True, timeout=15)
+        assert bad.returncode == 1 and b"trap" not in bad.stderr, bad
 
 
 def reconnect(tmp):
@@ -305,6 +373,11 @@ def cuda(tmp):
     reconf = run(padded, 7, gpu, flags=["--cuda", "--reconfig", "5=threshold:128"])
     assert reconf["frames"] == 7 and reconf["gpu_frames"] == 4 and reconf["downloads"] == 3
     assert reconf["reconfigs"] == 1 and gpu.read_bytes() == cpu.read_bytes()
+
+    # Zero-copy GPU FakeSink: runs CUDA invert and discards with zero downloads.
+    gpu_fake = run(clip, 90, flags=["--cuda", "--fakesink"])
+    assert gpu_fake["frames"] == 90 and gpu_fake["gpu_frames"] == 90
+    assert gpu_fake["downloads"] == 0 and gpu_fake["sink_frames"] == 90
 
     hidden = sp.run(["./veins", "--cuda", clip, "1"], capture_output=True, timeout=10,
                     env={**os.environ, "CUDA_VISIBLE_DEVICES": "-1"})
@@ -417,5 +490,5 @@ def bench(tmp):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         tests = {"file": file_test, "rtsp": rtsp, "bench": bench, "multi": multi, "latency": latency}
-        tests.update(cuda=cuda, reconnect=reconnect, soak=soak)
+        tests.update(cuda=cuda, reconnect=reconnect, soak=soak, rtspsink=rtspsink)
         tests[sys.argv[1]](Path(directory))

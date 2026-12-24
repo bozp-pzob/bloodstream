@@ -5,7 +5,7 @@ Package {
     ffi: Ffi {
         symbols: ["veins_*"]
         common: Link {
-            c_sources: ["decoder.c", "cuda_filter.c"]
+            c_sources: ["decoder.c", "cuda_filter.c", "rtsp_sink.c"]
             include_dirs: [".deps/include"]
             lib_dirs: [".deps/lib"]
             libs: ["avformat", "avcodec", "avutil", "swscale", "dl"]

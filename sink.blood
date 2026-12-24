@@ -1,0 +1,250 @@
+namespace veins
+
+// C-ABI bridge for live H.264/RTSP publishing (rtsp_sink.c).
+shareable extern service RtspOut {
+    fn open(url: [u8], width: u64, height: u64, fps: u32) -> Option<std.ffi.MutPtr<u8>> = "veins_rtsp_open";
+    fn push(ctx: std.ffi.MutPtr<u8>, data: [u8], width: u64, height: u64, stride: u64, pts_us: i64) -> i32 = "veins_rtsp_push";
+    fn close(ctx: std.ffi.MutPtr<u8>) -> i32 = "veins_rtsp_close";
+}
+
+/// Sink selection parsed from `--sink SPEC` or JSON config `"sink": "..."`.
+@derive(Eq)
+pub enum SinkKind {
+    /// Default CLI mode: optionally save the final frame to a file path.
+    Default
+    /// Discard every processed frame with zero disk or network I/O (like GStreamer `fakesink`).
+    Fake
+    /// Save final frame to a `.pgm` (Gray8) or `.ppm` (RGBA) file.
+    File { path: str }
+    /// Encode processed frames as H.264 and publish live over RTSP/TCP (like `rtspclientsink`).
+    Rtsp { url: str }
+    /// Live ANSI truecolor half-block terminal preview (`cols` x `rows` character cells).
+    Preview { cols: u64, rows: u64 }
+}
+
+priv fn parse_preview_dims(spec: str) -> (u64, u64) fails { StreamError } {
+    let x = try { spec.find("x")? } catch {
+        NotFound { .. } => fail StreamError {}
+    }
+    let cols = std.num.parse_u64(spec[0..x]) ?? 0u64
+    let rows = std.num.parse_u64(spec[x + 1..]) ?? 0u64
+    if cols < 4 || cols > 240 || rows < 2 || rows > 120 { fail StreamError {} }
+    (cols, rows)
+}
+
+pub fn parse_sink_spec(spec: str) -> SinkKind fails { StreamError } {
+    if spec == "fake" || spec == "null" { return .Fake }
+    if spec == "preview" { return .Preview { cols: 64, rows: 18 } }
+    if spec.starts_with("preview:") {
+        let (cols, rows) = parse_preview_dims(spec[8..])?
+        return .Preview { cols, rows }
+    }
+    if spec.starts_with("rtsp://") || spec.starts_with("rtsps://") {
+        return .Rtsp { url: spec.clone() }
+    }
+    if spec.starts_with("file:") {
+        let path = spec[5..].clone()
+        if path.is_empty() { fail StreamError {} }
+        return .File { path }
+    }
+    fail StreamError {}
+}
+
+pub fn sink_kind_name(kind: SinkKind) -> str {
+    match kind {
+        .Default => "default",
+        .Fake => "fake",
+        .File { .. } => "file",
+        .Rtsp { .. } => "rtsp",
+        .Preview { .. } => "preview",
+    }
+}
+
+/// Statistics produced by a sink stage (`FakeSink`, `RtspSink`, or `PreviewSink`).
+@derive(Copy, Eq)
+pub struct SinkStats {
+    pub frames: u64
+    pub bytes: u64
+}
+
+/// Null/fake sink: consumes processed frames, accounts for frame/byte counts,
+/// and discards pixels with zero disk or network I/O.
+@derive(Copy)
+pub struct FakeSink {
+    pub frames: u64
+    pub bytes: u64
+}
+
+pub fn FakeSink.new() -> FakeSink {
+    FakeSink { frames: 0, bytes: 0 }
+}
+
+pub fn FakeSink.push<F: Pix>(mut s: FakeSink, frame: Video<F>) {
+    s.frames += 1
+    s.bytes += frame.data.len()
+}
+
+pub fn FakeSink.stats(s: FakeSink) -> SinkStats {
+    SinkStats { frames: s.frames, bytes: s.bytes }
+}
+
+/// Renders a `Video<Gray8>` frame into a reusable `Bytes` buffer using ANSI
+/// 24-bit truecolor upper half-block (`▀`) cells (2 vertical pixels per row)
+/// plus a live status line. Zero per-frame allocation once `out` is warmed.
+pub fn render_preview_into(frame: Video<Gray8>, cols: u64, rows: u64, number: u64, mut out: std.bytes.Bytes) {
+    out.clear()
+    let px_h = rows * 2
+    out.push_str("\x1b[H")
+    for r in 0u64..rows {
+        let y_top = (r * 2) * frame.height / px_h
+        let y_bot = (r * 2 + 1) * frame.height / px_h
+        let top_row = y_top * frame.stride
+        let bot_row = y_bot * frame.stride
+        for c in 0u64..cols {
+            let x = c * frame.width / cols
+            let top = frame.data[top_row + x].to_u64()
+            let bot = frame.data[bot_row + x].to_u64()
+            out.push_str("\x1b[38;2;")
+            out.push_u64(top)
+            out.push_byte(';')
+            out.push_u64(top)
+            out.push_byte(';')
+            out.push_u64(top)
+            out.push_str(";48;2;")
+            out.push_u64(bot)
+            out.push_byte(';')
+            out.push_u64(bot)
+            out.push_byte(';')
+            out.push_u64(bot)
+            out.push_str("m\u{2580}")
+        }
+        out.push_str("\x1b[0m\n")
+    }
+    out.push_str("veins preview frame=")
+    out.push_u64(number)
+    out.push_str(" size=")
+    out.push_u64(frame.width)
+    out.push_byte('x')
+    out.push_u64(frame.height)
+    out.push_str(" pts_us=")
+    if frame.pts_us == PTS_UNKNOWN {
+        out.push_str("unknown")
+    } else {
+        out.push_i64(frame.pts_us)
+    }
+    out.push_str("\x1b[K\n")
+}
+
+/// Concurrent RTSP publishing sink stage driven by a bounded `FrameEdge<Gray8>`.
+/// Encodes each incoming `Video<Gray8>` frame to H.264 and streams it over
+/// RTSP/TCP while recycling buffers back upstream.
+pub fn run_rtsp_sink(
+    url: str,
+    width: u64,
+    height: u64,
+    metrics_enabled: bool,
+    ready: std.sync.Channel<Video<Gray8>>,
+    free: std.sync.Channel<Video<Gray8>>,
+) -> (SinkStats, StageMetrics) needs { RtspOut, std.sys.Clock } fails { StreamError } {
+    defer FrameEdge.close_all(ready, free)
+    let .Some(ctx) = RtspOut.open(url, width, height, 30) else { fail StreamError {} }
+    let metrics = StageMetrics.new(metrics_enabled, 4096)
+    let frames = 0u64
+    let bytes = 0u64
+    let failed = false
+    loop {
+        let .Some(frame) = FrameEdge.recv(ready) else { break }
+        let before = if metrics_enabled { std.sys.Clock.now() } else { 0u64 }
+        let rc = RtspOut.push(ctx, frame.data, frame.width, frame.height, frame.stride, frame.pts_us)
+        let flen = frame.data.len()
+        FrameEdge.recycle(free, move frame)
+        if rc < 0 {
+            failed = true
+            break
+        }
+        if metrics_enabled {
+            metrics.record(std.sys.Clock.now() - before)
+        }
+        frames += 1
+        bytes += flen
+    }
+    let close_rc = RtspOut.close(ctx)
+    if failed || close_rc < 0 { fail StreamError {} }
+    (SinkStats { frames, bytes }, metrics)
+}
+
+/// Concurrent live preview sink stage driven by a bounded `FrameEdge<Gray8>`.
+pub fn run_preview_sink(
+    cols: u64,
+    rows: u64,
+    metrics_enabled: bool,
+    ready: std.sync.Channel<Video<Gray8>>,
+    free: std.sync.Channel<Video<Gray8>>,
+) -> (SinkStats, StageMetrics) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    defer FrameEdge.close_all(ready, free)
+    let metrics = StageMetrics.new(metrics_enabled, 4096)
+    let buf = std.bytes.Bytes.with_capacity(cols * rows * 40 + 128)
+    let frames = 0u64
+    let bytes = 0u64
+    loop {
+        let .Some(frame) = FrameEdge.recv(ready) else { break }
+        let before = if metrics_enabled { std.sys.Clock.now() } else { 0u64 }
+        frames += 1
+        bytes += frame.data.len()
+        render_preview_into(frame, cols, rows, frames, mut buf)
+        FrameEdge.recycle(free, move frame)
+        std.sys.Stdio.write_out(buf.view_of())?
+        if metrics_enabled {
+            metrics.record(std.sys.Clock.now() - before)
+        }
+    }
+    (SinkStats { frames, bytes }, metrics)
+}
+
+test "sink spec parses fake, preview, rtsp, and file sinks" {
+    assert parse_sink_spec("fake")? == .Fake
+    assert parse_sink_spec("null")? == .Fake
+    assert parse_sink_spec("preview")? == .Preview { cols: 64, rows: 18 }
+    assert parse_sink_spec("preview:40x12")? == .Preview { cols: 40, rows: 12 }
+    assert parse_sink_spec("rtsp://127.0.0.1:8554/out")? == .Rtsp { url: "rtsp://127.0.0.1:8554/out" }
+    assert parse_sink_spec("file:out.ppm")? == .File { path: "out.ppm" }
+
+    assert (try { parse_sink_spec("")? }).is_err()
+    assert (try { parse_sink_spec("http://bad")? }).is_err()
+    assert (try { parse_sink_spec("preview:2x2")? }).is_err()
+    assert (try { parse_sink_spec("file:")? }).is_err()
+}
+
+test "fake sink consumes typed frames with zero disk io" {
+    let pool = FramePool.new(Gray8 {})
+    let fake = FakeSink.new()
+    for n in 0u64..5 {
+        let f = FramePool.take(mut pool, 16, 8, (n * 33333).to_i64())
+        fake.push(f)
+        FramePool.give(mut pool, move f)
+    }
+    let st = fake.stats()
+    assert st.frames == 5 && st.bytes == 5 * 16 * 8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn render_preview_zero_alloc(frame: Video<Gray8>, mut buf: std.bytes.Bytes) {
+    render_preview_into(frame, 8, 4, 3, mut buf)
+}
+
+test "preview sink renders ansi truecolor half-blocks with zero steady-state allocs" {
+    let pool = FramePool.new(Gray8 {})
+    let frame = FramePool.take(mut pool, 8, 8, 12345)
+    for y in 0u64..8 {
+        for x in 0u64..8 {
+            frame.data[y * 8 + x] = if y < 4 { 200u8 } else { 40u8 }
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    render_preview_into(frame, 8, 4, 1, mut buf)
+    render_preview_zero_alloc(frame, mut buf)
+    let text = buf.to_str()?
+    assert text.contains("\x1b[38;2;200;200;200;48;2;200;200;200m\u{2580}")
+    assert text.contains("\x1b[38;2;40;40;40;48;2;40;40;40m\u{2580}")
+    assert text.contains("veins preview frame=3 size=8x8 pts_us=12345")
+}

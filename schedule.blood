@@ -224,6 +224,7 @@ pub struct PipelineConfig {
     pub tee_enabled: bool
     pub tee_filters: Vec<FilterOp>
     pub tee_output: str
+    pub sink: SinkKind
     pub reconfigs: Vec<ReconfigRule>
 }
 
@@ -277,6 +278,11 @@ pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamE
             tee_output = path
         }
 
+        let sink: SinkKind = .Default
+        if root.opt_str("sink")? is .Some(spec) {
+            sink = parse_sink_spec(spec)?
+        }
+
         let reconfigs: Vec<ReconfigRule> = []
         if root.opt_field("reconfig")? is .Some(arr) {
             if !(arr.kind()? is .Array) { fail StreamError {} }
@@ -308,6 +314,7 @@ pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamE
             tee_enabled,
             tee_filters,
             tee_output,
+            sink,
             reconfigs,
         }
     } catch {

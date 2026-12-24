@@ -20,6 +20,9 @@ make build
 ./veins --filter brighten:40,invert sample.mp4 30 chain.ppm
 ./veins --filter brighten:40 --tee invert=branch.ppm sample.mp4 30 primary.pgm
 ./veins --filter invert --reconfig 15=threshold:128 --metrics sample.mp4 30 switched.pgm
+./veins --fakesink sample.mp4 300
+./veins --preview sample.mp4 60
+./veins --filter invert --sink rtsp://127.0.0.1:8554/out rtsp://127.0.0.1:8554/in 300
 ./veins --config pipeline.json
 ./veins rtsp://127.0.0.1:8554/stream 150 preview.pgm
 ./veins --decode-only rtsp://127.0.0.1:8554/stream 150
@@ -53,8 +56,20 @@ avoid credentials in command-line arguments.
   `ControlBus` at decoded frame `FRAME` without reopening the decoder or
   dropping the connection — including live GPU-to-host transitions under `--cuda`.
 - `--config FILE.json` loads a runtime pipeline definition (`input`, `count`,
-  `output`, `filter`, `tee`, `reconfig`, `metrics`, `av_sync`, `cuda`, etc.)
-  via `std.json.Cursor` and dispatches over the same monomorphized stages.
+  `output`, `filter`, `tee`, `sink`, `reconfig`, `metrics`, `av_sync`, `cuda`,
+  etc.) via `std.json.Cursor` and dispatches over the same monomorphized stages.
+- `--sink SPEC` selects an explicit output sink (also configurable via `"sink"`
+  in `--config`):
+  - `fake` / `null` (shortcut `--fakesink`): runs the full filter pipeline and
+    discards processed frames with zero disk or network I/O (zero downloads
+    under `--cuda`), reporting `sink=fake sink_frames=N sink_bytes=B`.
+  - `rtsp://URL` / `rtsps://URL` (shortcut `--rtsp-sink URL`): encodes processed
+    frames to H.264 (`libx264` ultrafast/zerolatency) and publishes live over
+    RTSP/TCP on a concurrent Blood task fed by `FrameEdge<Gray8>`.
+  - `preview` or `preview:WxH` (shortcut `--preview`): renders a live ANSI
+    24-bit truecolor Unicode half-block (`▀`) preview with status bar over
+    `FrameEdge<Gray8>` using a reusable zero-alloc frame buffer.
+  - `file:PATH`: saves the final frame to `PATH` (`.pgm` or `.ppm`).
 
 - `--cuda` requests NVIDIA hardware decoding via FFmpeg. It requires an
   FFmpeg build with CUDA support, a working NVIDIA driver and a compatible
@@ -129,6 +144,9 @@ Live targets require [MediaMTX](https://github.com/bluenviron/mediamtx)
 time. They publish a pre-encoded 1080p30 H.264 clip with a one-second GOP.
 
 - `make rtsp` checks 150 decoded frames and the output size.
+- `make rtspsink` runs a live 1080p30 RTSP-in → Blood SIMD invert → H.264
+  RTSP-out relay against MediaMTX while a second Veins reader verifies 45
+  relayed frames, plus checks clean failure against an unreachable RTSP port.
 - `make reconnect` stops the publisher after 30 frames, starts it again,
   verifies the combined output and checks that the retry budget is enforced.
 - `make soak` runs four publishers on distinct RTSP paths with different
@@ -223,7 +241,12 @@ Phases:
    reconfiguration over `ControlBus` (`--reconfig FRAME=SPEC`, including live
    CUDA GPU-to-host switching), and a JSON runtime pipeline dispatcher
    (`--config FILE.json` via `std.json.Cursor`).
-5. **UI** — a preview window fed by the same sink interface.
+5. **UI & Sinks** — landed in `sink.blood`, `rtsp_sink.c`, and `main.blood`:
+   unified `SinkKind` (`FakeSink`, `FileSink`, `RtspSink`, `PreviewSink`) over
+   the same typed `FrameEdge<Gray8>` interface — including zero-I/O `--fakesink`,
+   concurrent H.264/RTSP live publishing (`--sink rtsp://...`), and zero-alloc
+   steady-state ANSI truecolor half-block live preview (`--preview` /
+   `--sink preview:WxH`).
 
 ## Limits
 
