@@ -20,6 +20,9 @@ struct OnnxSession {
     int64_t input_shape[4];
     size_t input_rank;
     size_t input_elems;
+    int64_t output_shape[8];
+    size_t output_rank;
+    int output_static;
     uint64_t channels;
     uint64_t height;
     uint64_t width;
@@ -98,6 +101,10 @@ OnnxSession *veins_onnx_open(const uint8_t *path_bytes, size_t len, uint32_t thr
             veins_onnx_close(s);
             return NULL;
         }
+        if (threads == 1) {
+            OrtStatus *spin_st = api->AddSessionConfigEntry(s->opts, "session.intra_op.allow_spinning", "0");
+            if (spin_st) api->ReleaseStatus(spin_st);
+        }
     }
 
     char *path = malloc(len + 1);
@@ -175,10 +182,15 @@ OnnxSession *veins_onnx_open(const uint8_t *path_bytes, size_t len, uint32_t thr
         out_rank > 0 && out_rank <= 8) {
         int64_t odims[8];
         if (!ort_check(api, api->GetDimensions(out_tensor, odims, out_rank), "output dims")) {
+            int all_pos = 1;
             for (size_t i = 0; i < out_rank; ++i) {
+                if (odims[i] <= 0) all_pos = 0;
                 int64_t d = odims[i] > 0 ? odims[i] : 1;
+                s->output_shape[i] = d;
                 out_elems *= (uint64_t)d;
             }
+            s->output_rank = out_rank;
+            s->output_static = all_pos;
         }
     }
     api->ReleaseTypeInfo(out_info);
@@ -203,10 +215,25 @@ int64_t veins_onnx_run(OnnxSession *s, const float *input, size_t input_len, flo
     const char *in_names[] = {s->input_name};
     const char *out_names[] = {s->output_name};
     OrtValue *out_val = NULL;
+    int prebound = 0;
+    if (s->output_static && output_cap == s->out_len) {
+        if (!ort_check(api, api->CreateTensorWithDataAsOrtValue(
+                s->mem, (void *)output, output_cap * sizeof(float),
+                s->output_shape, s->output_rank, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &out_val), "wrap output")) {
+            prebound = 1;
+        }
+    }
     int rc = ort_check(api, api->Run(s->session, NULL, in_names, (const OrtValue *const *)&in_val, 1,
                                      out_names, 1, &out_val), "run");
     api->ReleaseValue(in_val);
-    if (rc || !out_val) return -1;
+    if (rc || !out_val) {
+        if (out_val) api->ReleaseValue(out_val);
+        return -1;
+    }
+    if (prebound) {
+        api->ReleaseValue(out_val);
+        return (int64_t)s->out_len;
+    }
 
     float *raw_out = NULL;
     OrtTensorTypeAndShapeInfo *out_shape = NULL;
