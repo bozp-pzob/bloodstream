@@ -903,9 +903,10 @@ priv fn run_aot_worker(
     w_off: [u64; 26],
     b_off: [u64; 26],
     metrics_enabled: bool,
+    log_enabled: bool,
     ready: std.sync.Channel<Video<Gray8>>,
     free: std.sync.Channel<Video<Gray8>>,
-) -> (InferStats, StageMetrics) needs { std.sys.Clock } {
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Clock } {
     let scratch = SqueezeNetScratch.new()
     let tables = NormTables.imagenet()
     let cached_w = 0u64
@@ -914,6 +915,7 @@ priv fn run_aot_worker(
     let y_lut: Vec<u64> = []
 
     let metrics = StageMetrics.new(metrics_enabled, 4096)
+    let log_rows: Vec<InferLogRow> = []
     let frames = 0u64
     let last_class = 0u64
     let last_score_milli = 0i64
@@ -922,11 +924,14 @@ priv fn run_aot_worker(
 
     loop {
         let .Some(frame) = FrameEdge.recv(ready) else { break }
-        if frame.width != cached_w || frame.height != cached_h {
-            x_lut = build_resize_lut(frame.width, 224)
-            y_lut = build_resize_lut(frame.height, 224)
-            cached_w = frame.width
-            cached_h = frame.height
+        let fw = frame.width
+        let fh = frame.height
+        let fpts = frame.pts_us
+        if fw != cached_w || fh != cached_h {
+            x_lut = build_resize_lut(fw, 224)
+            y_lut = build_resize_lut(fh, 224)
+            cached_w = fw
+            cached_h = fh
         }
         let t0 = std.sys.Clock.now()
         preprocess_gray8_224(
@@ -951,17 +956,25 @@ priv fn run_aot_worker(
             mut scratch.logits.slice_mut(0, 1008),
         )
         let t2 = std.sys.Clock.now()
+        let pre_ns = t1 - t0
+        let inf_ns = t2 - t1
         let (cls, score_milli) = argmax_f32(scratch.logits.view_of()[0..1000])
         last_class = cls
         last_score_milli = score_milli
-        preprocess_ns_total += t1 - t0
-        infer_ns_total += t2 - t1
+        if log_enabled {
+            log_rows.push(InferLogRow {
+                pts_us: fpts,
+                line: format_cls_log_line(fpts, fw, fh, pre_ns / 1000, inf_ns / 1000, cls, score_milli),
+            })
+        }
+        preprocess_ns_total += pre_ns
+        infer_ns_total += inf_ns
         if metrics_enabled {
             metrics.record(t2 - t0)
         }
         frames += 1
     }
-    (InferStats { frames, last_class, last_score_milli, preprocess_ns_total, infer_ns_total }, metrics)
+    (InferStats { frames, last_class, last_score_milli, preprocess_ns_total, infer_ns_total }, metrics, log_rows)
 }
 
 priv fn run_aot_workers(
@@ -970,15 +983,16 @@ priv fn run_aot_workers(
     b_off: [u64; 26],
     workers: u32,
     metrics_enabled: bool,
+    log_enabled: bool,
     ready: std.sync.Channel<Video<Gray8>>,
     free: std.sync.Channel<Video<Gray8>>,
-) -> (InferStats, StageMetrics) needs { std.sys.Clock, std.tasks.Tasks } {
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Clock, std.tasks.Tasks } {
     if workers <= 1 {
-        return run_aot_worker(w, w_off, b_off, metrics_enabled, ready, free)
+        return run_aot_worker(w, w_off, b_off, metrics_enabled, log_enabled, ready, free)
     }
     scope {
-        let task = fork { run_aot_worker(w, w_off, b_off, metrics_enabled, ready, free) }
-        let rest = run_aot_workers(w, w_off, b_off, workers - 1, metrics_enabled, ready, free)
+        let task = fork { run_aot_worker(w, w_off, b_off, metrics_enabled, log_enabled, ready, free) }
+        let rest = run_aot_workers(w, w_off, b_off, workers - 1, metrics_enabled, log_enabled, ready, free)
         let first = std.tasks.Task.join_ok(move task)
         merge_infer_results(move first, move rest)
     }
@@ -988,6 +1002,7 @@ priv fn run_aot_workers(
 /// single immutable weight buffer over an MPMC `FrameEdge<Gray8>`.
 pub fn run_aot_pool(
     weights_path: str,
+    infer_log_path: str,
     workers: u32,
     metrics_enabled: bool,
     ready: std.sync.Channel<Video<Gray8>>,
@@ -995,7 +1010,13 @@ pub fn run_aot_pool(
 ) -> (InferStats, StageMetrics) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
     defer FrameEdge.close_all(ready, free)
     let weights = SqueezeNetWeights.load(weights_path)?
-    run_aot_workers(weights.data.view_of(), weights.w_off, weights.b_off, workers, metrics_enabled, ready, free)
+    let log_enabled = !infer_log_path.is_empty()
+    let (stats, metrics, rows) = run_aot_workers(
+        weights.data.view_of(), weights.w_off, weights.b_off,
+        workers, metrics_enabled, log_enabled, ready, free,
+    )
+    write_infer_log(infer_log_path, move rows)?
+    (stats, metrics)
 }
 
 @budget(max_heap_allocs: 0)

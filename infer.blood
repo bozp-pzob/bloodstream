@@ -147,16 +147,235 @@ pub fn argmax_f32(scores: [f32]) -> (u64, i64) {
     (best_i, (best_v.to_f64() * 1000.0).to_i64())
 }
 
+/// Detected bounding box in source frame pixel coordinates (`[0..src_w, 0..src_h]`).
+@derive(Copy, Eq)
+pub struct DetBox {
+    pub cls: u64
+    pub score_milli: i64
+    pub x1: i64
+    pub y1: i64
+    pub x2: i64
+    pub y2: i64
+}
+
+/// Lock-free per-frame telemetry entry sorted by `pts_us` before writing `--infer-log`.
+pub struct InferLogRow {
+    pub pts_us: i64
+    pub line: str
+}
+
+/// Resizes a `Video<Gray8>` frame into an aspect-preserving letterboxed NCHW
+/// `[1, channels, dst_h, dst_w]` `[0.0, 1.0]` tensor (gray 114/255 padding) for
+/// YOLOv8 detectors. Zero heap allocations.
+pub fn preprocess_gray8_letterbox_01(
+    frame: Video<Gray8>,
+    channels: u64,
+    dst_w: u64,
+    dst_h: u64,
+    tables: NormTables,
+    mut tensor: [f32],
+) {
+    let plane = dst_w * dst_h
+    assert tensor.len() >= channels * plane
+    let pad_val = 114.0f32 / 255.0f32
+    let sw = frame.width.to_f64()
+    let sh = frame.height.to_f64()
+    let sx = dst_w.to_f64() / sw
+    let sy = dst_h.to_f64() / sh
+    let scale = if sx < sy { sx } else { sy }
+    let new_w = (sw * scale + 0.5).to_u64()
+    let new_h = (sh * scale + 0.5).to_u64()
+    let pad_x = (dst_w - new_w) / 2
+    let pad_y = (dst_h - new_h) / 2
+
+    let g_base = plane
+    let b_base = plane * 2
+    for dy in 0u64..dst_h {
+        let out_row = dy * dst_w
+        if dy < pad_y || dy >= pad_y + new_h {
+            for dx in 0u64..dst_w {
+                let idx = out_row + dx
+                tensor[idx] = pad_val
+                if channels == 3 {
+                    tensor[g_base + idx] = pad_val
+                    tensor[b_base + idx] = pad_val
+                }
+            }
+        } else {
+            let src_y = (dy - pad_y) * frame.height / new_h
+            let src_row = src_y * frame.stride
+            for dx in 0u64..dst_w {
+                let idx = out_row + dx
+                let v = if dx < pad_x || dx >= pad_x + new_w {
+                    pad_val
+                } else {
+                    let src_x = (dx - pad_x) * frame.width / new_w
+                    tables.gray[frame.data[src_row + src_x].to_u64()]
+                }
+                tensor[idx] = v
+                if channels == 3 {
+                    tensor[g_base + idx] = v
+                    tensor[b_base + idx] = v
+                }
+            }
+        }
+    }
+}
+
+priv fn box_iou(a: DetBox, b: DetBox) -> f64 {
+    let ix1 = if a.x1 > b.x1 { a.x1 } else { b.x1 }
+    let iy1 = if a.y1 > b.y1 { a.y1 } else { b.y1 }
+    let ix2 = if a.x2 < b.x2 { a.x2 } else { b.x2 }
+    let iy2 = if a.y2 < b.y2 { a.y2 } else { b.y2 }
+    if ix2 <= ix1 || iy2 <= iy1 { return 0.0 }
+    let inter = ((ix2 - ix1) * (iy2 - iy1)).to_f64()
+    let area_a = ((a.x2 - a.x1) * (a.y2 - a.y1)).to_f64()
+    let area_b = ((b.x2 - b.x1) * (b.y2 - b.y1)).to_f64()
+    let uni = area_a + area_b - inter
+    if uni <= 0.0 { 0.0 } else { inter / uni }
+}
+
+/// Pure-Blood YOLOv8 `[84, anchors]` output decoder + letterbox unprojection +
+/// greedy per-class IoU Non-Maximum Suppression.
+pub fn decode_yolov8_nms(
+    raw: [f32],
+    anchors: u64,
+    src_w: u64,
+    src_h: u64,
+    dst_w: u64,
+    dst_h: u64,
+    conf_thresh: f32,
+    iou_thresh: f64,
+) -> Vec<DetBox> {
+    assert raw.len() >= 84 * anchors
+    let sw = src_w.to_f64()
+    let sh = src_h.to_f64()
+    let sx = dst_w.to_f64() / sw
+    let sy = dst_h.to_f64() / sh
+    let scale = if sx < sy { sx } else { sy }
+    let new_w = (sw * scale + 0.5).to_u64()
+    let new_h = (sh * scale + 0.5).to_u64()
+    let pad_x = ((dst_w - new_w) / 2).to_f64()
+    let pad_y = ((dst_h - new_h) / 2).to_f64()
+
+    let cands: Vec<DetBox> = []
+    for a in 0u64..anchors {
+        let best_c = 0u64
+        let best_s = conf_thresh
+        let found = false
+        for c in 0u64..80 {
+            let s = raw[(4 + c) * anchors + a]
+            if s > best_s {
+                best_s = s
+                best_c = c
+                found = true
+            }
+        }
+        if found {
+            let cx = raw[a].to_f64()
+            let cy = raw[anchors + a].to_f64()
+            let bw = raw[2 * anchors + a].to_f64()
+            let bh = raw[3 * anchors + a].to_f64()
+            let fx1 = (cx - bw * 0.5 - pad_x) / scale
+            let fy1 = (cy - bh * 0.5 - pad_y) / scale
+            let fx2 = (cx + bw * 0.5 - pad_x) / scale
+            let fy2 = (cy + bh * 0.5 - pad_y) / scale
+            let x1 = if fx1 < 0.0 { 0i64 } else if fx1 > sw { src_w.to_i64() } else { fx1.to_i64() }
+            let y1 = if fy1 < 0.0 { 0i64 } else if fy1 > sh { src_h.to_i64() } else { fy1.to_i64() }
+            let x2 = if fx2 < 0.0 { 0i64 } else if fx2 > sw { src_w.to_i64() } else { fx2.to_i64() }
+            let y2 = if fy2 < 0.0 { 0i64 } else if fy2 > sh { src_h.to_i64() } else { fy2.to_i64() }
+            if x2 > x1 + 2 && y2 > y1 + 2 {
+                cands.push(DetBox {
+                    cls: best_c,
+                    score_milli: (best_s.to_f64() * 1000.0 + 0.5).to_i64(),
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                })
+            }
+        }
+    }
+    cands.sort_by { a, b => b.score_milli.cmp(a.score_milli) }
+
+    let kept: Vec<DetBox> = []
+    for cand in cands.view_of() {
+        let suppressed = for prev in kept.view_of() {
+            if prev.cls == cand.cls && box_iou(prev, cand) >= iou_thresh {
+                break true
+            }
+        } else {
+            false
+        }
+        if !suppressed {
+            kept.push(cand)
+            if kept.len() >= 64 { break }
+        }
+    }
+    kept
+}
+
+priv fn format_det_log_line(
+    pts_us: i64,
+    src_w: u64,
+    src_h: u64,
+    pre_us: u64,
+    inf_us: u64,
+    dets: [DetBox],
+) -> str {
+    let out = "{\"pts_us\":${pts_us},\"w\":${src_w},\"h\":${src_h},\"preprocess_us\":${pre_us},\"infer_us\":${inf_us},\"dets\":["
+    for i in 0u64..dets.len() {
+        let d = dets[i]
+        let sep = if i == 0 { "" } else { "," }
+        out = "${out}${sep}{\"cls\":${d.cls},\"score_milli\":${d.score_milli},\"x1\":${d.x1},\"y1\":${d.y1},\"x2\":${d.x2},\"y2\":${d.y2}}"
+    }
+    "${out}]}\n"
+}
+
+pub fn format_cls_log_line(
+    pts_us: i64,
+    src_w: u64,
+    src_h: u64,
+    pre_us: u64,
+    inf_us: u64,
+    cls: u64,
+    score_milli: i64,
+) -> str {
+    "{\"pts_us\":${pts_us},\"w\":${src_w},\"h\":${src_h},\"preprocess_us\":${pre_us},\"infer_us\":${inf_us},\"top1\":${cls},\"score_milli\":${score_milli}}\n"
+}
+
+pub fn write_infer_log(path: str, move rows: Vec<InferLogRow>) needs { std.sys.Fs, std.sys.Stdio } fails { StreamError } {
+    if path.is_empty() { return }
+    rows.sort_by { a, b => a.pts_us.cmp(b.pts_us) }
+    let bytes: Vec<u8> = []
+    for row in rows.view_of() {
+        for i in 0u64..row.line.len() {
+            bytes.push(row.line.byte(i))
+        }
+    }
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("infer: failed to write --infer-log output")
+            fail StreamError {}
+        }
+    }
+}
+
 priv fn run_onnx_worker(
     ctx: std.ffi.MutPtr<u8>,
     metrics_enabled: bool,
+    log_enabled: bool,
     ready: std.sync.Channel<Video<Gray8>>,
     free: std.sync.Channel<Video<Gray8>>,
-) -> (InferStats, StageMetrics) needs { OnnxInfer, std.sys.Clock } fails { StreamError } {
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { OnnxInfer, std.sys.Clock } fails { StreamError } {
     let channels = OnnxInfer.channels(ctx)
     let dst_h = OnnxInfer.height(ctx)
     let dst_w = OnnxInfer.width(ctx)
     let out_len = OnnxInfer.out_len(ctx)
+    let is_yolo = (out_len % 84 == 0) && (out_len >= 84 * 1000)
+    let anchors = if is_yolo { out_len / 84 } else { 0u64 }
     let in_len = channels * dst_h * dst_w
     let input_buf = Vec.with_capacity<f32>(in_len)
     for _ in 0u64..in_len { input_buf.push(0.0f32) }
@@ -170,6 +389,7 @@ priv fn run_onnx_worker(
     let y_lut: Vec<u64> = []
 
     let metrics = StageMetrics.new(metrics_enabled, 4096)
+    let log_rows: Vec<InferLogRow> = []
     let frames = 0u64
     let last_class = 0u64
     let last_score_milli = 0i64
@@ -178,47 +398,87 @@ priv fn run_onnx_worker(
 
     loop {
         let .Some(frame) = FrameEdge.recv(ready) else { break }
-        if frame.width != cached_w || frame.height != cached_h {
-            x_lut = build_resize_lut(frame.width, dst_w)
-            y_lut = build_resize_lut(frame.height, dst_h)
-            cached_w = frame.width
-            cached_h = frame.height
+        let fw = frame.width
+        let fh = frame.height
+        let fpts = frame.pts_us
+        if !is_yolo && (fw != cached_w || fh != cached_h) {
+            x_lut = build_resize_lut(fw, dst_w)
+            y_lut = build_resize_lut(fh, dst_h)
+            cached_w = fw
+            cached_h = fh
         }
         let t0 = std.sys.Clock.now()
-        preprocess_gray8_nchw(
-            frame,
-            channels,
-            dst_w,
-            dst_h,
-            x_lut.view_of(),
-            y_lut.view_of(),
-            tables,
-            mut input_buf.slice_mut(0, in_len),
-        )
+        if is_yolo {
+            preprocess_gray8_letterbox_01(
+                frame,
+                channels,
+                dst_w,
+                dst_h,
+                tables,
+                mut input_buf.slice_mut(0, in_len),
+            )
+        } else {
+            preprocess_gray8_nchw(
+                frame,
+                channels,
+                dst_w,
+                dst_h,
+                x_lut.view_of(),
+                y_lut.view_of(),
+                tables,
+                mut input_buf.slice_mut(0, in_len),
+            )
+        }
         FrameEdge.recycle(free, move frame)
         let t1 = std.sys.Clock.now()
         let got = OnnxInfer.run(ctx, input_buf.view_of(), mut output_buf.slice_mut(0, out_len))
         if got < 0 { fail StreamError {} }
         let t2 = std.sys.Clock.now()
-        let (cls, score_milli) = argmax_f32(output_buf.view_of()[0..got.to_u64()])
-        last_class = cls
-        last_score_milli = score_milli
-        preprocess_ns_total += t1 - t0
-        infer_ns_total += t2 - t1
+        let pre_ns = t1 - t0
+        let inf_ns = t2 - t1
+        if is_yolo {
+            let dets = decode_yolov8_nms(
+                output_buf.view_of()[0..got.to_u64()],
+                anchors, fw, fh, dst_w, dst_h,
+                0.28f32, 0.45,
+            )
+            if dets.len() > 0 {
+                last_class = dets[0].cls
+                last_score_milli = dets[0].score_milli
+            }
+            if log_enabled {
+                log_rows.push(InferLogRow {
+                    pts_us: fpts,
+                    line: format_det_log_line(fpts, fw, fh, pre_ns / 1000, inf_ns / 1000, dets.view_of()),
+                })
+            }
+        } else {
+            let (cls, score_milli) = argmax_f32(output_buf.view_of()[0..got.to_u64()])
+            last_class = cls
+            last_score_milli = score_milli
+            if log_enabled {
+                log_rows.push(InferLogRow {
+                    pts_us: fpts,
+                    line: format_cls_log_line(fpts, fw, fh, pre_ns / 1000, inf_ns / 1000, cls, score_milli),
+                })
+            }
+        }
+        preprocess_ns_total += pre_ns
+        infer_ns_total += inf_ns
         if metrics_enabled {
             metrics.record(t2 - t0)
         }
         frames += 1
     }
-    (InferStats { frames, last_class, last_score_milli, preprocess_ns_total, infer_ns_total }, metrics)
+    (InferStats { frames, last_class, last_score_milli, preprocess_ns_total, infer_ns_total }, metrics, log_rows)
 }
 
 pub fn merge_infer_results(
-    move a: (InferStats, StageMetrics),
-    move b: (InferStats, StageMetrics),
-) -> (InferStats, StageMetrics) {
-    let (sa, ma) = a
-    let (sb, mb) = b
+    move a: (InferStats, StageMetrics, Vec<InferLogRow>),
+    move b: (InferStats, StageMetrics, Vec<InferLogRow>),
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) {
+    let (sa, ma, la) = a
+    let (sb, mb, lb) = b
     let stats = InferStats {
         frames: sa.frames + sb.frames,
         last_class: if sb.frames > 0 { sb.last_class } else { sa.last_class },
@@ -227,23 +487,27 @@ pub fn merge_infer_results(
         infer_ns_total: sa.infer_ns_total + sb.infer_ns_total,
     }
     ma.merge(mb)
-    (stats, ma)
+    for row in move lb {
+        la.push(move row)
+    }
+    (stats, ma, la)
 }
 
 priv fn run_onnx_workers(
     ctx: std.ffi.MutPtr<u8>,
     workers: u32,
     metrics_enabled: bool,
+    log_enabled: bool,
     ready: std.sync.Channel<Video<Gray8>>,
     free: std.sync.Channel<Video<Gray8>>,
-) -> (InferStats, StageMetrics) needs { OnnxInfer, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { OnnxInfer, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
     if workers <= 1 {
-        return run_onnx_worker(ctx, metrics_enabled, ready, free)?
+        return run_onnx_worker(ctx, metrics_enabled, log_enabled, ready, free)?
     }
     scope {
-        let w = fork { run_onnx_worker(ctx, metrics_enabled, ready, free)? }
+        let w = fork { run_onnx_worker(ctx, metrics_enabled, log_enabled, ready, free)? }
         let rest = try {
-            run_onnx_workers(ctx, workers - 1, metrics_enabled, ready, free)?
+            run_onnx_workers(ctx, workers - 1, metrics_enabled, log_enabled, ready, free)?
         } catch {
             StreamError { .. } => {
                 let _ = std.tasks.Task.join(move w)
@@ -263,16 +527,20 @@ priv fn run_onnx_workers(
 /// MPMC `FrameEdge<Gray8>`.
 pub fn run_onnx_pool(
     model_path: str,
+    infer_log_path: str,
     workers: u32,
     threads: u32,
     metrics_enabled: bool,
     ready: std.sync.Channel<Video<Gray8>>,
     free: std.sync.Channel<Video<Gray8>>,
-) -> (InferStats, StageMetrics) needs { OnnxInfer, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+) -> (InferStats, StageMetrics) needs { OnnxInfer, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
     defer FrameEdge.close_all(ready, free)
     let .Some(ctx) = OnnxInfer.open(model_path, threads) else { fail StreamError {} }
     defer OnnxInfer.close(ctx)
-    run_onnx_workers(ctx, workers, metrics_enabled, ready, free)?
+    let log_enabled = !infer_log_path.is_empty()
+    let (stats, metrics, rows) = run_onnx_workers(ctx, workers, metrics_enabled, log_enabled, ready, free)?
+    write_infer_log(infer_log_path, move rows)?
+    (stats, metrics)
 }
 
 @budget(max_heap_allocs: 0)
@@ -323,4 +591,25 @@ test "simd_changed_pixels counts motion accurately across SIMD blocks and tails"
     b[69] = 200
     // Delta >= 16 at indices 5, 33, 69 (index 0 has delta 15 -> ignored).
     assert run_motion_zero_alloc(a, b) == 3
+}
+
+test "decode_yolov8_nms unprojects letterbox boxes and suppresses overlapping duplicates" {
+    // 3 anchors on 640x640 letterboxed from 768x432 (scale = 640/768 = 0.8333, pad_y = 140).
+    let raw = [0.0f32; 252]
+    // Anchor 0: class 2 (car) score 0.90 at center (320, 320), 100x100
+    raw[0] = 320.0f32; raw[3] = 320.0f32; raw[6] = 100.0f32; raw[9] = 100.0f32
+    raw[(4 + 2) * 3 + 0] = 0.90f32
+    // Anchor 1: overlapping class 2 (car) score 0.70 -> suppressed by NMS
+    raw[1] = 325.0f32; raw[4] = 322.0f32; raw[7] = 100.0f32; raw[10] = 100.0f32
+    raw[(4 + 2) * 3 + 1] = 0.70f32
+    // Anchor 2: overlapping class 0 (person) score 0.80 -> kept (different class)
+    raw[2] = 320.0f32; raw[5] = 320.0f32; raw[8] = 80.0f32; raw[11] = 120.0f32
+    raw[(4 + 0) * 3 + 2] = 0.80f32
+
+    let dets = decode_yolov8_nms(raw, 3, 768, 432, 640, 640, 0.25f32, 0.45)
+    assert dets.len() == 2
+    assert dets[0].cls == 2 && dets[0].score_milli == 900
+    assert dets[1].cls == 0 && dets[1].score_milli == 800
+    assert dets[0].x1 > 300 && dets[0].x2 < 460
+    assert dets[0].y1 > 140 && dets[0].y2 < 290
 }

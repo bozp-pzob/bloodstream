@@ -55,6 +55,7 @@ priv struct Options {
     onnx_enabled: bool
     onnx_aot: bool
     onnx_model: str
+    infer_log: str
     onnx_threads: u32
     onnx_workers: u32
     motion_threshold: u64
@@ -291,7 +292,7 @@ priv fn consume(
         }
         let next_count = count + 1
         let need_log = !s.sink_quiet_log && (next_count == 1 || number == s.limit || next_count % 30 == 0)
-        let stamp = if need_log || s.av_sync || s.sink_stream { Decoder.pts(s.ctx, index) } else { 0i64 }
+        let stamp = if need_log || s.av_sync || s.sink_stream || s.onnx_enabled { Decoder.pts(s.ctx, index) } else { 0i64 }
         if s.av_sync {
             sync.advance_audio(Decoder.audio_pts(s.ctx))
             if sync.classify_video(stamp) == .DropLate {
@@ -414,6 +415,7 @@ priv fn consume(
 
 priv fn run_infer_backend(
     model: str,
+    infer_log: str,
     aot: bool,
     workers: u32,
     threads: u32,
@@ -422,9 +424,9 @@ priv fn run_infer_backend(
     free: std.sync.Channel<Video<Gray8>>,
 ) -> (InferStats, StageMetrics) needs { OnnxInfer, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
     if aot {
-        run_aot_pool(model, workers, metrics_enabled, ready, free)?
+        run_aot_pool(model, infer_log, workers, metrics_enabled, ready, free)?
     } else {
-        run_onnx_pool(model, workers, threads, metrics_enabled, ready, free)?
+        run_onnx_pool(model, infer_log, workers, threads, metrics_enabled, ready, free)?
     }
 }
 
@@ -436,6 +438,7 @@ priv fn session(
     tee_ops: [FilterOp],
     sink_kind: SinkKind,
     onnx_model: str,
+    infer_log: str,
     offset: u64,
     move pool: FramePool<Gray8>,
 ) -> (u64, Output)
@@ -460,9 +463,10 @@ priv fn session(
 
     if s.onnx_enabled && !s.sink_stream {
         let model = onnx_model.clone()
+        let ilog = infer_log.clone()
         return scope {
             let producer = fork { produce(s, offset, free, ready)? }
-            let infer_worker = fork { run_infer_backend(model, s.onnx_aot, s.onnx_workers, s.onnx_threads, s.metrics, infer_ready, infer_free)? }
+            let infer_worker = fork { run_infer_backend(model, ilog, s.onnx_aot, s.onnx_workers, s.onnx_threads, s.metrics, infer_ready, infer_free)? }
             let tee_worker = fork { run_tee_branch(tee_ops, s.metrics, tee_ready, tee_free) }
             let out = try {
                 consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free)?
@@ -504,12 +508,13 @@ priv fn session(
     if sink_kind is .Rtsp { url } {
         let rtsp_url = url.clone()
         let model = onnx_model.clone()
+        let ilog = infer_log.clone()
         return scope {
             let producer = fork { produce(s, offset, free, ready)? }
             let sink_worker = fork { run_rtsp_sink(rtsp_url, s.width, s.height, s.metrics, sink_ready, sink_free)? }
             let infer_worker = fork {
                 if s.onnx_enabled {
-                    run_infer_backend(model, s.onnx_aot, s.onnx_workers, s.onnx_threads, s.metrics, infer_ready, infer_free)?
+                    run_infer_backend(model, ilog, s.onnx_aot, s.onnx_workers, s.onnx_threads, s.metrics, infer_ready, infer_free)?
                 } else {
                     (InferStats.empty(), StageMetrics.new(false, 0))
                 }
@@ -563,12 +568,13 @@ priv fn session(
 
     if sink_kind is .Preview { cols, rows } {
         let model = onnx_model.clone()
+        let ilog = infer_log.clone()
         return scope {
             let producer = fork { produce(s, offset, free, ready)? }
             let sink_worker = fork { run_preview_sink(cols, rows, s.metrics, sink_ready, sink_free)? }
             let infer_worker = fork {
                 if s.onnx_enabled {
-                    run_infer_backend(model, s.onnx_aot, s.onnx_workers, s.onnx_threads, s.metrics, infer_ready, infer_free)?
+                    run_infer_backend(model, ilog, s.onnx_aot, s.onnx_workers, s.onnx_threads, s.metrics, infer_ready, infer_free)?
                 } else {
                     (InferStats.empty(), StageMetrics.new(false, 0))
                 }
@@ -718,6 +724,9 @@ priv fn apply_config_file(mut opts: Options, path: str) needs { std.sys.Fs, std.
     if cfg.motion_threshold > 0 {
         opts.motion_threshold = cfg.motion_threshold
     }
+    if !cfg.infer_log.is_empty() {
+        opts.infer_log = cfg.infer_log
+    }
     for r in move cfg.reconfigs {
         opts.reconfigs.push(move r)
     }
@@ -754,6 +763,7 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio
         onnx_enabled: false,
         onnx_aot: false,
         onnx_model: "",
+        infer_log: "",
         onnx_threads: 0,
         onnx_workers: 1,
         motion_threshold: 0,
@@ -848,6 +858,18 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio
             }
             opts.motion_threshold = n
             args.drop_front(1)
+        } else if flag == "--infer-log" {
+            if args.len() == 0 {
+                std.sys.Stdio.eprintln("--infer-log requires a JSONL output path")
+                fail StreamError {}
+            }
+            let path = args[0].clone()
+            args.drop_front(1)
+            if path.is_empty() {
+                std.sys.Stdio.eprintln("--infer-log requires a non-empty path")
+                fail StreamError {}
+            }
+            opts.infer_log = path
         } else if flag == "--config" {
             if args.len() == 0 {
                 std.sys.Stdio.eprintln("--config requires a JSON file path")
@@ -1055,7 +1077,7 @@ priv fn run(move args: Vec<str>) needs { Decoder, RtspOut, OnnxInfer, std.sys.Cl
                 motion_threshold: opts.motion_threshold,
                 retries: opts.retries,
             }
-            let (total, out) = session(s, move active_filters, rules, next_rule, tee_ops, opts.sink, opts.onnx_model, decoded, move pool)?
+            let (total, out) = session(s, move active_filters, rules, next_rule, tee_ops, opts.sink, opts.onnx_model, opts.infer_log, decoded, move pool)?
             pool = out.pool
             active_filters = out.active_filters
             next_rule = out.next_rule

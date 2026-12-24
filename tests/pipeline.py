@@ -172,6 +172,7 @@ def file_test(tmp):
                  ["--onnx-workers", "0", clip], ["--onnx-workers", "17", clip],
                  ["--motion-threshold", "0", clip], ["--motion-threshold", "1001", clip],
                  ["--aot"], ["--aot", tmp / "missing.veinsw", clip, "1"],
+                 ["--infer-log"],
                  ["--onnx", tmp / "missing.onnx", "--decode-only", clip]):
         result = sp.run(["./veins", *args], capture_output=True, timeout=5)
         assert result.returncode == 1 and b"trap" not in result.stderr, result
@@ -548,7 +549,8 @@ def onnx(tmp):
             ["./veins", "--onnx", str(sq_onnx), "--onnx-threads", "4", "--fakesink", str(clip), "60"],
             text=True, timeout=60)
         log_aot = sp.check_output(
-            ["./veins", "--aot", str(sq_aot), "--onnx-workers", "1", "--fakesink", "--metrics", str(clip), "60"],
+            ["./veins", "--aot", str(sq_aot), "--onnx-workers", "1", "--infer-log", str(tmp / "aot.jsonl"),
+             "--fakesink", "--metrics", str(clip), "60"],
             text=True, timeout=60)
         print(log_aot, end="")
         m_ort = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", log_ort)}
@@ -557,6 +559,8 @@ def onnx(tmp):
         assert m_aot["infer_top1"] == m_ort["infer_top1"], (m_aot, m_ort)
         assert abs(m_aot["infer_score_milli"] - m_ort["infer_score_milli"]) <= 5, (m_aot, m_ort)
         assert "stage=infer count=60 " in log_aot, log_aot
+        log_lines = (tmp / "aot.jsonl").read_text().splitlines()
+        assert len(log_lines) == 60 and '"top1":' in log_lines[-1] and '"pts_us":1966667' in log_lines[-1]
 
 
 if __name__ == "__main__":
