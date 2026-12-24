@@ -108,6 +108,30 @@ pub fn preprocess_gray8_nchw(
     }
 }
 
+/// Counts pixels where `|a[i] - b[i]| >= pixel_delta` using AVX2 `u8x32` +
+/// `vpmovmskb` + hardware `popcnt`. Zero heap allocations.
+pub fn simd_changed_pixels(a: [u8], b: [u8], pixel_delta: u8) -> u64 {
+    assert a.len() == b.len()
+    let changed = 0u64
+    let i = 0u64
+    while a.len() - i >= 32 {
+        let va = std.simd.u8x32.load_slice(a, i)
+        let vb = std.simd.u8x32.load_slice(b, i)
+        let diff = std.simd.u8x32.sat_sub(va, vb) | std.simd.u8x32.sat_sub(vb, va)
+        let mask = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(diff, pixel_delta, 255))
+        if mask != 0 {
+            changed += std.u32.popcount(mask).to_u64()
+        }
+        i += 32
+    }
+    while i < a.len() {
+        let d = if a[i] >= b[i] { a[i] - b[i] } else { b[i] - a[i] }
+        if d >= pixel_delta { changed += 1 }
+        i += 1
+    }
+    changed
+}
+
 /// Returns `(argmax_index, max_score_milli)` over an output logit slice.
 pub fn argmax_f32(scores: [f32]) -> (u64, i64) {
     if scores.len() == 0 { return (0, 0) }
@@ -123,20 +147,12 @@ pub fn argmax_f32(scores: [f32]) -> (u64, i64) {
     (best_i, (best_v.to_f64() * 1000.0).to_i64())
 }
 
-/// Concurrent ONNX Runtime inference stage fed by a bounded `FrameEdge<Gray8>`.
-/// Overlaps decode+SIMD filtering with LUT-based Blood preprocessing and ONNX
-/// Runtime CPU execution, recycling frame buffers back upstream.
-pub fn run_onnx_stage(
-    model_path: str,
-    threads: u32,
+priv fn run_onnx_worker(
+    ctx: std.ffi.MutPtr<u8>,
     metrics_enabled: bool,
     ready: std.sync.Channel<Video<Gray8>>,
     free: std.sync.Channel<Video<Gray8>>,
 ) -> (InferStats, StageMetrics) needs { OnnxInfer, std.sys.Clock } fails { StreamError } {
-    defer FrameEdge.close_all(ready, free)
-    let .Some(ctx) = OnnxInfer.open(model_path, threads) else { fail StreamError {} }
-    defer OnnxInfer.close(ctx)
-
     let channels = OnnxInfer.channels(ctx)
     let dst_h = OnnxInfer.height(ctx)
     let dst_w = OnnxInfer.width(ctx)
@@ -197,6 +213,68 @@ pub fn run_onnx_stage(
     (InferStats { frames, last_class, last_score_milli, preprocess_ns_total, infer_ns_total }, metrics)
 }
 
+priv fn merge_infer_results(
+    move a: (InferStats, StageMetrics),
+    move b: (InferStats, StageMetrics),
+) -> (InferStats, StageMetrics) {
+    let (sa, ma) = a
+    let (sb, mb) = b
+    let stats = InferStats {
+        frames: sa.frames + sb.frames,
+        last_class: if sb.frames > 0 { sb.last_class } else { sa.last_class },
+        last_score_milli: if sb.frames > 0 { sb.last_score_milli } else { sa.last_score_milli },
+        preprocess_ns_total: sa.preprocess_ns_total + sb.preprocess_ns_total,
+        infer_ns_total: sa.infer_ns_total + sb.infer_ns_total,
+    }
+    ma.merge(mb)
+    (stats, ma)
+}
+
+priv fn run_onnx_workers(
+    ctx: std.ffi.MutPtr<u8>,
+    workers: u32,
+    metrics_enabled: bool,
+    ready: std.sync.Channel<Video<Gray8>>,
+    free: std.sync.Channel<Video<Gray8>>,
+) -> (InferStats, StageMetrics) needs { OnnxInfer, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    if workers <= 1 {
+        return run_onnx_worker(ctx, metrics_enabled, ready, free)?
+    }
+    scope {
+        let w = fork { run_onnx_worker(ctx, metrics_enabled, ready, free)? }
+        let rest = try {
+            run_onnx_workers(ctx, workers - 1, metrics_enabled, ready, free)?
+        } catch {
+            StreamError { .. } => {
+                let _ = std.tasks.Task.join(move w)
+                fail StreamError {}
+            }
+        }
+        let first = match move std.tasks.Task.join(move w) {
+            .Ok(res) => res,
+            .Err(err) => fail err,
+        }
+        merge_infer_results(move first, move rest)
+    }
+}
+
+/// Runs `workers` (1..=16) data-parallel inference workers sharing a single
+/// thread-safe `OrtSession` (1x weight footprint in L3 cache) over the same
+/// MPMC `FrameEdge<Gray8>`.
+pub fn run_onnx_pool(
+    model_path: str,
+    workers: u32,
+    threads: u32,
+    metrics_enabled: bool,
+    ready: std.sync.Channel<Video<Gray8>>,
+    free: std.sync.Channel<Video<Gray8>>,
+) -> (InferStats, StageMetrics) needs { OnnxInfer, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    defer FrameEdge.close_all(ready, free)
+    let .Some(ctx) = OnnxInfer.open(model_path, threads) else { fail StreamError {} }
+    defer OnnxInfer.close(ctx)
+    run_onnx_workers(ctx, workers, metrics_enabled, ready, free)?
+}
+
 @budget(max_heap_allocs: 0)
 priv fn run_preprocess_zero_alloc(
     frame: Video<Gray8>,
@@ -228,4 +306,21 @@ test "argmax_f32 picks highest logit class and score" {
     let scores: [f32; 4] = [-1.5f32, 3.25f32, 0.5f32, 2.0f32]
     let (cls, score_milli) = argmax_f32(scores)
     assert cls == 1 && score_milli == 3250
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_motion_zero_alloc(a: [u8], b: [u8]) -> u64 {
+    simd_changed_pixels(a, b, 16)
+}
+
+test "simd_changed_pixels counts motion accurately across SIMD blocks and tails" {
+    let a = [100u8; 70]
+    let b = [100u8; 70]
+    assert run_motion_zero_alloc(a, b) == 0
+    b[0] = 115
+    b[5] = 116
+    b[33] = 84
+    b[69] = 200
+    // Delta >= 16 at indices 5, 33, 69 (index 0 has delta 15 -> ignored).
+    assert run_motion_zero_alloc(a, b) == 3
 }

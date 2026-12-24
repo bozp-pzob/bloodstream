@@ -169,6 +169,8 @@ def file_test(tmp):
                  ["--sink", f"file:{output}", clip, "1", output],
                  ["--onnx"], ["--onnx", tmp / "missing.onnx", clip, "1"],
                  ["--onnx-threads", "0", clip], ["--onnx-threads", "65", clip],
+                 ["--onnx-workers", "0", clip], ["--onnx-workers", "17", clip],
+                 ["--motion-threshold", "0", clip], ["--motion-threshold", "1001", clip],
                  ["--onnx", tmp / "missing.onnx", "--decode-only", clip]):
         result = sp.run(["./veins", *args], capture_output=True, timeout=5)
         assert result.returncode == 1 and b"trap" not in result.stderr, result
@@ -513,6 +515,28 @@ def onnx(tmp):
     log2 = sp.check_output(["./veins", "--config", str(cfg)], text=True, timeout=60)
     m2 = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", log2)}
     assert m2["infer_frames"] == 60 and m2["infer_top1"] == m1["infer_top1"]
+
+    # Data-parallel worker pool (--onnx-workers 4 --onnx-threads 1) processes all 60 frames.
+    log3 = sp.check_output(
+        ["./veins", "--onnx", str(model), "--onnx-workers", "4", "--onnx-threads", "1",
+         "--fakesink", "--metrics", str(clip), "60"],
+        text=True, timeout=60)
+    print(log3, end="")
+    m3 = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", log3)}
+    assert m3["frames"] == 60 and m3["infer_frames"] == 60 and m3["infer_skipped"] == 0
+    assert 0 <= m3["infer_top1"] < 1000
+    assert "stage=infer count=60 " in log3, log3
+
+    # SIMD motion-gated inference (--motion-threshold 50) skips static frames after frame 1.
+    static_clip = tmp / "static.mp4"
+    sp.run(FFMPEG + ["-f", "lavfi", "-i", "color=c=gray:s=640x360:r=30"] + ENCODER + ["-frames:v", "30", static_clip], check=True)
+    log4 = sp.check_output(
+        ["./veins", "--onnx", str(model), "--onnx-threads", "2", "--motion-threshold", "50",
+         "--fakesink", str(static_clip), "30"],
+        text=True, timeout=60)
+    print(log4, end="")
+    m4 = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", log4)}
+    assert m4["frames"] == 30 and m4["infer_frames"] == 1 and m4["infer_skipped"] == 29
 
 
 if __name__ == "__main__":

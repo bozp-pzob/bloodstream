@@ -228,6 +228,8 @@ pub struct PipelineConfig {
     pub onnx_enabled: bool
     pub onnx_model: str
     pub onnx_threads: u32
+    pub onnx_workers: u32
+    pub motion_threshold: u64
     pub reconfigs: Vec<ReconfigRule>
 }
 
@@ -296,6 +298,11 @@ pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamE
         let onnx_threads_u64 = root.u64_or("onnx_threads", 0)?
         if onnx_threads_u64 > 64 { fail StreamError {} }
         let onnx_threads = onnx_threads_u64.to_u32()
+        let onnx_workers_u64 = root.u64_or("onnx_workers", 1)?
+        if onnx_workers_u64 == 0 || onnx_workers_u64 > 16 { fail StreamError {} }
+        let onnx_workers = onnx_workers_u64.to_u32()
+        let motion_threshold = root.u64_or("motion_threshold", 0)?
+        if motion_threshold > 1000 { fail StreamError {} }
 
         let reconfigs: Vec<ReconfigRule> = []
         if root.opt_field("reconfig")? is .Some(arr) {
@@ -332,6 +339,8 @@ pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamE
             onnx_enabled,
             onnx_model,
             onnx_threads,
+            onnx_workers,
+            motion_threshold,
             reconfigs,
         }
     } catch {

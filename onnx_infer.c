@@ -37,8 +37,14 @@ void veins_onnx_close(OnnxSession *s) {
     if (!s) return;
     const OrtApi *api = s->api;
     if (api) {
-        if (s->alloc && s->input_name) api->AllocatorFree(s->alloc, s->input_name);
-        if (s->alloc && s->output_name) api->AllocatorFree(s->alloc, s->output_name);
+        if (s->alloc && s->input_name) {
+            OrtStatus *st = api->AllocatorFree(s->alloc, s->input_name);
+            if (st) api->ReleaseStatus(st);
+        }
+        if (s->alloc && s->output_name) {
+            OrtStatus *st = api->AllocatorFree(s->alloc, s->output_name);
+            if (st) api->ReleaseStatus(st);
+        }
         if (s->mem) api->ReleaseMemoryInfo(s->mem);
         if (s->session) api->ReleaseSession(s->session);
         if (s->opts) api->ReleaseSessionOptions(s->opts);
