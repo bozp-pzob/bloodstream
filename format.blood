@@ -1,0 +1,158 @@
+namespace veins
+
+/// Pixel format descriptor carried at the type level.
+/// Each format defines its byte stride for plane 0 and exact tightly packed
+/// frame byte size, including planar/semi-planar subsampled formats.
+pub trait Pix {
+    fn marker() -> Self
+    fn name() -> str
+    fn row_stride(width: u64) -> u64
+    fn frame_bytes(width: u64, height: u64) -> u64
+}
+
+/// 8-bit luma / grayscale (1 byte per pixel).
+@derive(Copy, Eq)
+pub struct Gray8 {}
+
+/// 8-bit 4:2:0 semi-planar YUV: W*H luma plane followed by interleaved UV plane.
+@derive(Copy, Eq)
+pub struct NV12 {}
+
+/// 8-bit packed RGBA (4 bytes per pixel).
+@derive(Copy, Eq)
+pub struct RGBA {}
+
+/// Opaque marker for an FFmpeg-owned AVFrame slot (host or CUDA device memory).
+/// Intentionally does not implement `Pix` so decoder slots cannot be confused
+/// with packed Blood-owned pixel buffers.
+@derive(Copy, Eq)
+pub struct Decoded {}
+
+impl Pix for Gray8 {
+    fn marker() -> Gray8 { Gray8 {} }
+    fn name() -> str { "gray8" }
+    fn row_stride(width: u64) -> u64 { width }
+    fn frame_bytes(width: u64, height: u64) -> u64 { width * height }
+}
+
+impl Pix for NV12 {
+    fn marker() -> NV12 { NV12 {} }
+    fn name() -> str { "nv12" }
+    fn row_stride(width: u64) -> u64 { width }
+    fn frame_bytes(width: u64, height: u64) -> u64 {
+        let chroma_w = (width + 1) / 2
+        let chroma_h = (height + 1) / 2
+        width * height + chroma_w * 2 * chroma_h
+    }
+}
+
+impl Pix for RGBA {
+    fn marker() -> RGBA { RGBA {} }
+    fn name() -> str { "rgba" }
+    fn row_stride(width: u64) -> u64 { width * 4 }
+    fn frame_bytes(width: u64, height: u64) -> u64 { width * height * 4 }
+}
+
+/// Owned host-memory video frame whose pixel format is enforced by the type.
+pub struct Video<F> {
+    pub fmt: F
+    pub width: u64
+    pub height: u64
+    pub stride: u64
+    pub pts_us: i64
+    pub data: Vec<u8>
+}
+
+/// Recycles owned pixel buffers for frames of format `F` across frames and
+/// reconnects without reallocating when geometry stays constant.
+pub struct FramePool<F> {
+    priv bufs: Vec<Vec<u8>>
+    pub fmt: F
+}
+
+pub fn FramePool.new<F: Pix>(move fmt: F) -> FramePool<F> {
+    FramePool<F> { bufs: Vec.new<Vec<u8>>(), fmt }
+}
+
+pub fn FramePool.take<F: Pix>(mut pool: FramePool<F>, width: u64, height: u64, pts_us: i64) -> Video<F> {
+    let buf = pool.bufs.try_pop() ?? Vec.new<u8>()
+    let needed = F.frame_bytes(width, height)
+    if buf.len() != needed {
+        std.Vec.resize_u8(mut buf, needed, 0)
+    }
+    Video<F> { fmt: F.marker(), width, height, stride: F.row_stride(width), pts_us, data: buf }
+}
+
+pub fn FramePool.give<F: Pix>(mut pool: FramePool<F>, move frame: Video<F>) {
+    pool.bufs.push(move frame.data)
+}
+
+priv fn pool_available<F: Pix>(pool: FramePool<F>) -> u64 {
+    pool.bufs.len()
+}
+
+/// Encodes a `Gray8` frame as binary PGM (P5).
+/// The signature rejects non-grayscale frames at compile time.
+pub fn encode_pgm(frame: Video<Gray8>) -> Vec<u8> {
+    let header = "P5\n${frame.width} ${frame.height}\n255\n"
+    let out = Vec.with_capacity_u8(header.len() + frame.width * frame.height)
+    out.push_str(header)
+    if frame.stride == frame.width {
+        out.push_bytes(frame.data.view_of()[0..frame.width * frame.height])
+    } else {
+        let row = 0u64
+        for _ in 0u64..frame.height {
+            out.push_bytes(frame.data.view_of()[row..row + frame.width])
+            row += frame.stride
+        }
+    }
+    out
+}
+
+test "pix layouts compute accurate strides and byte sizes" {
+    assert Gray8.name() == "gray8" && Gray8.row_stride(322) == 322 && Gray8.frame_bytes(322, 182) == 322 * 182
+    assert NV12.name() == "nv12" && NV12.row_stride(64) == 64 && NV12.frame_bytes(64, 32) == 64 * 32 * 3 / 2
+    assert NV12.frame_bytes(3, 3) == 9 + 2 * 2 * 2
+    assert RGBA.name() == "rgba" && RGBA.row_stride(64) == 256 && RGBA.frame_bytes(64, 32) == 64 * 32 * 4
+}
+
+test "frame pool recycles buffers across takes and resizes on geometry change" {
+    let pool = FramePool.new(RGBA {})
+    assert pool_available(pool) == 0
+    let frame = FramePool.take(mut pool, 16, 16, 100)
+    assert frame.stride == 64 && frame.data.len() == 16 * 16 * 4 && frame.pts_us == 100
+    FramePool.give(mut pool, move frame)
+    assert pool_available(pool) == 1
+    let reused = FramePool.take(mut pool, 16, 16, 200)
+    assert pool_available(pool) == 0 && reused.data.len() == 16 * 16 * 4 && reused.pts_us == 200
+    FramePool.give(mut pool, move reused)
+    let resized = FramePool.take(mut pool, 32, 32, 300)
+    assert resized.stride == 128 && resized.data.len() == 32 * 32 * 4
+    FramePool.give(mut pool, move resized)
+    assert pool_available(pool) == 1
+}
+
+test "encode_pgm writes tight and padded gray8 frames" {
+    let pool = FramePool.new(Gray8 {})
+    let frame = FramePool.take(mut pool, 3, 2, 0)
+    let pixels: [u8; 6] = [10, 20, 30, 40, 50, 60]
+    std.Vec.copy_from_slice(mut frame.data, 0, pixels, 0, 6)
+    let tight = encode_pgm(frame)
+    assert tight.view_of() == b"P5\n3 2\n255\n\x0a\x14\x1e\x28\x32\x3c"
+
+    let padded_data: Vec<u8> = [1, 2, 3, 99, 4, 5, 6, 99]
+    let padded = Video<Gray8> { fmt: Gray8 {}, width: 3, height: 2, stride: 4, pts_us: 0, data: padded_data }
+    let encoded = encode_pgm(padded)
+    assert encoded.view_of() == b"P5\n3 2\n255\n\x01\x02\x03\x04\x05\x06"
+}
+
+test "video frames move across typed channels" {
+    let ch = std.sync.Channel.new<Video<RGBA>>(2)
+    defer std.sync.Channel.release(move ch)
+    let pool = FramePool.new(RGBA {})
+    let v = FramePool.take(mut pool, 8, 4, 42)
+    assert ch.send(move v) is .Ok(_)
+    let got = ch.recv() ?? FramePool.take(mut pool, 0, 0, 0)
+    assert got.width == 8 && got.height == 4 && got.stride == 32 && got.pts_us == 42
+    assert got.data.len() == 8 * 4 * 4
+}

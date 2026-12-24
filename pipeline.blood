@@ -1,0 +1,197 @@
+namespace veins
+
+@derive(Copy)
+pub struct StreamError {}
+
+/// Linear ownership token for one zero-copy backing slot (e.g. an FFmpeg AVFrame).
+/// Because `Slot<F>` is `linear`, every slot acquired from a `SlotEdge` must be
+/// published downstream, recycled back to the free queue, or explicitly retired.
+pub linear struct Slot<F> {
+    pub index: u32
+    pub number: u64
+    pub fmt: F
+}
+
+pub fn Slot.new<F: Copy>(index: u32, number: u64, fmt: F) -> Slot<F> {
+    Slot<F> { index, number, fmt }
+}
+
+pub fn Slot.stamp<F>(move s: Slot<F>, number: u64) -> Slot<F> {
+    let Slot { index, number: _, fmt } = s
+    Slot<F> { index, number, fmt }
+}
+
+pub fn Slot.retire<F>(move s: Slot<F>) {
+    let Slot { index: _, number: _, fmt: _ } = s
+}
+
+priv fn retire_send_err<F: std.Portable>(move err: std.sync.SendError<Slot<F>>) {
+    match move err {
+        .Full { item } => Slot.retire(move item),
+        .Closed { item } => Slot.retire(move item),
+    }
+}
+
+/// Companion namespace for bounded zero-copy stage edges carrying linear
+/// `Slot<F>` tokens over `std.sync.Channel<Slot<F>>` pairs (`free`, `ready`).
+@derive(Copy)
+pub struct SlotEdge {}
+
+pub fn SlotEdge.open<F: Copy + std.Portable>(fmt: F, slots: u32)
+    -> (std.sync.Channel<Slot<F>>, std.sync.Channel<Slot<F>>) fails { StreamError } {
+    let free = std.sync.Channel.new<Slot<F>>(slots.to_u64())
+    let ready = std.sync.Channel.new<Slot<F>>(2)
+    let i = 0u32
+    while i < slots {
+        match move free.send(Slot.new(i, 0, fmt)) {
+            .Ok(_) => {}
+            .Err(err) => {
+                retire_send_err(move err)
+                SlotEdge.release(move free, move ready)
+                fail StreamError {}
+            }
+        }
+        i += 1
+    }
+    (free, ready)
+}
+
+/// Producer acquires the next free slot, or `.None` if the edge closed.
+pub fn SlotEdge.acquire<F: std.Portable>(free: std.sync.Channel<Slot<F>>) -> Option<Slot<F>> {
+    match move (try free.recv()) {
+        .Ok(slot) => .Some(slot),
+        .Err(_) => .None,
+    }
+}
+
+/// Producer publishes a filled slot downstream.
+/// In `latest` mode, a waiting unconsumed slot is reclaimed back into `free`
+/// without disturbing any slot currently owned by the consumer.
+pub fn SlotEdge.publish<F: std.Portable>(
+    latest: bool,
+    free: std.sync.Channel<Slot<F>>,
+    ready: std.sync.Channel<Slot<F>>,
+    move slot: Slot<F>,
+) -> bool {
+    if latest {
+        match move ready.try_recv() {
+            .Ok(stale) => {
+                match move free.send(move stale) {
+                    .Ok(_) => {}
+                    .Err(err) => {
+                        retire_send_err(move err)
+                        Slot.retire(move slot)
+                        return false
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    match move ready.send(move slot) {
+        .Ok(_) => true,
+        .Err(err) => {
+            retire_send_err(move err)
+            false
+        }
+    }
+}
+
+/// Consumer receives the next filled slot, or `.None` on producer EOF/close.
+pub fn SlotEdge.next_ready<F: std.Portable>(ready: std.sync.Channel<Slot<F>>) -> Option<Slot<F>> {
+    match move (try ready.recv()) {
+        .Ok(slot) => .Some(slot),
+        .Err(_) => .None,
+    }
+}
+
+/// Consumer returns a processed slot back to the producer's free queue.
+pub fn SlotEdge.recycle<F: std.Portable>(free: std.sync.Channel<Slot<F>>, move slot: Slot<F>) -> bool {
+    match move free.send(move slot) {
+        .Ok(_) => true,
+        .Err(err) => {
+            retire_send_err(move err)
+            false
+        }
+    }
+}
+
+/// Signals producer completion so the consumer drains queued slots and exits.
+pub fn SlotEdge.close_ready<F: std.Portable>(ready: std.sync.Channel<Slot<F>>) {
+    std.sync.Channel.close(ready)
+}
+
+/// Closes both directions to wake blocked stages during teardown or error.
+pub fn SlotEdge.close_all<F: std.Portable>(free: std.sync.Channel<Slot<F>>, ready: std.sync.Channel<Slot<F>>) {
+    std.sync.Channel.close(free)
+    std.sync.Channel.close(ready)
+}
+
+/// Consumes both edge channels and drains/retires all remaining linear slots.
+pub fn SlotEdge.release<F: std.Portable>(move free: std.sync.Channel<Slot<F>>, move ready: std.sync.Channel<Slot<F>>) {
+    std.sync.Channel.close_drain(move free) { move s => Slot.retire(move s) }
+    std.sync.Channel.close_drain(move ready) { move s => Slot.retire(move s) }
+}
+
+test "slot edge ordered mode preserves fifo and recycles slots" {
+    let (free, ready) = SlotEdge.open(Decoded {}, 2)?
+    defer SlotEdge.release(move free, move ready)
+    let .Some(s0) = SlotEdge.acquire(free) else { assert false; return }
+    let .Some(s1) = SlotEdge.acquire(free) else { assert false; return }
+    assert s0.index == 0 && s1.index == 1
+    assert SlotEdge.publish(false, free, ready, Slot.stamp(move s0, 1))
+    assert SlotEdge.publish(false, free, ready, Slot.stamp(move s1, 2))
+    let .Some(r0) = SlotEdge.next_ready(ready) else { assert false; return }
+    let .Some(r1) = SlotEdge.next_ready(ready) else { assert false; return }
+    assert r0.index == 0 && r0.number == 1
+    assert r1.index == 1 && r1.number == 2
+    assert SlotEdge.recycle(free, move r0)
+    assert SlotEdge.recycle(free, move r1)
+}
+
+test "latest replaces the pending slot and leaves the active slot alone" {
+    let (free, ready) = SlotEdge.open(Decoded {}, 3)?
+    defer SlotEdge.release(move free, move ready)
+    // Consumer owns slot 0 while producer publishes slots 1 and 2.
+    let .Some(active) = SlotEdge.acquire(free) else { assert false; return }
+    let .Some(s1) = SlotEdge.acquire(free) else { assert false; return }
+    let .Some(s2) = SlotEdge.acquire(free) else { assert false; return }
+    assert active.index == 0
+    assert SlotEdge.publish(true, free, ready, Slot.stamp(move s1, 2))
+    assert SlotEdge.publish(true, free, ready, Slot.stamp(move s2, 3))
+    SlotEdge.close_all(free, ready)
+    let .Some(reclaimed) = SlotEdge.acquire(free) else { assert false; return }
+    let extra = SlotEdge.acquire(free)
+    let .Some(pending) = SlotEdge.next_ready(ready) else { assert false; return }
+    assert reclaimed.index == 1
+    match move extra {
+        .None => {}
+        .Some(s) => {
+            Slot.retire(move s)
+            assert false
+        }
+    }
+    assert pending.index == 2 && pending.number == 3
+    Slot.retire(move active)
+    Slot.retire(move reclaimed)
+    Slot.retire(move pending)
+}
+
+test "linear slots cross threads via channel" {
+    provide { std.tasks.PoolTasks } {
+        let (free, ready) = SlotEdge.open(Decoded {}, 2)?
+        defer SlotEdge.release(move free, move ready)
+        scope {
+            let t = fork {
+                match move SlotEdge.acquire(free) {
+                    .Some(slot) => SlotEdge.publish(false, free, ready, Slot.stamp(move slot, 7)),
+                    .None => false,
+                }
+            }
+            assert std.tasks.Task.join_ok(move t)
+        }
+        let .Some(got) = SlotEdge.next_ready(ready) else { assert false; return }
+        assert got.index == 0 && got.number == 7
+        assert SlotEdge.recycle(free, move got)
+    }
+}

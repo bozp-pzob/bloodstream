@@ -30,8 +30,11 @@ overwritten. Use trusted inputs and avoid credentials in command-line arguments.
 - `--cuda` requests NVIDIA hardware decoding via FFmpeg. It requires an
   FFmpeg build with CUDA support, a working NVIDIA driver and a compatible
   GPU and codec. The command fails if unavailable. CPU decoding is the default.
-  Inversion still runs on the CPU, so rendered frames need a device-to-host
-  transfer. Test with your actual workload before choosing a decoder.
+  For supported 8-bit YUV and gray formats, inversion runs on the GPU via PTX
+  so frames stay on device with zero host downloads unless a snapshot is saved.
+  Pass `--host-filter` with `--cuda` to download each frame and run Blood's
+  CPU SIMD filter instead. Test with your actual workload before choosing a
+  decoder.
 - `--decode-only` skips filtering and file output. With CUDA this also skips
   downloading the decoded image.
 - `--latest` replaces the waiting frame when a newer one arrives while the
@@ -163,10 +166,13 @@ instead:
 
 Phases:
 
-1. **Typed stage core** — the `Video<F, W, H>` frame type, bounded
-   channel edges, and a `FramePool` arena that hands AVFrame ownership
-   between stages without copies; the existing decoder becomes the
-   `Source` stage.
+1. **Typed stage core** — landed across `format.blood`, `pipeline.blood`, and
+   `main.blood`: `Pix` trait (`marker`, `name`, `row_stride`, `frame_bytes`)
+   with `Gray8`, `NV12`, `RGBA`, and opaque `Decoded` markers; owned
+   `Video<F>` frames recycled across frames and reconnects by `FramePool<F>`;
+   compile-time `Gray8`-only `encode_pgm`; and linear `Slot<F>` tokens moved
+   over bounded `SlotEdge` channels so zero-copy decoder AVFrame ownership is
+   checked statically without magic sentinels or refcounts.
 2. **Kernel specialization** — SIMD pixel transforms in Blood itself,
    monomorphized per format via `Supports<T>`, replacing the C filter;
    the C layer stays only for demux/decode and CUDA upload/download.
