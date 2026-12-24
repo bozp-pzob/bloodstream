@@ -245,7 +245,7 @@ priv fn gemm_6x16_relu(
 
 /// Register-blocked 6x16 AVX2 `f32x8.fma` raw GEMM (no bias/ReLU) for Winograd
 /// point-wise matrix multiplies: `C[m, oc] = A[a_base ..][m, k] * W[w_base ..]`.
-priv fn gemm_6x16_raw(
+pub fn gemm_6x16_raw(
     a: [f32],
     a_base: u64,
     m: u64,
@@ -402,7 +402,7 @@ priv fn conv0_gray8_s2_relu(
 
 /// Loads one 8-channel vector from `inp[iy, ix, ci..ci+8]`, returning zero when
 /// `(iy_p1, ix_p1)` falls in the 1-pixel pad border (`0` or `> dim`).
-priv fn load_padded_f32x8(
+pub fn load_padded_f32x8(
     inp: [f32],
     iy_p1: u64,
     ix_p1: u64,

@@ -172,6 +172,7 @@ def file_test(tmp):
                  ["--onnx-workers", "0", clip], ["--onnx-workers", "17", clip],
                  ["--motion-threshold", "0", clip], ["--motion-threshold", "1001", clip],
                  ["--aot"], ["--aot", tmp / "missing.veinsw", clip, "1"],
+                 ["--aot-size", "300", clip], ["--aot-size", "32", clip],
                  ["--infer-log"],
                  ["--onnx", tmp / "missing.onnx", "--decode-only", clip]):
         result = sp.run(["./veins", *args], capture_output=True, timeout=5)
@@ -561,6 +562,30 @@ def onnx(tmp):
         assert "stage=infer count=60 " in log_aot, log_aot
         log_lines = (tmp / "aot.jsonl").read_text().splitlines()
         assert len(log_lines) == 60 and '"top1":' in log_lines[-1] and '"pts_us":1966667' in log_lines[-1]
+
+    # Pure-Blood AOT YOLOv8n (.veinsy) runs stock YOLOv8n with zero libonnxruntime.so
+    # and matches ONNX Runtime detections at 640x640.
+    y_onnx = Path(".deps/models/yolov8n_640.onnx")
+    y_aot = Path(".deps/models/yolov8n.veinsy")
+    sample_vid = Path(".deps/samples/person-bicycle-car-detection.mp4")
+    if y_onnx.exists() and y_aot.exists() and sample_vid.exists():
+        sp.check_output([
+            "./veins", "--filter", "brighten:0", "--onnx", str(y_onnx),
+            "--onnx-workers", "1", "--onnx-threads", "4",
+            "--infer-log", str(tmp / "y_ort.jsonl"), "--fakesink", str(sample_vid), "26"
+        ], text=True, timeout=60)
+        log_ya = sp.check_output([
+            "./veins", "--filter", "brighten:0", "--aot", str(y_aot), "--aot-size", "640",
+            "--onnx-workers", "1", "--onnx-threads", "4",
+            "--infer-log", str(tmp / "y_aot.jsonl"), "--fakesink", str(sample_vid), "26"
+        ], text=True, timeout=60)
+        print(log_ya, end="")
+        import json
+        ro = [json.loads(l) for l in (tmp / "y_ort.jsonl").read_text().splitlines()]
+        ra = [json.loads(l) for l in (tmp / "y_aot.jsonl").read_text().splitlines()]
+        assert len(ro) == 26 and len(ra) == 26
+        assert ro[25]["dets"] and ro[25]["dets"][0]["cls"] == ra[25]["dets"][0]["cls"] == 0
+        assert abs(ro[25]["dets"][0]["score_milli"] - ra[25]["dets"][0]["score_milli"]) <= 5
 
 
 if __name__ == "__main__":

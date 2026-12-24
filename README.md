@@ -25,6 +25,7 @@ make build
 ./veins --filter invert --sink rtsp://127.0.0.1:8554/out rtsp://127.0.0.1:8554/in 300
 ./veins --onnx .deps/models/mobilenetv2-12-int8.onnx --onnx-workers 4 --onnx-threads 1 --fakesink --metrics sample.mp4 120
 ./veins --aot .deps/models/squeezenet1.1.veinsw --onnx-workers 4 --motion-threshold 5 --fakesink --metrics sample.mp4 120
+./veins --filter brighten:0 --aot .deps/models/yolov8n.veinsy --aot-size 1088 --onnx-workers 2 --onnx-threads 4 --fakesink --metrics sample.mp4 60
 ./veins --config pipeline.json
 ./veins rtsp://127.0.0.1:8554/stream 150 preview.pgm
 ./veins --decode-only rtsp://127.0.0.1:8554/stream 150
@@ -82,13 +83,19 @@ avoid credentials in command-line arguments.
   (1–16) to run data-parallel Blood workers sharing one thread-safe `OrtSession`,
   and `--motion-threshold N` (1–1000 permille) to gate inference with Blood
   AVX2 `u8x32` frame differencing (`vpmovmskb` + `popcnt`, skipping static frames).
-- `--aot MODEL.veinsw` runs the zero-dependency pure-Blood AOT SqueezeNet 1.1
-  engine (`aot_cnn.blood`, compiled offline from `squeezenet1.1-7.onnx` via
-  `tools/compile_squeezenet.py`) with zero `libonnxruntime.so` dependency,
-  collapsed Gray8 stem, Winograd `F(2x2, 3x3)` expand layers, register-blocked
-  6×16 AVX2 `f32x8.fma` GEMM, fused `Conv25+ReLU+GAP`, and `@budget(max_heap_allocs: 0)`
-  scratch arenas. Supports `--onnx-workers` and `--motion-threshold` (and JSON
-  `"aot"`, `"onnx_workers"`, `"motion_threshold"` in `--config`).
+- `--aot MODEL.veinsw|MODEL.veinsy` runs the zero-dependency pure-Blood AOT
+  inference engines with zero `libonnxruntime.so` and zero C inference code:
+  - `.veinsw` (`aot_cnn.blood`, compiled via `tools/compile_squeezenet.py`):
+    SqueezeNet 1.1 with collapsed Gray8 stem, Winograd `F(2x2, 3x3)`, 6×16 AVX2
+    `f32x8.fma`, and fused `Conv25+ReLU+GAP`.
+  - `.veinsy` (`aot_yolo.blood`, compiled via `tools/compile_yolov8.py`): stock
+    63-Conv YOLOv8n at any stride-32 resolution via `--aot-size N` (64–2048,
+    default `640`, e.g. `1088`), featuring row-tiled fused `model.0+model.1`
+    stem, Winograd `F(2x2, 3x3)` + branchless AVX2 `f32x8` SiLU, intra-frame
+    `par_for_chunks_mut` threading (`--onnx-threads`), and zero-output-tensor
+    DFL + IoU NMS.
+  - Both support `--onnx-workers`, `--motion-threshold`, `--infer-log PATH`
+    (lock-free `pts_us`-sorted JSONL), and JSON `--config`.
 
 - `--cuda` requests NVIDIA hardware decoding via FFmpeg. It requires an
   FFmpeg build with CUDA support, a working NVIDIA driver and a compatible

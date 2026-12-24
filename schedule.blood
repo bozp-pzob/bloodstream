@@ -231,6 +231,7 @@ pub struct PipelineConfig {
     pub infer_log: str
     pub onnx_threads: u32
     pub onnx_workers: u32
+    pub aot_size: u64
     pub motion_threshold: u64
     pub reconfigs: Vec<ReconfigRule>
 }
@@ -296,7 +297,7 @@ pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamE
         if root.opt_str("onnx")? is .Some(model) {
             if model.is_empty() { fail StreamError {} }
             onnx_enabled = true
-            onnx_aot = model.ends_with(".veinsw")
+            onnx_aot = model.ends_with(".veinsw") || model.ends_with(".veinsy")
             onnx_model = model
         }
         if root.opt_str("aot")? is .Some(model) {
@@ -311,6 +312,8 @@ pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamE
         let onnx_workers_u64 = root.u64_or("onnx_workers", 1)?
         if onnx_workers_u64 == 0 || onnx_workers_u64 > 16 { fail StreamError {} }
         let onnx_workers = onnx_workers_u64.to_u32()
+        let aot_size = root.u64_or("aot_size", 640)?
+        if aot_size < 64 || aot_size > 2048 || aot_size % 32 != 0 { fail StreamError {} }
         let motion_threshold = root.u64_or("motion_threshold", 0)?
         if motion_threshold > 1000 { fail StreamError {} }
         let infer_log = ""
@@ -357,6 +360,7 @@ pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamE
             infer_log,
             onnx_threads,
             onnx_workers,
+            aot_size,
             motion_threshold,
             reconfigs,
         }

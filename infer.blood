@@ -256,6 +256,27 @@ priv fn box_iou(a: DetBox, b: DetBox) -> f64 {
     if uni <= 0.0 { 0.0 } else { inter / uni }
 }
 
+/// Sorts candidate boxes by confidence descending and runs greedy per-class IoU NMS.
+pub fn nms_det_boxes(move cands: Vec<DetBox>, iou_thresh: f64) -> Vec<DetBox> {
+    cands.sort_by { a, b => b.score_milli.cmp(a.score_milli) }
+
+    let kept: Vec<DetBox> = []
+    for cand in cands.view_of() {
+        let suppressed = for prev in kept.view_of() {
+            if prev.cls == cand.cls && box_iou(prev, cand) >= iou_thresh {
+                break true
+            }
+        } else {
+            false
+        }
+        if !suppressed {
+            kept.push(cand)
+            if kept.len() >= 64 { break }
+        }
+    }
+    kept
+}
+
 /// Pure-Blood YOLOv8 `[84, anchors]` output decoder + letterbox unprojection +
 /// greedy per-class IoU Non-Maximum Suppression.
 pub fn decode_yolov8_nms(
@@ -348,26 +369,10 @@ pub fn decode_yolov8_nms(
             a += 1
         }
     }
-    cands.sort_by { a, b => b.score_milli.cmp(a.score_milli) }
-
-    let kept: Vec<DetBox> = []
-    for cand in cands.view_of() {
-        let suppressed = for prev in kept.view_of() {
-            if prev.cls == cand.cls && box_iou(prev, cand) >= iou_thresh {
-                break true
-            }
-        } else {
-            false
-        }
-        if !suppressed {
-            kept.push(cand)
-            if kept.len() >= 64 { break }
-        }
-    }
-    kept
+    nms_det_boxes(move cands, iou_thresh)
 }
 
-priv fn format_det_log_line(
+pub fn format_det_log_line(
     pts_us: i64,
     src_w: u64,
     src_h: u64,

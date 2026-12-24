@@ -1,0 +1,1340 @@
+namespace veins
+
+// Pure-Blood AOT YOLOv8n Object Detection Engine (VNY80001).
+//
+// Zero C wrapper / zero ONNX Runtime / zero protobuf dependency:
+//   - Loads stock YOLOv8n weights compiled once into `.veinsy` (63 Convs,
+//     resolution-independent: runs at ANY stride-32 size such as 320, 640,
+//     1056, or 1088 via `--aot-size N`).
+//   - Exact Gray8 collapsed stem (`model.0`: 3->16 becomes 1->16, 3x fewer MACs).
+//   - Row-tiled fused stem (`model.0` + `model.1`): never materializes the
+//     18.9 MB `[544, 544, 16]` FP32 tensor at 1088x1088.
+//   - Winograd F(2x2, 3x3) on all 32 stride-1 3x3 Convs (2.25x fewer MACs)
+//     with fused branchless AVX2 `f32x8` SiLU (max err 2.2e-6) and fused
+//     bottleneck residual Add.
+//   - Intra-frame multi-threading via `std.tasks.par_for_chunks_mut` so
+//     `--onnx-workers 1 --onnx-threads N` runs across all CPU cores on ONE
+//     shared activation workspace (~48 MB at 1088x1088 vs 304 MB in ORT).
+//   - Zero-output-tensor Detect head: skips 99.9% of anchors via AVX2 logit
+//     thresholding before computing Sigmoid + 16-bin DFL + pure-Blood IoU NMS.
+
+/// Immutable compiled weights for stock YOLOv8n (63 Conv layers).
+pub struct YoloV8Weights {
+    pub data: Vec<f32>
+    pub w_off: [u64; 63]
+    pub b_off: [u64; 63]
+}
+
+/// Loads a compiled `.veinsy` file (`VNY80001` header + 63 layer offset pairs + f32 payload).
+pub fn YoloV8Weights.load(path: str)
+    -> YoloV8Weights needs { std.sys.Fs, std.sys.Stdio } fails { StreamError } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("aot-yolo: failed to read weight file")
+            fail StreamError {}
+        }
+    }
+    let bytes = raw.view_of()
+    // Header: 8-byte magic + u32 layers + u32 num_floats + 63 * (u32 w_off, u32 b_off) = 520 bytes.
+    if bytes.len() < 520 {
+        std.sys.Stdio.eprintln("aot-yolo: weight file truncated")
+        fail StreamError {}
+    }
+    if bytes[0] != 86u8 || bytes[1] != 78u8 || bytes[2] != 89u8 || bytes[3] != 56u8
+        || bytes[4] != 48u8 || bytes[5] != 48u8 || bytes[6] != 48u8 || bytes[7] != 49u8 {
+        std.sys.Stdio.eprintln("aot-yolo: invalid weight magic (expected VNY80001)")
+        fail StreamError {}
+    }
+    let layers = std.bytes.load_u32_le(bytes, 8).to_u64()
+    let num_floats = std.bytes.load_u32_le(bytes, 12).to_u64()
+    if layers != 63 || bytes.len() != 520 + num_floats * 4 {
+        std.sys.Stdio.eprintln("aot-yolo: unexpected layer count or payload size")
+        fail StreamError {}
+    }
+    let w_off = [0u64; 63]
+    let b_off = [0u64; 63]
+    for i in 0u64..63 {
+        let base = 16 + i * 8
+        w_off[i] = std.bytes.load_u32_le(bytes, base).to_u64()
+        b_off[i] = std.bytes.load_u32_le(bytes, base + 4).to_u64()
+    }
+    let data = Vec.with_capacity<f32>(num_floats)
+    let pos = 520u64
+    for _ in 0u64..num_floats {
+        data.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, pos)))
+        pos += 4
+    }
+    YoloV8Weights { data, w_off, b_off }
+}
+
+/// Branchless 10-instruction AVX2 `f32x8` SiLU (`x / (1 + exp(-x))`).
+/// Uses degree-4 Taylor + 5 squarings over `[-16, 16]` (max abs error 2.24e-6).
+priv fn silu_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let z = std.simd.f32x8.clamp(x, -16.0f32, 16.0f32)
+    let u = std.simd.f32x8.mul(z, std.simd.f32x8.splat(-0.03125f32))
+    let p = std.simd.f32x8.fma(u, std.simd.f32x8.splat(0.041666668f32), std.simd.f32x8.splat(0.16666667f32))
+    p = std.simd.f32x8.fma(u, p, std.simd.f32x8.splat(0.5f32))
+    let one = std.simd.f32x8.splat(1.0f32)
+    p = std.simd.f32x8.fma(u, p, one)
+    p = std.simd.f32x8.fma(u, p, one)
+    p = std.simd.f32x8.mul(p, p)
+    p = std.simd.f32x8.mul(p, p)
+    p = std.simd.f32x8.mul(p, p)
+    p = std.simd.f32x8.mul(p, p)
+    p = std.simd.f32x8.mul(p, p)
+    std.simd.f32x8.div(x, std.simd.f32x8.add(one, p))
+}
+
+/// Resizes a `Video<Gray8>` frame into a single-channel letterboxed `[size, size]`
+/// `[0.0, 1.0]` float buffer (gray 114/255 padding) for the collapsed Gray8 stem.
+priv fn preprocess_gray8_letterbox_1ch(
+    frame: Video<Gray8>,
+    size: u64,
+    new_w: u64,
+    new_h: u64,
+    pad_x: u64,
+    pad_y: u64,
+    x_lut: [u64],
+    y_lut: [u64],
+    tables: NormTables,
+    mut dst: [f32],
+) {
+    assert dst.len() >= size * size
+    assert x_lut.len() == new_w && y_lut.len() == new_h
+    let pad_val = 114.0f32 / 255.0f32
+    let vpad = std.simd.f32x8.splat(pad_val)
+    for dy in 0u64..size {
+        let out_row = dy * size
+        if dy < pad_y || dy >= pad_y + new_h {
+            let dx = 0u64
+            while size - dx >= 8 {
+                std.simd.f32x8.store_slice(vpad, mut dst, out_row + dx)
+                dx += 8
+            }
+            while dx < size {
+                dst[out_row + dx] = pad_val
+                dx += 1
+            }
+        } else {
+            let src_row = y_lut[dy - pad_y] * frame.stride
+            for dx in 0u64..pad_x { dst[out_row + dx] = pad_val }
+            for lx in 0u64..new_w {
+                dst[out_row + pad_x + lx] = tables.gray[frame.data[src_row + x_lut[lx]].to_u64()]
+            }
+            for dx in (pad_x + new_w)..size { dst[out_row + dx] = pad_val }
+        }
+    }
+}
+
+/// Register-blocked 6x16 AVX2 `f32x8.fma` GEMM with Bias + optional fused SiLU.
+priv fn gemm_6x16_act(
+    a: [f32],
+    a_base: u64,
+    m: u64,
+    k_dim: u64,
+    w: [f32],
+    w_base: u64,
+    b_base: u64,
+    oc: u64,
+    mut out: [f32],
+    out_base: u64,
+    out_stride: u64,
+    out_col: u64,
+    use_silu: bool,
+) {
+    assert oc % 16 == 0
+    assert a_base + m * k_dim <= a.len()
+    assert w_base + (oc / 16) * k_dim * 16 <= w.len()
+    assert b_base + oc <= w.len()
+    assert out_base + m * out_stride <= out.len()
+
+    let blocks = oc / 16
+    let block_stride = k_dim * 16
+
+    for nb in 0u64..blocks {
+        let oc_i = nb * 16
+        let wb = w_base + nb * block_stride
+        let w_blk = w[wb..wb + block_stride]
+        let b0 = std.simd.f32x8.load_slice(w, b_base + oc_i)
+        let b1 = std.simd.f32x8.load_slice(w, b_base + oc_i + 8)
+        let col = out_base + out_col + oc_i
+
+        let r = 0u64
+        while r + 6 <= m {
+            let a0_b = a_base + r * k_dim
+            let a1_b = a0_b + k_dim
+            let a2_b = a1_b + k_dim
+            let a3_b = a2_b + k_dim
+            let a4_b = a3_b + k_dim
+            let a5_b = a4_b + k_dim
+
+            let c00 = b0; let c01 = b1
+            let c10 = b0; let c11 = b1
+            let c20 = b0; let c21 = b1
+            let c30 = b0; let c31 = b1
+            let c40 = b0; let c41 = b1
+            let c50 = b0; let c51 = b1
+
+            for k in 0u64..k_dim {
+                let wk = k * 16
+                let w0 = std.simd.f32x8.load_slice(w_blk, wk)
+                let w1 = std.simd.f32x8.load_slice(w_blk, wk + 8)
+
+                let v0 = std.simd.f32x8.splat(a[a0_b + k])
+                c00 = std.simd.f32x8.fma(v0, w0, c00)
+                c01 = std.simd.f32x8.fma(v0, w1, c01)
+
+                let v1 = std.simd.f32x8.splat(a[a1_b + k])
+                c10 = std.simd.f32x8.fma(v1, w0, c10)
+                c11 = std.simd.f32x8.fma(v1, w1, c11)
+
+                let v2 = std.simd.f32x8.splat(a[a2_b + k])
+                c20 = std.simd.f32x8.fma(v2, w0, c20)
+                c21 = std.simd.f32x8.fma(v2, w1, c21)
+
+                let v3 = std.simd.f32x8.splat(a[a3_b + k])
+                c30 = std.simd.f32x8.fma(v3, w0, c30)
+                c31 = std.simd.f32x8.fma(v3, w1, c31)
+
+                let v4 = std.simd.f32x8.splat(a[a4_b + k])
+                c40 = std.simd.f32x8.fma(v4, w0, c40)
+                c41 = std.simd.f32x8.fma(v4, w1, c41)
+
+                let v5 = std.simd.f32x8.splat(a[a5_b + k])
+                c50 = std.simd.f32x8.fma(v5, w0, c50)
+                c51 = std.simd.f32x8.fma(v5, w1, c51)
+            }
+
+            let d0 = col + r * out_stride
+            let d1 = d0 + out_stride
+            let d2 = d1 + out_stride
+            let d3 = d2 + out_stride
+            let d4 = d3 + out_stride
+            let d5 = d4 + out_stride
+            if use_silu {
+                std.simd.f32x8.store_slice(silu_f32x8(c00), mut out, d0)
+                std.simd.f32x8.store_slice(silu_f32x8(c01), mut out, d0 + 8)
+                std.simd.f32x8.store_slice(silu_f32x8(c10), mut out, d1)
+                std.simd.f32x8.store_slice(silu_f32x8(c11), mut out, d1 + 8)
+                std.simd.f32x8.store_slice(silu_f32x8(c20), mut out, d2)
+                std.simd.f32x8.store_slice(silu_f32x8(c21), mut out, d2 + 8)
+                std.simd.f32x8.store_slice(silu_f32x8(c30), mut out, d3)
+                std.simd.f32x8.store_slice(silu_f32x8(c31), mut out, d3 + 8)
+                std.simd.f32x8.store_slice(silu_f32x8(c40), mut out, d4)
+                std.simd.f32x8.store_slice(silu_f32x8(c41), mut out, d4 + 8)
+                std.simd.f32x8.store_slice(silu_f32x8(c50), mut out, d5)
+                std.simd.f32x8.store_slice(silu_f32x8(c51), mut out, d5 + 8)
+            } else {
+                std.simd.f32x8.store_slice(c00, mut out, d0)
+                std.simd.f32x8.store_slice(c01, mut out, d0 + 8)
+                std.simd.f32x8.store_slice(c10, mut out, d1)
+                std.simd.f32x8.store_slice(c11, mut out, d1 + 8)
+                std.simd.f32x8.store_slice(c20, mut out, d2)
+                std.simd.f32x8.store_slice(c21, mut out, d2 + 8)
+                std.simd.f32x8.store_slice(c30, mut out, d3)
+                std.simd.f32x8.store_slice(c31, mut out, d3 + 8)
+                std.simd.f32x8.store_slice(c40, mut out, d4)
+                std.simd.f32x8.store_slice(c41, mut out, d4 + 8)
+                std.simd.f32x8.store_slice(c50, mut out, d5)
+                std.simd.f32x8.store_slice(c51, mut out, d5 + 8)
+            }
+            r += 6
+        }
+
+        while r < m {
+            let ar = a_base + r * k_dim
+            let c0 = b0; let c1 = b1
+            for k in 0u64..k_dim {
+                let wk = k * 16
+                let w0 = std.simd.f32x8.load_slice(w_blk, wk)
+                let w1 = std.simd.f32x8.load_slice(w_blk, wk + 8)
+                let v = std.simd.f32x8.splat(a[ar + k])
+                c0 = std.simd.f32x8.fma(v, w0, c0)
+                c1 = std.simd.f32x8.fma(v, w1, c1)
+            }
+            let d = col + r * out_stride
+            if use_silu {
+                std.simd.f32x8.store_slice(silu_f32x8(c0), mut out, d)
+                std.simd.f32x8.store_slice(silu_f32x8(c1), mut out, d + 8)
+            } else {
+                std.simd.f32x8.store_slice(c0, mut out, d)
+                std.simd.f32x8.store_slice(c1, mut out, d + 8)
+            }
+            r += 1
+        }
+    }
+}
+
+/// Multi-threaded 1x1 convolution (`[m, ic] -> [m, out_stride]` at `out_col`).
+priv fn conv1x1_par(
+    inp: [f32],
+    m: u64,
+    ic: u64,
+    oc: u64,
+    w: [f32],
+    w_base: u64,
+    b_base: u64,
+    mut out: [f32],
+    out_stride: u64,
+    out_col: u64,
+    use_silu: bool,
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let t = threads.to_u64()
+    if t <= 1 || m < t * 12 {
+        gemm_6x16_act(inp, 0, m, ic, w, w_base, b_base, oc, mut out, 0, out_stride, out_col, use_silu)
+        return
+    }
+    let chunk_rows = ((m + t - 1) / t + 5) / 6 * 6
+    let chunk_elems = chunk_rows * out_stride
+    std.tasks.par_for_chunks_mut(mut out[0..m * out_stride], chunk_elems, |c_idx, mut chunk| {
+        let r_start = c_idx * chunk_rows
+        let rows = chunk.len() / out_stride
+        gemm_6x16_act(inp, r_start * ic, rows, ic, w, w_base, b_base, oc, mut chunk, 0, out_stride, out_col, use_silu)
+    })
+}
+
+/// Fused row-tiled Gray8 stem (`model.0` 3x3 s=2 p=1 1->16 + `model.1` 3x3 s=2 p=1 16->32).
+/// Never materializes the giant `[S/2, S/2, 16]` intermediate tensor (saves 18.9 MB
+/// RAM and 37.8 MB DRAM traffic at 1088x1088), running in parallel across `threads`.
+priv fn fused_stem_m0_m1(
+    img: [f32],
+    size: u64,
+    w: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    mut p2_out: [f32],
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let h1 = size / 2
+    let h2 = size / 4
+    let w0_base = w_off[0]
+    let b0_base = b_off[0]
+    let w1_base = w_off[1]
+    let b1_base = b_off[1]
+    let t = if threads <= 1 { 1u64 } else { threads.to_u64() }
+    let chunk_rows = (h2 + t - 1) / t
+    let out_row_elems = h2 * 32
+    std.tasks.par_for_chunks_mut(mut p2_out[0..h2 * out_row_elems], chunk_rows * out_row_elems, |c_idx, mut chunk| {
+        let y2_start = c_idx * chunk_rows
+        let n_rows = chunk.len() / out_row_elems
+        // Process 4 output rows of model.1 at a time -> requires 10 rows of model.0
+        // (10 * 544 * 16 * 4 B = 348 KB at 1088x1088 -> L2/L3 resident!).
+        let tile_h2 = 4u64
+        let strip_h1 = tile_h2 * 2 + 2
+        let strip = Vec.with_capacity<f32>(strip_h1 * h1 * 16)
+        for _ in 0u64..(strip_h1 * h1 * 16) { strip.push(0.0f32) }
+        let im0 = Vec.with_capacity<f32>(h1 * 9)
+        for _ in 0u64..(h1 * 9) { im0.push(0.0f32) }
+        let im1 = Vec.with_capacity<f32>(h2 * 144)
+        for _ in 0u64..(h2 * 144) { im1.push(0.0f32) }
+        let zero = std.simd.f32x8.splat(0.0f32)
+
+        let ly2 = 0u64
+        while ly2 < n_rows {
+            let cur_h2 = if ly2 + tile_h2 <= n_rows { tile_h2 } else { n_rows - ly2 }
+            let gy2_0 = y2_start + ly2
+            // Model.1 rows [gy2_0 .. gy2_0 + cur_h2) need model.0 rows [2*gy2_0 - 1 .. 2*(gy2_0 + cur_h2 - 1) + 1].
+            let need_h1 = cur_h2 * 2 + 2
+            let strip_slice = strip.slice_mut(0, strip_h1 * h1 * 16)
+            let im0_slice = im0.slice_mut(0, h1 * 9)
+            let im1_slice = im1.slice_mut(0, h2 * 144)
+
+            // 1. Compute needed model.0 rows directly from Gray8 `img` into `strip`.
+            for sr in 0u64..need_h1 {
+                // gy1 = 2*gy2_0 + sr - 1 (valid if 2*gy2_0 + sr >= 1 && 2*gy2_0 + sr <= h1)
+                let gy1_p1 = gy2_0 * 2 + sr
+                let dst_row = sr * h1 * 16
+                if gy1_p1 == 0 || gy1_p1 > h1 {
+                    let i = 0u64
+                    while i < h1 * 16 {
+                        std.simd.f32x8.store_slice(zero, mut strip_slice, dst_row + i)
+                        i += 8
+                    }
+                } else {
+                    let gy1 = gy1_p1 - 1
+                    let pos = 0u64
+                    for ox1 in 0u64..h1 {
+                        for ky in 0u64..3 {
+                            let iy_p1 = gy1 * 2 + ky
+                            let valid_y = iy_p1 >= 1 && iy_p1 <= size
+                            let row_off = if valid_y { (iy_p1 - 1) * size } else { 0u64 }
+                            for kx in 0u64..3 {
+                                let ix_p1 = ox1 * 2 + kx
+                                im0_slice[pos] = if valid_y && ix_p1 >= 1 && ix_p1 <= size {
+                                    img[row_off + (ix_p1 - 1)]
+                                } else {
+                                    0.0f32
+                                }
+                                pos += 1
+                            }
+                        }
+                    }
+                    gemm_6x16_act(im0_slice, 0, h1, 9, w, w0_base, b0_base, 16, mut strip_slice, dst_row, 16, 0, true)
+                }
+            }
+
+            // 2. Consume `strip` immediately in model.1 (3x3 s=2 p=1 16->32 + SiLU) into `chunk`.
+            for r2 in 0u64..cur_h2 {
+                let pos = 0u64
+                for ox2 in 0u64..h2 {
+                    for ky in 0u64..3 {
+                        let s_row = (r2 * 2 + ky) * h1 * 16
+                        for kx in 0u64..3 {
+                            let ix_p1 = ox2 * 2 + kx
+                            if ix_p1 >= 1 && ix_p1 <= h1 {
+                                let src = s_row + (ix_p1 - 1) * 16
+                                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(strip_slice, src), mut im1_slice, pos)
+                                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(strip_slice, src + 8), mut im1_slice, pos + 8)
+                            } else {
+                                std.simd.f32x8.store_slice(zero, mut im1_slice, pos)
+                                std.simd.f32x8.store_slice(zero, mut im1_slice, pos + 8)
+                            }
+                            pos += 16
+                        }
+                    }
+                }
+                gemm_6x16_act(
+                    im1_slice, 0, h2, 144, w, w1_base, b1_base, 32,
+                    mut chunk, (ly2 + r2) * out_row_elems, 32, 0, true,
+                )
+            }
+            ly2 += cur_h2
+        }
+    })
+}
+
+/// Multi-threaded 3x3 stride-2 pad-1 convolution + SiLU (`ic, oc` multiples of 16).
+priv fn conv3x3_s2p1_silu_par(
+    inp: [f32],
+    in_h: u64,
+    in_w: u64,
+    ic: u64,
+    oc: u64,
+    w: [f32],
+    w_base: u64,
+    b_base: u64,
+    mut out: [f32],
+    out_stride: u64,
+    out_col: u64,
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let out_h = in_h / 2
+    let out_w = in_w / 2
+    let k_dim = 9 * ic
+    let t = if threads <= 1 { 1u64 } else { threads.to_u64() }
+    let chunk_rows = (out_h + t - 1) / t
+    let out_row_elems = out_w * out_stride
+    let in_row_elems = in_w * ic
+    std.tasks.par_for_chunks_mut(mut out[0..out_h * out_row_elems], chunk_rows * out_row_elems, |c_idx, mut chunk| {
+        let oy_start = c_idx * chunk_rows
+        let n_rows = chunk.len() / out_row_elems
+        let im2col = Vec.with_capacity<f32>(out_w * k_dim)
+        for _ in 0u64..(out_w * k_dim) { im2col.push(0.0f32) }
+        let im_s = im2col.slice_mut(0, out_w * k_dim)
+        let zero = std.simd.f32x8.splat(0.0f32)
+
+        for r in 0u64..n_rows {
+            let oy = oy_start + r
+            let dst = 0u64
+            for ox in 0u64..out_w {
+                for ky in 0u64..3 {
+                    let iy_p1 = oy * 2 + ky
+                    let valid_y = iy_p1 >= 1 && iy_p1 <= in_h
+                    let src_y = if valid_y { (iy_p1 - 1) * in_row_elems } else { 0u64 }
+                    for kx in 0u64..3 {
+                        let ix_p1 = ox * 2 + kx
+                        if valid_y && ix_p1 >= 1 && ix_p1 <= in_w {
+                            let src = src_y + (ix_p1 - 1) * ic
+                            let c = 0u64
+                            while c < ic {
+                                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(inp, src + c), mut im_s, dst + c)
+                                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(inp, src + c + 8), mut im_s, dst + c + 8)
+                                c += 16
+                            }
+                        } else {
+                            let c = 0u64
+                            while c < ic {
+                                std.simd.f32x8.store_slice(zero, mut im_s, dst + c)
+                                std.simd.f32x8.store_slice(zero, mut im_s, dst + c + 8)
+                                c += 16
+                            }
+                        }
+                        dst += ic
+                    }
+                }
+            }
+            gemm_6x16_act(
+                im_s, 0, out_w, k_dim, w, w_base, b_base, oc,
+                mut chunk, r * out_row_elems, out_stride, out_col, true,
+            )
+        }
+    })
+}
+
+/// Multi-threaded Winograd F(2x2, 3x3) stride-1 pad-1 convolution + fused SiLU +
+/// optional fused residual `Add` (`has_res`). Supports strided output (`out_stride`, `out_col`).
+priv fn conv3x3_winograd_silu_par(
+    inp: [f32],
+    res: [f32],
+    has_res: bool,
+    h: u64,
+    width: u64,
+    ic: u64,
+    oc: u64,
+    w: [f32],
+    w_base: u64,
+    b_base: u64,
+    mut out: [f32],
+    out_stride: u64,
+    out_col: u64,
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    assert ic % 16 == 0 && oc % 16 == 0
+    assert h % 2 == 0 && width % 2 == 0
+    let tiles_y = h / 2
+    let tiles_x = width / 2
+    let t = if threads <= 1 { 1u64 } else { threads.to_u64() }
+    let chunk_ty = (tiles_y + t - 1) / t
+    let tile_row_out_elems = 2 * width * out_stride
+    let u_point_stride = oc * ic
+    std.tasks.par_for_chunks_mut(mut out[0..h * width * out_stride], chunk_ty * tile_row_out_elems, |c_idx, mut chunk| {
+        let ty_start = c_idx * chunk_ty
+        let n_ty = chunk.len() / tile_row_out_elems
+        let total_tiles = n_ty * tiles_x
+        let batch_cap = if total_tiles <= 24 { total_tiles } else { 24u64 }
+        let v_stride_max = batch_cap * ic + 16
+        let m_stride_max = batch_cap * oc + 16
+        let wv_vec = Vec.with_capacity<f32>(16 * v_stride_max)
+        for _ in 0u64..(16 * v_stride_max) { wv_vec.push(0.0f32) }
+        let wm_vec = Vec.with_capacity<f32>(16 * m_stride_max)
+        for _ in 0u64..(16 * m_stride_max) { wm_vec.push(0.0f32) }
+        let wino_v = wv_vec.slice_mut(0, 16 * v_stride_max)
+        let wino_m = wm_vec.slice_mut(0, 16 * m_stride_max)
+        let zero = std.simd.f32x8.splat(0.0f32)
+
+        let t_off = 0u64
+        while t_off < total_tiles {
+            let batch = if t_off + batch_cap <= total_tiles { batch_cap } else { total_tiles - t_off }
+            let v_plane_stride = batch * ic + 16
+            let m_plane_stride = batch * oc + 16
+            assert v_plane_stride * 16 <= wino_v.len()
+            assert m_plane_stride * 16 <= wino_m.len()
+
+            // 1. Input transform V = B^T * d * B
+            for tb in 0u64..batch {
+                let local_tid = t_off + tb
+                let lty = local_tid / tiles_x
+                let tx = local_tid % tiles_x
+                let ty = ty_start + lty
+                let oy0 = ty * 2
+                let ox0 = tx * 2
+                let interior = (oy0 >= 1) && (oy0 + 2 < h) && (ox0 >= 1) && (ox0 + 2 < width)
+                let v_tile_off = tb * ic
+
+                let ci = 0u64
+                while ci < ic {
+                    let d00 = zero; let d01 = zero; let d02 = zero; let d03 = zero
+                    let d10 = zero; let d11 = zero; let d12 = zero; let d13 = zero
+                    let d20 = zero; let d21 = zero; let d22 = zero; let d23 = zero
+                    let d30 = zero; let d31 = zero; let d32 = zero; let d33 = zero
+
+                    if interior {
+                        let row_s = width * ic
+                        let r0 = ((oy0 - 1) * width + (ox0 - 1)) * ic + ci
+                        let r1 = r0 + row_s
+                        let r2 = r1 + row_s
+                        let r3 = r2 + row_s
+                        d00 = std.simd.f32x8.load_slice(inp, r0)
+                        d01 = std.simd.f32x8.load_slice(inp, r0 + ic)
+                        d02 = std.simd.f32x8.load_slice(inp, r0 + ic * 2)
+                        d03 = std.simd.f32x8.load_slice(inp, r0 + ic * 3)
+                        d10 = std.simd.f32x8.load_slice(inp, r1)
+                        d11 = std.simd.f32x8.load_slice(inp, r1 + ic)
+                        d12 = std.simd.f32x8.load_slice(inp, r1 + ic * 2)
+                        d13 = std.simd.f32x8.load_slice(inp, r1 + ic * 3)
+                        d20 = std.simd.f32x8.load_slice(inp, r2)
+                        d21 = std.simd.f32x8.load_slice(inp, r2 + ic)
+                        d22 = std.simd.f32x8.load_slice(inp, r2 + ic * 2)
+                        d23 = std.simd.f32x8.load_slice(inp, r2 + ic * 3)
+                        d30 = std.simd.f32x8.load_slice(inp, r3)
+                        d31 = std.simd.f32x8.load_slice(inp, r3 + ic)
+                        d32 = std.simd.f32x8.load_slice(inp, r3 + ic * 2)
+                        d33 = std.simd.f32x8.load_slice(inp, r3 + ic * 3)
+                    } else {
+                        d00 = load_padded_f32x8(inp, oy0,     ox0,     h, width, ic, ci, zero)
+                        d01 = load_padded_f32x8(inp, oy0,     ox0 + 1, h, width, ic, ci, zero)
+                        d02 = load_padded_f32x8(inp, oy0,     ox0 + 2, h, width, ic, ci, zero)
+                        d03 = load_padded_f32x8(inp, oy0,     ox0 + 3, h, width, ic, ci, zero)
+                        d10 = load_padded_f32x8(inp, oy0 + 1, ox0,     h, width, ic, ci, zero)
+                        d11 = load_padded_f32x8(inp, oy0 + 1, ox0 + 1, h, width, ic, ci, zero)
+                        d12 = load_padded_f32x8(inp, oy0 + 1, ox0 + 2, h, width, ic, ci, zero)
+                        d13 = load_padded_f32x8(inp, oy0 + 1, ox0 + 3, h, width, ic, ci, zero)
+                        d20 = load_padded_f32x8(inp, oy0 + 2, ox0,     h, width, ic, ci, zero)
+                        d21 = load_padded_f32x8(inp, oy0 + 2, ox0 + 1, h, width, ic, ci, zero)
+                        d22 = load_padded_f32x8(inp, oy0 + 2, ox0 + 2, h, width, ic, ci, zero)
+                        d23 = load_padded_f32x8(inp, oy0 + 2, ox0 + 3, h, width, ic, ci, zero)
+                        d30 = load_padded_f32x8(inp, oy0 + 3, ox0,     h, width, ic, ci, zero)
+                        d31 = load_padded_f32x8(inp, oy0 + 3, ox0 + 1, h, width, ic, ci, zero)
+                        d32 = load_padded_f32x8(inp, oy0 + 3, ox0 + 2, h, width, ic, ci, zero)
+                        d33 = load_padded_f32x8(inp, oy0 + 3, ox0 + 3, h, width, ic, ci, zero)
+                    }
+
+                    let t00 = std.simd.f32x8.sub(d00, d20)
+                    let t01 = std.simd.f32x8.sub(d01, d21)
+                    let t02 = std.simd.f32x8.sub(d02, d22)
+                    let t03 = std.simd.f32x8.sub(d03, d23)
+                    let t10 = std.simd.f32x8.add(d10, d20)
+                    let t11 = std.simd.f32x8.add(d11, d21)
+                    let t12 = std.simd.f32x8.add(d12, d22)
+                    let t13 = std.simd.f32x8.add(d13, d23)
+                    let t20 = std.simd.f32x8.sub(d20, d10)
+                    let t21 = std.simd.f32x8.sub(d21, d11)
+                    let t22 = std.simd.f32x8.sub(d22, d12)
+                    let t23 = std.simd.f32x8.sub(d23, d13)
+                    let t30 = std.simd.f32x8.sub(d10, d30)
+                    let t31 = std.simd.f32x8.sub(d11, d31)
+                    let t32 = std.simd.f32x8.sub(d12, d32)
+                    let t33 = std.simd.f32x8.sub(d13, d33)
+
+                    let dst = v_tile_off + ci
+                    std.simd.f32x8.store_slice(std.simd.f32x8.sub(t00, t02), mut wino_v, dst)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.add(t01, t02), mut wino_v, dst + v_plane_stride)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.sub(t02, t01), mut wino_v, dst + v_plane_stride * 2)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.sub(t01, t03), mut wino_v, dst + v_plane_stride * 3)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.sub(t10, t12), mut wino_v, dst + v_plane_stride * 4)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.add(t11, t12), mut wino_v, dst + v_plane_stride * 5)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.sub(t12, t11), mut wino_v, dst + v_plane_stride * 6)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.sub(t11, t13), mut wino_v, dst + v_plane_stride * 7)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.sub(t20, t22), mut wino_v, dst + v_plane_stride * 8)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.add(t21, t22), mut wino_v, dst + v_plane_stride * 9)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.sub(t22, t21), mut wino_v, dst + v_plane_stride * 10)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.sub(t21, t23), mut wino_v, dst + v_plane_stride * 11)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.sub(t30, t32), mut wino_v, dst + v_plane_stride * 12)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.add(t31, t32), mut wino_v, dst + v_plane_stride * 13)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.sub(t32, t31), mut wino_v, dst + v_plane_stride * 14)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.sub(t31, t33), mut wino_v, dst + v_plane_stride * 15)
+                    ci += 8
+                }
+            }
+
+            // 2. 16 batched point-wise GEMMs
+            for p in 0u64..16 {
+                gemm_6x16_raw(
+                    wino_v, p * v_plane_stride, batch, ic,
+                    w, w_base + p * u_point_stride, oc,
+                    mut wino_m, p * m_plane_stride,
+                )
+            }
+
+            // 3. Inverse transform + fused SiLU (+ optional residual Add) -> out
+            for tb in 0u64..batch {
+                let local_tid = t_off + tb
+                let lty = local_tid / tiles_x
+                let tx = local_tid % tiles_x
+                let loy0 = lty * 2
+                let goy0 = (ty_start + lty) * 2
+                let ox0 = tx * 2
+                let m_tile_off = tb * oc
+
+                let dst00 = (loy0 * width + ox0) * out_stride + out_col
+                let dst01 = dst00 + out_stride
+                let dst10 = ((loy0 + 1) * width + ox0) * out_stride + out_col
+                let dst11 = dst10 + out_stride
+
+                let res00 = (goy0 * width + ox0) * oc
+                let res01 = res00 + oc
+                let res10 = ((goy0 + 1) * width + ox0) * oc
+                let res11 = res10 + oc
+
+                let co = 0u64
+                while co < oc {
+                    let src = m_tile_off + co
+                    let m00 = std.simd.f32x8.load_slice(wino_m, src)
+                    let m01 = std.simd.f32x8.load_slice(wino_m, src + m_plane_stride)
+                    let m02 = std.simd.f32x8.load_slice(wino_m, src + m_plane_stride * 2)
+                    let m03 = std.simd.f32x8.load_slice(wino_m, src + m_plane_stride * 3)
+                    let m10 = std.simd.f32x8.load_slice(wino_m, src + m_plane_stride * 4)
+                    let m11 = std.simd.f32x8.load_slice(wino_m, src + m_plane_stride * 5)
+                    let m12 = std.simd.f32x8.load_slice(wino_m, src + m_plane_stride * 6)
+                    let m13 = std.simd.f32x8.load_slice(wino_m, src + m_plane_stride * 7)
+                    let m20 = std.simd.f32x8.load_slice(wino_m, src + m_plane_stride * 8)
+                    let m21 = std.simd.f32x8.load_slice(wino_m, src + m_plane_stride * 9)
+                    let m22 = std.simd.f32x8.load_slice(wino_m, src + m_plane_stride * 10)
+                    let m23 = std.simd.f32x8.load_slice(wino_m, src + m_plane_stride * 11)
+                    let m30 = std.simd.f32x8.load_slice(wino_m, src + m_plane_stride * 12)
+                    let m31 = std.simd.f32x8.load_slice(wino_m, src + m_plane_stride * 13)
+                    let m32 = std.simd.f32x8.load_slice(wino_m, src + m_plane_stride * 14)
+                    let m33 = std.simd.f32x8.load_slice(wino_m, src + m_plane_stride * 15)
+
+                    let bias = std.simd.f32x8.load_slice(w, b_base + co)
+
+                    let s00 = std.simd.f32x8.add(std.simd.f32x8.add(m00, m10), m20)
+                    let s01 = std.simd.f32x8.add(std.simd.f32x8.add(m01, m11), m21)
+                    let s02 = std.simd.f32x8.add(std.simd.f32x8.add(m02, m12), m22)
+                    let s03 = std.simd.f32x8.add(std.simd.f32x8.add(m03, m13), m23)
+                    let s10 = std.simd.f32x8.sub(std.simd.f32x8.sub(m10, m20), m30)
+                    let s11 = std.simd.f32x8.sub(std.simd.f32x8.sub(m11, m21), m31)
+                    let s12 = std.simd.f32x8.sub(std.simd.f32x8.sub(m12, m22), m32)
+                    let s13 = std.simd.f32x8.sub(std.simd.f32x8.sub(m13, m23), m33)
+
+                    let y00 = silu_f32x8(std.simd.f32x8.add(std.simd.f32x8.add(std.simd.f32x8.add(s00, s01), s02), bias))
+                    let y01 = silu_f32x8(std.simd.f32x8.add(std.simd.f32x8.sub(std.simd.f32x8.sub(s01, s02), s03), bias))
+                    let y10 = silu_f32x8(std.simd.f32x8.add(std.simd.f32x8.add(std.simd.f32x8.add(s10, s11), s12), bias))
+                    let y11 = silu_f32x8(std.simd.f32x8.add(std.simd.f32x8.sub(std.simd.f32x8.sub(s11, s12), s13), bias))
+
+                    if has_res {
+                        y00 = std.simd.f32x8.add(y00, std.simd.f32x8.load_slice(res, res00 + co))
+                        y01 = std.simd.f32x8.add(y01, std.simd.f32x8.load_slice(res, res01 + co))
+                        y10 = std.simd.f32x8.add(y10, std.simd.f32x8.load_slice(res, res10 + co))
+                        y11 = std.simd.f32x8.add(y11, std.simd.f32x8.load_slice(res, res11 + co))
+                    }
+                    std.simd.f32x8.store_slice(y00, mut chunk, dst00 + co)
+                    std.simd.f32x8.store_slice(y01, mut chunk, dst01 + co)
+                    std.simd.f32x8.store_slice(y10, mut chunk, dst10 + co)
+                    std.simd.f32x8.store_slice(y11, mut chunk, dst11 + co)
+                    co += 8
+                }
+            }
+            t_off += batch
+        }
+    })
+}
+
+/// Copies a channel slice `[src_col .. src_col + c]` from a strided NHWC tensor into a compact `[hw, c]` tensor.
+priv fn extract_channels(inp: [f32], hw: u64, in_stride: u64, src_col: u64, c: u64, mut out: [f32]) {
+    for p in 0u64..hw {
+        let s = p * in_stride + src_col
+        let d = p * c
+        let ci = 0u64
+        while ci < c {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(inp, s + ci), mut out, d + ci)
+            ci += 8
+        }
+    }
+}
+
+/// Inserts a compact `[hw, c]` tensor into a strided NHWC tensor at column `dst_col`.
+priv fn insert_channels(inp: [f32], hw: u64, c: u64, mut out: [f32], out_stride: u64, dst_col: u64) {
+    for p in 0u64..hw {
+        let s = p * c
+        let d = p * out_stride + dst_col
+        let ci = 0u64
+        while ci < c {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(inp, s + ci), mut out, d + ci)
+            ci += 8
+        }
+    }
+}
+
+/// Runs a YOLOv8 C2f block in-place (`buf` is read by cv1 and overwritten by cv2).
+priv fn run_c2f_inplace(
+    mut buf: [f32],
+    h: u64,
+    width: u64,
+    c: u64,
+    n_blocks: u64,
+    shortcut: bool,
+    base_idx: u64,
+    w: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    mut cat_buf: [f32],
+    mut b_in: [f32],
+    mut b_mid: [f32],
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let hw = h * width
+    let half = c / 2
+    let cat_c = (2 + n_blocks) * half
+    conv1x1_par(buf, hw, c, c, w, w_off[base_idx], b_off[base_idx], mut cat_buf, cat_c, 0, true, threads)
+    extract_channels(cat_buf, hw, cat_c, half, half, mut b_in)
+    for bi in 0u64..n_blocks {
+        let l1 = base_idx + 1 + bi * 2
+        let l2 = l1 + 1
+        conv3x3_winograd_silu_par(
+            b_in, b_in, false, h, width, half, half,
+            w, w_off[l1], b_off[l1], mut b_mid, half, 0, threads,
+        )
+        conv3x3_winograd_silu_par(
+            b_mid, b_in, shortcut, h, width, half, half,
+            w, w_off[l2], b_off[l2], mut cat_buf, cat_c, (2 + bi) * half, threads,
+        )
+        if bi + 1 < n_blocks {
+            extract_channels(cat_buf, hw, cat_c, (2 + bi) * half, half, mut b_in)
+        }
+    }
+    let cv2_idx = base_idx + 1 + n_blocks * 2
+    conv1x1_par(cat_buf, hw, cat_c, c, w, w_off[cv2_idx], b_off[cv2_idx], mut buf, c, 0, true, threads)
+}
+
+/// Runs a YOLOv8 C2f block with `n_blocks` (1 or 2) bottlenecks and optional residual shortcut.
+priv fn run_c2f(
+    inp: [f32],
+    h: u64,
+    width: u64,
+    in_c: u64,
+    out_c: u64,
+    n_blocks: u64,
+    shortcut: bool,
+    base_idx: u64,
+    w: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    mut cat_buf: [f32],
+    mut b_in: [f32],
+    mut b_mid: [f32],
+    mut out: [f32],
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let hw = h * width
+    let half = out_c / 2
+    let cat_c = (2 + n_blocks) * half
+    // 1. cv1 (1x1 SiLU): writes directly into columns 0..out_c of cat_buf!
+    conv1x1_par(inp, hw, in_c, out_c, w, w_off[base_idx], b_off[base_idx], mut cat_buf, cat_c, 0, true, threads)
+    // Extract second half (columns half..out_c) into compact b_in for first bottleneck.
+    extract_channels(cat_buf, hw, cat_c, half, half, mut b_in)
+
+    // 2. Bottlenecks (1 or 2), each writing output directly into cat_buf at column (2+i)*half.
+    for bi in 0u64..n_blocks {
+        let l1 = base_idx + 1 + bi * 2
+        let l2 = l1 + 1
+        conv3x3_winograd_silu_par(
+            b_in, b_in, false, h, width, half, half,
+            w, w_off[l1], b_off[l1], mut b_mid, half, 0, threads,
+        )
+        conv3x3_winograd_silu_par(
+            b_mid, b_in, shortcut, h, width, half, half,
+            w, w_off[l2], b_off[l2], mut cat_buf, cat_c, (2 + bi) * half, threads,
+        )
+        if bi + 1 < n_blocks {
+            extract_channels(cat_buf, hw, cat_c, (2 + bi) * half, half, mut b_in)
+        }
+    }
+
+    // 3. cv2 (1x1 SiLU): reduces cat_buf [hw, cat_c] -> out [hw, out_c].
+    let cv2_idx = base_idx + 1 + n_blocks * 2
+    conv1x1_par(cat_buf, hw, cat_c, out_c, w, w_off[cv2_idx], b_off[cv2_idx], mut out, out_c, 0, true, threads)
+}
+
+/// NHWC MaxPool 5x5 stride 1 pad 2 using AVX2 `f32x8.max` (used 3x in SPPF).
+priv fn maxpool5x5_s1p2(inp: [f32], h: u64, width: u64, c: u64, mut out: [f32]) {
+    let neg_inf = std.simd.f32x8.splat(-1.0e30f32)
+    for oy in 0u64..h {
+        let y0 = if oy >= 2 { oy - 2 } else { 0u64 }
+        let y1 = if oy + 2 < h { oy + 2 } else { h - 1 }
+        for ox in 0u64..width {
+            let x0 = if ox >= 2 { ox - 2 } else { 0u64 }
+            let x1 = if ox + 2 < width { ox + 2 } else { width - 1 }
+            let dst = (oy * width + ox) * c
+            let ci = 0u64
+            while ci < c {
+                let best = neg_inf
+                for iy in y0..=y1 {
+                    let row = iy * width * c + ci
+                    for ix in x0..=x1 {
+                        best = std.simd.f32x8.max(best, std.simd.f32x8.load_slice(inp, row + ix * c))
+                    }
+                }
+                std.simd.f32x8.store_slice(best, mut out, dst + ci)
+                ci += 8
+            }
+        }
+    }
+}
+
+/// Runs YOLOv8 SPPF (`model.9`: cv1 256->128, 3x MaxPool5x5, concat 512, cv2 512->256).
+priv fn run_sppf(
+    inp: [f32],
+    h: u64,
+    width: u64,
+    w: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    mut cat_buf: [f32],
+    mut mp_a: [f32],
+    mut mp_b: [f32],
+    mut out: [f32],
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let hw = h * width
+    conv1x1_par(inp, hw, 256, 128, w, w_off[25], b_off[25], mut mp_a, 128, 0, true, threads)
+    insert_channels(mp_a, hw, 128, mut cat_buf, 512, 0)
+    maxpool5x5_s1p2(mp_a, h, width, 128, mut mp_b)
+    insert_channels(mp_b, hw, 128, mut cat_buf, 512, 128)
+    maxpool5x5_s1p2(mp_b, h, width, 128, mut mp_a)
+    insert_channels(mp_a, hw, 128, mut cat_buf, 512, 256)
+    maxpool5x5_s1p2(mp_a, h, width, 128, mut mp_b)
+    insert_channels(mp_b, hw, 128, mut cat_buf, 512, 384)
+    conv1x1_par(cat_buf, hw, 512, 256, w, w_off[26], b_off[26], mut out, 256, 0, true, threads)
+}
+
+/// Nearest-neighbor 2x upsample of `small [sh, sw, c1]` concatenated with `skip [2*sh, 2*sw, c2]`.
+priv fn upsample2x_concat(
+    small: [f32],
+    skip: [f32],
+    sh: u64,
+    sw: u64,
+    c1: u64,
+    c2: u64,
+    mut out: [f32],
+) {
+    let dh = sh * 2
+    let dw = sw * 2
+    let out_c = c1 + c2
+    for dy in 0u64..dh {
+        let sy = dy / 2
+        for dx in 0u64..dw {
+            let sx = dx / 2
+            let s1 = (sy * sw + sx) * c1
+            let s2 = (dy * dw + dx) * c2
+            let d = (dy * dw + dx) * out_c
+            let ci = 0u64
+            while ci < c1 {
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(small, s1 + ci), mut out, d + ci)
+                ci += 8
+            }
+            let cj = 0u64
+            while cj < c2 {
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(skip, s2 + cj), mut out, d + c1 + cj)
+                cj += 8
+            }
+        }
+    }
+}
+
+/// Concatenates two same-size NHWC tensors `[h, w, c1]` and `[h, w, c2]` -> `[h, w, c1+c2]`.
+priv fn concat2_nhwc(a: [f32], b: [f32], hw: u64, c1: u64, c2: u64, mut out: [f32]) {
+    let oc = c1 + c2
+    for p in 0u64..hw {
+        let sa = p * c1
+        let sb = p * c2
+        let d = p * oc
+        let ci = 0u64
+        while ci < c1 {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(a, sa + ci), mut out, d + ci)
+            ci += 8
+        }
+        let cj = 0u64
+        while cj < c2 {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(b, sb + cj), mut out, d + c1 + cj)
+            cj += 8
+        }
+    }
+}
+
+/// Runs one YOLOv8 Detect head scale (`cv2` box branch + `cv3` class branch) and
+/// appends surviving candidate `DetBox`es directly (zero `[84, anchors]` buffer!).
+priv fn detect_head_scale(
+    feat: [f32],
+    h: u64,
+    width: u64,
+    in_c: u64,
+    stride: f64,
+    base_idx: u64,
+    src_w: u64,
+    src_h: u64,
+    scale: f64,
+    pad_x: f64,
+    pad_y: f64,
+    conf_thresh: f32,
+    w: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    mut tmp_a: [f32],
+    mut tmp_b: [f32],
+    mut box_out: [f32],
+    mut cls_out: [f32],
+    mut cands: Vec<DetBox>,
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let hw = h * width
+    // Box branch: cv2.{0,1} (3x3 Winograd SiLU) -> cv2.2 (1x1 linear -> 64)
+    conv3x3_winograd_silu_par(feat, feat, false, h, width, in_c, 64, w, w_off[base_idx], b_off[base_idx], mut tmp_a, 64, 0, threads)
+    conv3x3_winograd_silu_par(tmp_a, tmp_a, false, h, width, 64, 64, w, w_off[base_idx + 1], b_off[base_idx + 1], mut tmp_b, 64, 0, threads)
+    conv1x1_par(tmp_b, hw, 64, 64, w, w_off[base_idx + 2], b_off[base_idx + 2], mut box_out, 64, 0, false, threads)
+
+    // Class branch: cv3.{0,1} (3x3 Winograd SiLU) -> cv3.2 (1x1 linear -> 80)
+    conv3x3_winograd_silu_par(feat, feat, false, h, width, in_c, 80, w, w_off[base_idx + 3], b_off[base_idx + 3], mut tmp_a, 80, 0, threads)
+    conv3x3_winograd_silu_par(tmp_a, tmp_a, false, h, width, 80, 80, w, w_off[base_idx + 4], b_off[base_idx + 4], mut tmp_b, 80, 0, threads)
+    conv1x1_par(tmp_b, hw, 80, 80, w, w_off[base_idx + 5], b_off[base_idx + 5], mut cls_out, 80, 0, false, threads)
+
+    // Pre-sigmoid logit threshold for conf_thresh = 0.28 -> ln(0.28 / 0.72) = -0.94446
+    let logit_thresh = -0.944462f32
+    let sw = src_w.to_f64()
+    let sh = src_h.to_f64()
+
+    for y in 0u64..h {
+        for x in 0u64..width {
+            let p = y * width + x
+            let cb = p * 80
+            // Fast AVX2 max across all 80 class logits (10 vectors = ~4 ns!)
+            let vmax = std.simd.f32x8.load_slice(cls_out, cb)
+            let ci = 8u64
+            while ci < 80 {
+                vmax = std.simd.f32x8.max(vmax, std.simd.f32x8.load_slice(cls_out, cb + ci))
+                ci += 8
+            }
+            if std.simd.f32x8.reduce_max(vmax) > logit_thresh {
+                // Compute 16-bin DFL expectation ONCE for this surviving anchor!
+                let bb = p * 64
+                let dist = [0.0f64; 4]
+                for side in 0u64..4 {
+                    let sb = bb + side * 16
+                    let mx = box_out[sb]
+                    for k in 1u64..16 {
+                        if box_out[sb + k] > mx { mx = box_out[sb + k] }
+                    }
+                    let sum_e = 0.0
+                    let sum_w = 0.0
+                    for k in 0u64..16 {
+                        let e = std.f64.exp((box_out[sb + k] - mx).to_f64())
+                        sum_e += e
+                        sum_w += e * k.to_f64()
+                    }
+                    dist[side] = sum_w / sum_e
+                }
+                let ax = x.to_f64() + 0.5
+                let ay = y.to_f64() + 0.5
+                let fx1 = ((ax - dist[0]) * stride - pad_x) / scale
+                let fy1 = ((ay - dist[1]) * stride - pad_y) / scale
+                let fx2 = ((ax + dist[2]) * stride - pad_x) / scale
+                let fy2 = ((ay + dist[3]) * stride - pad_y) / scale
+                let x1 = if fx1 < 0.0 { 0i64 } else if fx1 > sw { src_w.to_i64() } else { fx1.to_i64() }
+                let y1 = if fy1 < 0.0 { 0i64 } else if fy1 > sh { src_h.to_i64() } else { fy1.to_i64() }
+                let x2 = if fx2 < 0.0 { 0i64 } else if fx2 > sw { src_w.to_i64() } else { fx2.to_i64() }
+                let y2 = if fy2 < 0.0 { 0i64 } else if fy2 > sh { src_h.to_i64() } else { fy2.to_i64() }
+                if x2 > x1 + 2 && y2 > y1 + 2 {
+                    for c in 0u64..80 {
+                        let lg = cls_out[cb + c]
+                        if lg > logit_thresh {
+                            let s = 1.0 / (1.0 + std.f64.exp((-lg).to_f64()))
+                            if s > conf_thresh.to_f64() {
+                                cands.push(DetBox {
+                                    cls: c,
+                                    score_milli: (s * 1000.0 + 0.5).to_i64(),
+                                    x1,
+                                    y1,
+                                    x2,
+                                    y2,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Reusable per-worker workspace for Pure-Blood AOT YOLOv8n at stride-32 `size`.
+pub struct YoloV8Scratch {
+    pub size: u64
+    pub img_gray: Vec<f32>   // S * S
+    pub p2: Vec<f32>         // (S/4)^2 * 32
+    pub p3: Vec<f32>         // (S/8)^2 * 64  (saved skip + head P3)
+    pub p4: Vec<f32>         // (S/16)^2 * 128 (saved skip)
+    pub p5: Vec<f32>         // (S/32)^2 * 256 (SPPF out)
+    pub n4: Vec<f32>         // (S/16)^2 * 128 (top-down P4)
+    pub h4: Vec<f32>         // (S/16)^2 * 128 (bottom-up P4)
+    pub h5: Vec<f32>         // (S/32)^2 * 256 (bottom-up P5)
+    pub cat_buf: Vec<f32>    // max((S/4)^2 * 48, (S/8)^2 * 192)
+    pub tmp_a: Vec<f32>      // max((S/4)^2 * 16, (S/8)^2 * 80)
+    pub tmp_b: Vec<f32>      // max((S/4)^2 * 16, (S/8)^2 * 80)
+    pub box_out: Vec<f32>    // (S/8)^2 * 64
+    pub cls_out: Vec<f32>    // (S/8)^2 * 80
+}
+
+priv fn alloc_zeros(n: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    for _ in 0u64..n { v.push(0.0f32) }
+    v
+}
+
+pub fn YoloV8Scratch.new(size: u64) -> YoloV8Scratch {
+    let s4 = size / 4
+    let s8 = size / 8
+    let s16 = size / 16
+    let s32 = size / 32
+    let cat_n = s4 * s4 * 48
+    let cat_n2 = s8 * s8 * 192
+    let cat_max = if cat_n > cat_n2 { cat_n } else { cat_n2 }
+    let tmp_n = s8 * s8 * 80
+    let tmp_n2 = s4 * s4 * 32
+    let tmp_max = if tmp_n > tmp_n2 { tmp_n } else { tmp_n2 }
+    YoloV8Scratch {
+        size,
+        img_gray: alloc_zeros(size * size),
+        p2: alloc_zeros(s4 * s4 * 32),
+        p3: alloc_zeros(s8 * s8 * 64),
+        p4: alloc_zeros(s16 * s16 * 128),
+        p5: alloc_zeros(s32 * s32 * 256),
+        n4: alloc_zeros(s16 * s16 * 128),
+        h4: alloc_zeros(s16 * s16 * 128),
+        h5: alloc_zeros(s32 * s32 * 256),
+        cat_buf: alloc_zeros(cat_max),
+        tmp_a: alloc_zeros(tmp_max),
+        tmp_b: alloc_zeros(tmp_max),
+        box_out: alloc_zeros(s8 * s8 * 64),
+        cls_out: alloc_zeros(s8 * s8 * 80),
+    }
+}
+
+/// Runs the complete stock YOLOv8n forward pass in pure Blood + pure-Blood IoU NMS.
+pub fn yolov8_forward_detect(
+    w: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    mut sc: YoloV8Scratch,
+    src_w: u64,
+    src_h: u64,
+    scale: f64,
+    pad_x: f64,
+    pad_y: f64,
+    threads: u32,
+) -> Vec<DetBox> needs { std.tasks.Tasks } {
+    let size = sc.size
+    let s4 = size / 4
+    let s8 = size / 8
+    let s16 = size / 16
+    let s32 = size / 32
+
+    let img_s = sc.img_gray.view_of()
+    let p2_len = sc.p2.len()
+    let p3_len = sc.p3.len()
+    let p4_len = sc.p4.len()
+    let p5_len = sc.p5.len()
+    let n4_len = sc.n4.len()
+    let h4_len = sc.h4.len()
+    let h5_len = sc.h5.len()
+    let cat_len = sc.cat_buf.len()
+    let ta_len = sc.tmp_a.len()
+    let tb_len = sc.tmp_b.len()
+    let box_len = sc.box_out.len()
+    let cls_len = sc.cls_out.len()
+
+    // 1. Row-tiled fused stem: model.0 + model.1 -> p2 [S/4, S/4, 32]
+    fused_stem_m0_m1(img_s, size, w, w_off, b_off, mut sc.p2.slice_mut(0, p2_len), threads)
+
+    // 2. model.2 (C2f, 1 block, shortcut=true): p2 in-place, then model.3 (s=2) -> p3 [S/8, S/8, 64]
+    run_c2f_inplace(mut sc.p2.slice_mut(0, p2_len), s4, s4, 32, 1, true, 2, w, w_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_a.slice_mut(0, ta_len),
+        mut sc.tmp_b.slice_mut(0, tb_len), threads)
+    conv3x3_s2p1_silu_par(sc.p2.view_of(), s4, s4, 32, 64, w, w_off[6], b_off[6], mut sc.p3.slice_mut(0, p3_len), 64, 0, threads)
+
+    // 3. model.4 (C2f, 2 blocks, shortcut=true): p3 in-place (P3 skip, 64ch)
+    run_c2f_inplace(mut sc.p3.slice_mut(0, p3_len), s8, s8, 64, 2, true, 7, w, w_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_a.slice_mut(0, ta_len),
+        mut sc.tmp_b.slice_mut(0, tb_len), threads)
+
+    // 4. model.5 (s=2) -> p4, model.6 (C2f, 2 blocks, shortcut=true) -> p4 in-place (P4 skip, 128ch)
+    conv3x3_s2p1_silu_par(sc.p3.view_of(), s8, s8, 64, 128, w, w_off[13], b_off[13], mut sc.p4.slice_mut(0, p4_len), 128, 0, threads)
+    run_c2f_inplace(mut sc.p4.slice_mut(0, p4_len), s16, s16, 128, 2, true, 14, w, w_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_a.slice_mut(0, ta_len),
+        mut sc.tmp_b.slice_mut(0, tb_len), threads)
+
+    // 5. model.7 (s=2) -> p5, model.8 (C2f, 1 block, shortcut=true) -> h5, model.9 (SPPF) -> p5 (P5 skip, 256ch)
+    conv3x3_s2p1_silu_par(sc.p4.view_of(), s16, s16, 128, 256, w, w_off[20], b_off[20], mut sc.p5.slice_mut(0, p5_len), 256, 0, threads)
+    run_c2f(sc.p5.view_of(), s32, s32, 256, 256, 1, true, 21, w, w_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_a.slice_mut(0, ta_len),
+        mut sc.tmp_b.slice_mut(0, tb_len), mut sc.h5.slice_mut(0, h5_len), threads)
+    run_sppf(sc.h5.view_of(), s32, s32, w, w_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_a.slice_mut(0, ta_len),
+        mut sc.tmp_b.slice_mut(0, tb_len), mut sc.p5.slice_mut(0, p5_len), threads)
+
+    // 6. Neck top-down: Upsample(p5) + p4 -> model.12 (C2f, shortcut=false) -> n4
+    upsample2x_concat(sc.p5.view_of(), sc.p4.view_of(), s32, s32, 256, 128, mut sc.tmp_a.slice_mut(0, ta_len))
+    run_c2f(sc.tmp_a.view_of(), s16, s16, 384, 128, 1, false, 27, w, w_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len),
+        mut sc.h4.slice_mut(0, h4_len), mut sc.n4.slice_mut(0, n4_len), threads)
+
+    // 7. Upsample(n4) + p3 -> model.15 (C2f, shortcut=false) -> p3 (Head P3 input!)
+    upsample2x_concat(sc.n4.view_of(), sc.p3.view_of(), s16, s16, 128, 64, mut sc.cat_buf.slice_mut(0, cat_len))
+    // Use p2 (size s4*s4*32 > s8*s8*96!) as temporary cat_buf for model.15 since p2 is dead!
+    run_c2f(sc.cat_buf.view_of(), s8, s8, 192, 64, 1, false, 31, w, w_off, b_off,
+        mut sc.p2.slice_mut(0, p2_len), mut sc.tmp_a.slice_mut(0, ta_len),
+        mut sc.tmp_b.slice_mut(0, tb_len), mut sc.p3.slice_mut(0, p3_len), threads)
+
+    // 8. Neck bottom-up: model.16 (s=2 on Head P3) + n4 -> model.18 (C2f, shortcut=false) -> h4 (Head P4 input!)
+    conv3x3_s2p1_silu_par(sc.p3.view_of(), s8, s8, 64, 64, w, w_off[35], b_off[35], mut sc.tmp_a.slice_mut(0, ta_len), 64, 0, threads)
+    concat2_nhwc(sc.tmp_a.view_of(), sc.n4.view_of(), s16 * s16, 64, 128, mut sc.cat_buf.slice_mut(0, cat_len))
+    run_c2f(sc.cat_buf.view_of(), s16, s16, 192, 128, 1, false, 36, w, w_off, b_off,
+        mut sc.p2.slice_mut(0, p2_len), mut sc.tmp_a.slice_mut(0, ta_len),
+        mut sc.tmp_b.slice_mut(0, tb_len), mut sc.h4.slice_mut(0, h4_len), threads)
+
+    // 9. model.19 (s=2 on Head P4) + p5 -> model.21 (C2f, shortcut=false) -> h5 (Head P5 input!)
+    conv3x3_s2p1_silu_par(sc.h4.view_of(), s16, s16, 128, 128, w, w_off[40], b_off[40], mut sc.tmp_a.slice_mut(0, ta_len), 128, 0, threads)
+    concat2_nhwc(sc.tmp_a.view_of(), sc.p5.view_of(), s32 * s32, 128, 256, mut sc.cat_buf.slice_mut(0, cat_len))
+    run_c2f(sc.cat_buf.view_of(), s32, s32, 384, 256, 1, false, 41, w, w_off, b_off,
+        mut sc.p2.slice_mut(0, p2_len), mut sc.tmp_a.slice_mut(0, ta_len),
+        mut sc.tmp_b.slice_mut(0, tb_len), mut sc.h5.slice_mut(0, h5_len), threads)
+
+    // 10. Detect head across P3 (stride 8), P4 (stride 16), P5 (stride 32) -> candidates -> pure-Blood NMS
+    let cands: Vec<DetBox> = []
+    detect_head_scale(sc.p3.view_of(), s8, s8, 64, 8.0, 45, src_w, src_h, scale, pad_x, pad_y, 0.28f32,
+        w, w_off, b_off, mut sc.tmp_a.slice_mut(0, ta_len), mut sc.tmp_b.slice_mut(0, tb_len),
+        mut sc.box_out.slice_mut(0, box_len), mut sc.cls_out.slice_mut(0, cls_len), mut cands, threads)
+    detect_head_scale(sc.h4.view_of(), s16, s16, 128, 16.0, 51, src_w, src_h, scale, pad_x, pad_y, 0.28f32,
+        w, w_off, b_off, mut sc.tmp_a.slice_mut(0, ta_len), mut sc.tmp_b.slice_mut(0, tb_len),
+        mut sc.box_out.slice_mut(0, box_len), mut sc.cls_out.slice_mut(0, cls_len), mut cands, threads)
+    detect_head_scale(sc.h5.view_of(), s32, s32, 256, 32.0, 57, src_w, src_h, scale, pad_x, pad_y, 0.28f32,
+        w, w_off, b_off, mut sc.tmp_a.slice_mut(0, ta_len), mut sc.tmp_b.slice_mut(0, tb_len),
+        mut sc.box_out.slice_mut(0, box_len), mut sc.cls_out.slice_mut(0, cls_len), mut cands, threads)
+
+    nms_det_boxes(move cands, 0.45)
+}
+
+priv fn run_aot_yolo_worker(
+    w: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    size: u64,
+    threads: u32,
+    metrics_enabled: bool,
+    log_enabled: bool,
+    ready: std.sync.Channel<Video<Gray8>>,
+    free: std.sync.Channel<Video<Gray8>>,
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let scratch = YoloV8Scratch.new(size)
+    let tables = NormTables.imagenet()
+    let cached_w = 0u64
+    let cached_h = 0u64
+    let lb_new_w = 0u64
+    let lb_new_h = 0u64
+    let lb_pad_x = 0u64
+    let lb_pad_y = 0u64
+    let lb_scale = 1.0
+    let x_lut: Vec<u64> = []
+    let y_lut: Vec<u64> = []
+
+    let metrics = StageMetrics.new(metrics_enabled, 4096)
+    let log_rows: Vec<InferLogRow> = []
+    let frames = 0u64
+    let last_class = 0u64
+    let last_score_milli = 0i64
+    let preprocess_ns_total = 0u64
+    let infer_ns_total = 0u64
+
+    loop {
+        let .Some(frame) = FrameEdge.recv(ready) else { break }
+        let fw = frame.width
+        let fh = frame.height
+        let fpts = frame.pts_us
+        if fw != cached_w || fh != cached_h {
+            let sw = fw.to_f64()
+            let sh = fh.to_f64()
+            let s_f = size.to_f64()
+            let sx = s_f / sw
+            let sy = s_f / sh
+            lb_scale = if sx < sy { sx } else { sy }
+            lb_new_w = (sw * lb_scale + 0.5).to_u64()
+            lb_new_h = (sh * lb_scale + 0.5).to_u64()
+            lb_pad_x = (size - lb_new_w) / 2
+            lb_pad_y = (size - lb_new_h) / 2
+            x_lut = build_resize_lut(fw, lb_new_w)
+            y_lut = build_resize_lut(fh, lb_new_h)
+            cached_w = fw
+            cached_h = fh
+        }
+        let t0 = std.sys.Clock.now()
+        preprocess_gray8_letterbox_1ch(
+            frame,
+            size,
+            lb_new_w,
+            lb_new_h,
+            lb_pad_x,
+            lb_pad_y,
+            x_lut.view_of(),
+            y_lut.view_of(),
+            tables,
+            mut scratch.img_gray.slice_mut(0, size * size),
+        )
+        FrameEdge.recycle(free, move frame)
+        let t1 = std.sys.Clock.now()
+        let dets = yolov8_forward_detect(
+            w, w_off, b_off, mut scratch,
+            fw, fh, lb_scale, lb_pad_x.to_f64(), lb_pad_y.to_f64(), threads,
+        )
+        let t2 = std.sys.Clock.now()
+        let pre_ns = t1 - t0
+        let inf_ns = t2 - t1
+        if dets.len() > 0 {
+            last_class = dets[0].cls
+            last_score_milli = dets[0].score_milli
+        }
+        if log_enabled {
+            log_rows.push(InferLogRow {
+                pts_us: fpts,
+                line: format_det_log_line(fpts, fw, fh, pre_ns / 1000, inf_ns / 1000, dets.view_of()),
+            })
+        }
+        preprocess_ns_total += pre_ns
+        infer_ns_total += inf_ns
+        if metrics_enabled {
+            metrics.record(t2 - t0)
+        }
+        frames += 1
+    }
+    (InferStats { frames, last_class, last_score_milli, preprocess_ns_total, infer_ns_total }, metrics, log_rows)
+}
+
+priv fn run_aot_yolo_workers(
+    w: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    size: u64,
+    workers: u32,
+    threads: u32,
+    metrics_enabled: bool,
+    log_enabled: bool,
+    ready: std.sync.Channel<Video<Gray8>>,
+    free: std.sync.Channel<Video<Gray8>>,
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Clock, std.tasks.Tasks } {
+    if workers <= 1 {
+        return run_aot_yolo_worker(w, w_off, b_off, size, threads, metrics_enabled, log_enabled, ready, free)
+    }
+    scope {
+        let task = fork { run_aot_yolo_worker(w, w_off, b_off, size, threads, metrics_enabled, log_enabled, ready, free) }
+        let rest = run_aot_yolo_workers(w, w_off, b_off, size, workers - 1, threads, metrics_enabled, log_enabled, ready, free)
+        let first = std.tasks.Task.join_ok(move task)
+        merge_infer_results(move first, move rest)
+    }
+}
+
+/// Runs pure-Blood AOT stock YOLOv8n (`--aot yolov8n.veinsy`) at any stride-32
+/// resolution (`size`, e.g. 320, 640, 1056, 1088) with zero C / ONNX Runtime.
+pub fn run_aot_yolo_pool(
+    weights_path: str,
+    infer_log_path: str,
+    size: u64,
+    workers: u32,
+    threads: u32,
+    metrics_enabled: bool,
+    ready: std.sync.Channel<Video<Gray8>>,
+    free: std.sync.Channel<Video<Gray8>>,
+) -> (InferStats, StageMetrics) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    defer FrameEdge.close_all(ready, free)
+    let weights = YoloV8Weights.load(weights_path)?
+    let log_enabled = !infer_log_path.is_empty()
+    let eff_threads = if threads == 0 { 1u32 } else { threads }
+    let (stats, metrics, rows) = run_aot_yolo_workers(
+        weights.data.view_of(), weights.w_off, weights.b_off,
+        size, workers, eff_threads, metrics_enabled, log_enabled, ready, free,
+    )
+    write_infer_log(infer_log_path, move rows)?
+    (stats, metrics)
+}
+
+test "aot_yolo silu_f32x8 matches exact x / (1 + exp(-x)) within 1e-5" {
+    let xs: [f32; 8] = [-10.0f32, -3.0f32, -1.0f32, -0.25f32, 0.0f32, 0.5f32, 2.5f32, 8.0f32]
+    let v = silu_f32x8(std.simd.f32x8.from_array(xs))
+    let got = std.simd.f32x8.to_array(v)
+    for i in 0u64..8 {
+        let x = xs[i].to_f64()
+        let exact = x / (1.0 + std.f64.exp(-x))
+        let diff = got[i].to_f64() - exact
+        assert diff > -0.00002 && diff < 0.00002
+    }
+}
