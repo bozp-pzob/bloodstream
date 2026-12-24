@@ -23,7 +23,8 @@ make build
 ./veins --fakesink sample.mp4 300
 ./veins --preview sample.mp4 60
 ./veins --filter invert --sink rtsp://127.0.0.1:8554/out rtsp://127.0.0.1:8554/in 300
-./veins --onnx .deps/models/mobilenetv2-12.onnx --onnx-threads 4 --fakesink --metrics sample.mp4 120
+./veins --onnx .deps/models/mobilenetv2-12-int8.onnx --onnx-workers 4 --onnx-threads 1 --fakesink --metrics sample.mp4 120
+./veins --aot .deps/models/squeezenet1.1.veinsw --onnx-workers 4 --motion-threshold 5 --fakesink --metrics sample.mp4 120
 ./veins --config pipeline.json
 ./veins rtsp://127.0.0.1:8554/stream 150 preview.pgm
 ./veins --decode-only rtsp://127.0.0.1:8554/stream 150
@@ -75,10 +76,19 @@ avoid credentials in command-line arguments.
   `FrameEdge<Gray8>` (`dlopen("libonnxruntime.so")`, so builds without ONNX
   Runtime stay independent). Blood preprocesses `Video<Gray8>` to NCHW `f32`
   via precomputed resize + ImageNet normalization LUTs (zero steady-state
-  allocations), runs the model, and reports `infer_frames`, `infer_top1`,
-  `preprocess_us`, `infer_us`, and `stage=infer` under `--metrics`. Use
-  `--onnx-threads N` (1–64) to pin intra-op CPU threads (also configurable via
-  `"onnx"` and `"onnx_threads"` in `--config`).
+  allocations), runs the model, and reports `infer_frames`, `infer_skipped`,
+  `infer_top1`, `preprocess_us`, `infer_us`, and `stage=infer` under `--metrics`.
+  Use `--onnx-threads N` (1–64) for intra-op CPU threads, `--onnx-workers N`
+  (1–16) to run data-parallel Blood workers sharing one thread-safe `OrtSession`,
+  and `--motion-threshold N` (1–1000 permille) to gate inference with Blood
+  AVX2 `u8x32` frame differencing (`vpmovmskb` + `popcnt`, skipping static frames).
+- `--aot MODEL.veinsw` runs the zero-dependency pure-Blood AOT SqueezeNet 1.1
+  engine (`aot_cnn.blood`, compiled offline from `squeezenet1.1-7.onnx` via
+  `tools/compile_squeezenet.py`) with zero `libonnxruntime.so` dependency,
+  collapsed Gray8 stem, Winograd `F(2x2, 3x3)` expand layers, register-blocked
+  6×16 AVX2 `f32x8.fma` GEMM, fused `Conv25+ReLU+GAP`, and `@budget(max_heap_allocs: 0)`
+  scratch arenas. Supports `--onnx-workers` and `--motion-threshold` (and JSON
+  `"aot"`, `"onnx_workers"`, `"motion_threshold"` in `--config`).
 
 - `--cuda` requests NVIDIA hardware decoding via FFmpeg. It requires an
   FFmpeg build with CUDA support, a working NVIDIA driver and a compatible
