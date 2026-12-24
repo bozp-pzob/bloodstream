@@ -226,6 +226,7 @@ pub struct PipelineConfig {
     pub tee_output: str
     pub sink: SinkKind
     pub onnx_enabled: bool
+    pub onnx_aot: bool
     pub onnx_model: str
     pub onnx_threads: u32
     pub onnx_workers: u32
@@ -289,10 +290,18 @@ pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamE
         }
 
         let onnx_enabled = false
+        let onnx_aot = false
         let onnx_model = ""
         if root.opt_str("onnx")? is .Some(model) {
             if model.is_empty() { fail StreamError {} }
             onnx_enabled = true
+            onnx_aot = model.ends_with(".veinsw")
+            onnx_model = model
+        }
+        if root.opt_str("aot")? is .Some(model) {
+            if model.is_empty() { fail StreamError {} }
+            onnx_enabled = true
+            onnx_aot = true
             onnx_model = model
         }
         let onnx_threads_u64 = root.u64_or("onnx_threads", 0)?
@@ -337,6 +346,7 @@ pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamE
             tee_output,
             sink,
             onnx_enabled,
+            onnx_aot,
             onnx_model,
             onnx_threads,
             onnx_workers,

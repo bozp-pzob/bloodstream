@@ -53,6 +53,7 @@ priv struct Options {
     tee_output: str
     sink: SinkKind
     onnx_enabled: bool
+    onnx_aot: bool
     onnx_model: str
     onnx_threads: u32
     onnx_workers: u32
@@ -77,6 +78,7 @@ priv struct StreamMeta {
     sink_stream: bool
     sink_quiet_log: bool
     onnx_enabled: bool
+    onnx_aot: bool
     onnx_threads: u32
     onnx_workers: u32
     motion_threshold: u64
@@ -410,6 +412,22 @@ priv fn consume(
     }
 }
 
+priv fn run_infer_backend(
+    model: str,
+    aot: bool,
+    workers: u32,
+    threads: u32,
+    metrics_enabled: bool,
+    ready: std.sync.Channel<Video<Gray8>>,
+    free: std.sync.Channel<Video<Gray8>>,
+) -> (InferStats, StageMetrics) needs { OnnxInfer, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    if aot {
+        run_aot_pool(model, workers, metrics_enabled, ready, free)?
+    } else {
+        run_onnx_pool(model, workers, threads, metrics_enabled, ready, free)?
+    }
+}
+
 priv fn session(
     s: StreamMeta,
     move active_filters: Vec<FilterOp>,
@@ -421,7 +439,7 @@ priv fn session(
     offset: u64,
     move pool: FramePool<Gray8>,
 ) -> (u64, Output)
-    needs { Decoder, RtspOut, OnnxInfer, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    needs { Decoder, RtspOut, OnnxInfer, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
     fails { StreamError, std.sys.IoError } {
     // Latest mode needs a third slot to decode while one is active and one queued.
     let slots = if s.latest { 3u32 } else { 2u32 }
@@ -444,7 +462,7 @@ priv fn session(
         let model = onnx_model.clone()
         return scope {
             let producer = fork { produce(s, offset, free, ready)? }
-            let infer_worker = fork { run_onnx_pool(model, s.onnx_workers, s.onnx_threads, s.metrics, infer_ready, infer_free)? }
+            let infer_worker = fork { run_infer_backend(model, s.onnx_aot, s.onnx_workers, s.onnx_threads, s.metrics, infer_ready, infer_free)? }
             let tee_worker = fork { run_tee_branch(tee_ops, s.metrics, tee_ready, tee_free) }
             let out = try {
                 consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free)?
@@ -491,7 +509,7 @@ priv fn session(
             let sink_worker = fork { run_rtsp_sink(rtsp_url, s.width, s.height, s.metrics, sink_ready, sink_free)? }
             let infer_worker = fork {
                 if s.onnx_enabled {
-                    run_onnx_pool(model, s.onnx_workers, s.onnx_threads, s.metrics, infer_ready, infer_free)?
+                    run_infer_backend(model, s.onnx_aot, s.onnx_workers, s.onnx_threads, s.metrics, infer_ready, infer_free)?
                 } else {
                     (InferStats.empty(), StageMetrics.new(false, 0))
                 }
@@ -550,7 +568,7 @@ priv fn session(
             let sink_worker = fork { run_preview_sink(cols, rows, s.metrics, sink_ready, sink_free)? }
             let infer_worker = fork {
                 if s.onnx_enabled {
-                    run_onnx_pool(model, s.onnx_workers, s.onnx_threads, s.metrics, infer_ready, infer_free)?
+                    run_infer_backend(model, s.onnx_aot, s.onnx_workers, s.onnx_threads, s.metrics, infer_ready, infer_free)?
                 } else {
                     (InferStats.empty(), StageMetrics.new(false, 0))
                 }
@@ -688,6 +706,7 @@ priv fn apply_config_file(mut opts: Options, path: str) needs { std.sys.Fs, std.
     }
     if cfg.onnx_enabled {
         opts.onnx_enabled = true
+        opts.onnx_aot = cfg.onnx_aot
         opts.onnx_model = cfg.onnx_model
     }
     if cfg.onnx_threads > 0 {
@@ -733,6 +752,7 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio
         tee_output: "",
         sink: .Default,
         onnx_enabled: false,
+        onnx_aot: false,
         onnx_model: "",
         onnx_threads: 0,
         onnx_workers: 1,
@@ -788,6 +808,21 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio
                 fail StreamError {}
             }
             opts.onnx_enabled = true
+            opts.onnx_aot = model.ends_with(".veinsw")
+            opts.onnx_model = model
+        } else if flag == "--aot" {
+            if args.len() == 0 {
+                std.sys.Stdio.eprintln("--aot requires a .veinsw model path")
+                fail StreamError {}
+            }
+            let model = args[0].clone()
+            args.drop_front(1)
+            if model.is_empty() {
+                std.sys.Stdio.eprintln("--aot requires a non-empty model path")
+                fail StreamError {}
+            }
+            opts.onnx_enabled = true
+            opts.onnx_aot = true
             opts.onnx_model = model
         } else if flag == "--onnx-threads" {
             let n = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 65 } else { 65u64 }
@@ -1014,6 +1049,7 @@ priv fn run(move args: Vec<str>) needs { Decoder, RtspOut, OnnxInfer, std.sys.Cl
                 sink_stream,
                 sink_quiet_log,
                 onnx_enabled: opts.onnx_enabled,
+                onnx_aot: opts.onnx_aot,
                 onnx_threads: opts.onnx_threads,
                 onnx_workers: opts.onnx_workers,
                 motion_threshold: opts.motion_threshold,

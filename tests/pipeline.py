@@ -171,6 +171,7 @@ def file_test(tmp):
                  ["--onnx-threads", "0", clip], ["--onnx-threads", "65", clip],
                  ["--onnx-workers", "0", clip], ["--onnx-workers", "17", clip],
                  ["--motion-threshold", "0", clip], ["--motion-threshold", "1001", clip],
+                 ["--aot"], ["--aot", tmp / "missing.veinsw", clip, "1"],
                  ["--onnx", tmp / "missing.onnx", "--decode-only", clip]):
         result = sp.run(["./veins", *args], capture_output=True, timeout=5)
         assert result.returncode == 1 and b"trap" not in result.stderr, result
@@ -537,6 +538,25 @@ def onnx(tmp):
     print(log4, end="")
     m4 = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", log4)}
     assert m4["frames"] == 30 and m4["infer_frames"] == 1 and m4["infer_skipped"] == 29
+
+    # Pure-Blood AOT SqueezeNet 1.1 matches ONNX Runtime squeezenet1.1-7.onnx
+    # top-1 class and milli-logit score with zero libonnxruntime.so dependency.
+    sq_onnx = Path(".deps/models/squeezenet1.1-7.onnx")
+    sq_aot = Path(".deps/models/squeezenet1.1.veinsw")
+    if sq_onnx.exists() and sq_aot.exists():
+        log_ort = sp.check_output(
+            ["./veins", "--onnx", str(sq_onnx), "--onnx-threads", "4", "--fakesink", str(clip), "60"],
+            text=True, timeout=60)
+        log_aot = sp.check_output(
+            ["./veins", "--aot", str(sq_aot), "--onnx-workers", "1", "--fakesink", "--metrics", str(clip), "60"],
+            text=True, timeout=60)
+        print(log_aot, end="")
+        m_ort = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", log_ort)}
+        m_aot = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", log_aot)}
+        assert m_aot["frames"] == 60 and m_aot["infer_frames"] == 60
+        assert m_aot["infer_top1"] == m_ort["infer_top1"], (m_aot, m_ort)
+        assert abs(m_aot["infer_score_milli"] - m_ort["infer_score_milli"]) <= 5, (m_aot, m_ort)
+        assert "stage=infer count=60 " in log_aot, log_aot
 
 
 if __name__ == "__main__":

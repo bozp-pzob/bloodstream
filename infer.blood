@@ -213,7 +213,7 @@ priv fn run_onnx_worker(
     (InferStats { frames, last_class, last_score_milli, preprocess_ns_total, infer_ns_total }, metrics)
 }
 
-priv fn merge_infer_results(
+pub fn merge_infer_results(
     move a: (InferStats, StageMetrics),
     move b: (InferStats, StageMetrics),
 ) -> (InferStats, StageMetrics) {
