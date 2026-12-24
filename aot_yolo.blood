@@ -44,18 +44,9 @@ pub struct YoloV8Weights {
     pub b_off: [u64; 63]
 }
 
-/// Loads a compiled `.veinsy` file (`VNY80001` FP32, `VNY80002` W8, or `VNY80003` F16).
-pub fn YoloV8Weights.load(path: str)
-    -> YoloV8Weights needs { std.sys.Fs, std.sys.Stdio } fails { StreamError } {
-    let raw = try {
-        std.sys.Fs.read(path)?
-    } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("aot-yolo: failed to read weight file")
-            fail StreamError {}
-        }
-    }
-    let bytes = raw.view_of()
+/// Parses a compiled `.veinsy` file (`VNY80001` FP32, `VNY80002` W8, or `VNY80003` F16) from bytes.
+pub fn YoloV8Weights.from_bytes(bytes: [u8])
+    -> YoloV8Weights needs { std.sys.Stdio } fails { StreamError } {
     if bytes.len() < 520 {
         std.sys.Stdio.eprintln("aot-yolo: weight file truncated")
         fail StreamError {}
@@ -223,7 +214,7 @@ priv fn silu_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
 
 /// Resizes a `Video<Gray8>` frame into a single-channel letterboxed `[size, size]`
 /// `[0.0, 1.0]` float buffer (gray 114/255 padding) for the collapsed Gray8 stem.
-priv fn preprocess_gray8_letterbox_1ch(
+pub fn preprocess_gray8_letterbox_1ch(
     frame: Video<Gray8>,
     size: u64,
     new_w: u64,
@@ -263,7 +254,7 @@ priv fn preprocess_gray8_letterbox_1ch(
 }
 
 /// Register-blocked 6x16 AVX2 `f32x8.fma` GEMM with Bias + optional fused SiLU.
-priv fn gemm_6x16_act(
+pub fn gemm_6x16_act(
     a: [f32],
     a_base: u64,
     m: u64,
@@ -2110,7 +2101,7 @@ priv fn run_aot_yolo_workers(
     }
 }
 
-/// Runs pure-Blood AOT stock YOLOv8n (`--aot yolov8n[_w8|_f16].veinsy`) at any stride-32
+/// Runs pure-Blood AOT stock YOLOv8n (`--aot yolov8n[_w8|_f16|_turbo].veinsy`) at any stride-32
 /// resolution (`size`, e.g. 320, 640, 1056, 1088) with zero C / ONNX Runtime.
 pub fn run_aot_yolo_pool(
     weights_path: str,
@@ -2122,8 +2113,20 @@ pub fn run_aot_yolo_pool(
     ready: std.sync.Channel<Video<Gray8>>,
     free: std.sync.Channel<Video<Gray8>>,
 ) -> (InferStats, StageMetrics) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    // Auto-detect VNY80004 (Turbo F4x4 + 4x24 + direct s=2 + sparse Detect) vs VNY80001/2/3.
+    let raw = try {
+        std.sys.Fs.read(weights_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("aot-yolo: failed to read weight file")
+            fail StreamError {}
+        }
+    }
+    if raw.len() >= 8 && raw[7] == 52u8 {
+        return run_aot_yolo_turbo_pool_bytes(raw.view_of(), infer_log_path, size, workers, threads, metrics_enabled, ready, free)?
+    }
     defer FrameEdge.close_all(ready, free)
-    let weights = YoloV8Weights.load(weights_path)?
+    let weights = YoloV8Weights.from_bytes(raw.view_of())?
     let log_enabled = !infer_log_path.is_empty()
     let eff_threads = if threads == 0 { 1u32 } else { threads }
     let biases_view = match weights.kind {

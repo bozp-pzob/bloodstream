@@ -88,17 +88,22 @@ avoid credentials in command-line arguments.
   - `.veinsw` (`aot_cnn.blood`, compiled via `tools/compile_squeezenet.py`):
     SqueezeNet 1.1 with collapsed Gray8 stem, Winograd `F(2x2, 3x3)`, 6×16 AVX2
     `f32x8.fma`, and fused `Conv25+ReLU+GAP`.
-  - `.veinsy` (`aot_yolo.blood`, compiled via `tools/compile_yolov8.py`): stock
-    63-Conv YOLOv8n at any stride-32 resolution via `--aot-size N` (64–2048,
-    default `640`, e.g. `1088`), supporting three auto-detected binary formats:
-    `--dtype fp32` (`VNY80001`, 18.2 MB, bit-exact boxes vs ONNX Runtime),
-    `--dtype f16` (`VNY80003`, 8.7 MB, hardware F16C `vcvtph2ps`, 0.9987 IoU),
-    and `--dtype w8` (`VNY80002`, 4.5 MB, symmetric per-channel & per-Winograd-point
-    INT8 weights, 3.9× smaller / L3-resident, 0.9728 IoU). Features row-tiled
-    fused `model.0+model.1` stem, Winograd `F(2x2, 3x3)` + branchless AVX2
-    `f32x8` SiLU, zero-alloc steady-state thread scratch pool (`Channel<YoloThreadScratch>`),
-    intra-frame `par_for_chunks_mut` threading (`--onnx-threads`), and
-    zero-output-tensor DFL + IoU NMS.
+  - `.veinsy` (`aot_yolo.blood` + `aot_yolo_turbo.blood`, compiled via
+    `tools/compile_yolov8.py`): stock 63-Conv YOLOv8n at any stride-32
+    resolution via `--aot-size N` (64–2048, default `640`, e.g. `1088`),
+    supporting four auto-detected binary formats:
+    - `--dtype turbo` (`VNY80004`, 29.9 MB, **fastest**, 0.9996 IoU / 100% match):
+      `4×24` AVX2 FMA GEMMs (`MC=72`), zero-`vdivps` minimax `silu_pw66`,
+      balanced Winograd `F(4x4, 3x3)` with strided zero-copy `C2f` (zero
+      `extract_channels`), direct zero-`im2col` `3×3 s=2`, algebraically factored
+      `upsample2x + 1×1`, fused `concat2 + 1×1`, separable parallel SPPF, 3-row
+      L2 ring-buffer stem with 16:9 constant-pad shortcut, and 100% bit-exact
+      sparse demand-driven Detect Box head (`cv2.{0,1,2}` evaluated only on
+      surviving class anchors).
+    - `--dtype fp32` (`VNY80001`, 18.2 MB, Winograd `F(2x2, 3x3)`, bit-exact).
+    - `--dtype f16` (`VNY80003`, 8.7 MB, hardware F16C `vcvtph2ps`, 0.9987 IoU).
+    - `--dtype w8` (`VNY80002`, 4.5 MB, symmetric per-channel & per-Winograd-point
+      INT8 weights, 3.9× smaller / L3-resident, 0.9728 IoU).
   - Both support `--onnx-workers`, `--motion-threshold`, `--infer-log PATH`
     (lock-free `pts_us`-sorted JSONL), and JSON `--config`.
 

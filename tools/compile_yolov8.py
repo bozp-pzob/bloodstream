@@ -9,14 +9,23 @@ at ANY stride-32 input size (320, 640, 1056, 1088...):
     weights + FP32 scales + FP32 biases (~4.6 MB, 4x smaller, L3-resident).
   - VNY80003 (--dtype f16):  IEEE-754 FP16 weights + FP32 biases (~9.1 MB,
     hardware F16C `vcvtph2ps`, lossless).
+  - VNY80004 (--dtype turbo): High-speed FP32 format combining:
+      * 4x24 register-blocked packing `[OC/24, K, 24]` (+ 16/8 tail) on all
+        24 1x1 Convs and all 26 backbone/neck/detect-class 3x3 s=1 Convs.
+      * Balanced Cook-Toom Winograd F(4x4, 3x3) (36 planes, 4.0x MAC cut) on
+        all 26 backbone/neck/detect-class 3x3 s=1 Convs.
+      * Raw spatial `[OC/16, 9*IC, 16]` on all 6 Detect-box `cv2.{0,1}` Convs
+        (layers 45, 46, 51, 52, 57, 58) for 100% bit-exact sparse evaluation
+        and on all 6 stride-2 3x3 Convs for zero-im2col direct conv.
 
 Offline transforms applied to every format:
   - Layer 0 (model.0, 3->16 3x3 s=2): exact algebraic Gray8 collapse (sum over RGB
     channels -> [16/16, 9, 16] since R=G=B=gray in [0, 1], 3x fewer stem MACs).
-  - All 32 stride-1 3x3 p=1 Convs: offline Winograd F(2x2, 3x3) filter transform
-    G * g * G^T packed as [16, OC/16, IC, 16] (2.25x fewer MACs).
+  - Stride-1 3x3 p=1 Convs: offline Winograd F(2x2, 3x3) (VNY80001/2/3) or
+    balanced F(4x4, 3x3) (VNY80004).
   - All 6 stride-2 3x3 p=1 Convs: packed as [OC/16, 9*IC, 16] (NHWC K-order).
-  - All 24 1x1 Convs: packed as [OC/16, IC, 16].
+  - All 24 1x1 Convs: packed as [OC/16, IC, 16] (VNY80001/2/3) or
+    [OC/24, IC, 24] (+ tail) (VNY80004).
 """
 import argparse
 import struct
@@ -25,6 +34,19 @@ from pathlib import Path
 MAGIC_FP32 = b"VNY80001"
 MAGIC_W8 = b"VNY80002"
 MAGIC_F16 = b"VNY80003"
+MAGIC_TURBO = b"VNY80004"
+
+# Detect head box branch 3x3 layers evaluated sparsely on surviving anchors.
+SPARSE_BOX_LAYERS = {45, 46, 51, 52, 57, 58}
+
+G_MAT_F4 = (
+    ( 0.25,       0.0,       0.0      ),
+    (-1.0 / 6.0, -1.0 / 6.0, -1.0 / 6.0),
+    (-1.0 / 6.0,  1.0 / 6.0, -1.0 / 6.0),
+    ( 1.0 / 6.0,  1.0 / 3.0,  2.0 / 3.0),
+    ( 1.0 / 6.0, -1.0 / 3.0,  2.0 / 3.0),
+    ( 0.0,        0.0,        1.0      ),
+)
 
 # Exact 63 Conv layers of stock YOLOv8n in logical execution order:
 # (name_prefix, oc, ic, k, stride)
@@ -230,6 +252,70 @@ def pack_conv3x3_winograd(w: list[float], oc: int, ic: int) -> list[float]:
     return out
 
 
+def pack_conv_nhwc_24(w: list[float], oc: int, ic: int, k: int) -> list[float]:
+    """Pack OIHW [oc, ic, k, k] -> [oc/24, k*k*ic, 24] + tail [k*k*ic, oc%24] in NHWC K-order."""
+    assert oc % 8 == 0
+    k_dim = k * k * ic
+    blocks24 = oc // 24
+    rem = oc - blocks24 * 24
+    out = [0.0] * (oc * k_dim)
+    for nb in range(blocks24):
+        block_base = nb * k_dim * 24
+        for ky in range(k):
+            for kx in range(k):
+                for c in range(ic):
+                    ki = (ky * k + kx) * ic + c
+                    dst = block_base + ki * 24
+                    for lane in range(24):
+                        o = nb * 24 + lane
+                        out[dst + lane] = w[((o * ic + c) * k + ky) * k + kx]
+    if rem > 0:
+        tail_base = blocks24 * k_dim * 24
+        oc_t = blocks24 * 24
+        for ky in range(k):
+            for kx in range(k):
+                for c in range(ic):
+                    ki = (ky * k + kx) * ic + c
+                    dst = tail_base + ki * rem
+                    for lane in range(rem):
+                        o = oc_t + lane
+                        out[dst + lane] = w[((o * ic + c) * k + ky) * k + kx]
+    return out
+
+
+def pack_conv3x3_winograd4_24(w: list[float], oc: int, ic: int) -> list[float]:
+    """Transform [oc, ic, 3, 3] via balanced F(4x4, 3x3) U = G*g*G^T, packed [36, oc/24, ic, 24] (+tail)."""
+    assert oc % 8 == 0
+    blocks24 = oc // 24
+    rem = oc - blocks24 * 24
+    oc_t = blocks24 * 24
+    point_stride = oc * ic
+    out = [0.0] * (36 * point_stride)
+    for o in range(oc):
+        if o < oc_t:
+            nb = o // 24
+            lane = o % 24
+            base_in_plane = nb * ic * 24
+            stride_c = 24
+        else:
+            lane = o - oc_t
+            base_in_plane = blocks24 * ic * 24
+            stride_c = rem
+        for c in range(ic):
+            base = (o * ic + c) * 9
+            g = [[w[base + r * 3 + col] for col in range(3)] for r in range(3)]
+            tmp = [
+                [sum(G_MAT_F4[i][k] * g[k][j] for k in range(3)) for j in range(3)]
+                for i in range(6)
+            ]
+            for i in range(6):
+                for j in range(6):
+                    u_ij = sum(tmp[i][k] * G_MAT_F4[j][k] for k in range(3))
+                    p = i * 6 + j
+                    out[p * point_stride + base_in_plane + c * stride_c + lane] = u_ij
+    return out
+
+
 def quantize_packed_w8(packed: list[float], oc: int, k_dim: int, points: int) -> tuple[list[int], list[float]]:
     """Quantize packed [points, oc/16, k_dim, 16] floats to symmetric per-(p, oc) i8 + f32 scales."""
     assert oc % 16 == 0
@@ -267,12 +353,45 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Compile stock YOLOv8n ONNX into pure-Blood .veinsy")
     ap.add_argument("src", nargs="?", default=".deps/models/yolov8n.onnx")
     ap.add_argument("dst", nargs="?", default=".deps/models/yolov8n.veinsy")
-    ap.add_argument("--dtype", choices=["fp32", "w8", "f16"], default="fp32")
+    ap.add_argument("--dtype", choices=["fp32", "w8", "f16", "turbo"], default="fp32")
     args = ap.parse_args()
 
     src = Path(args.src)
     dst = Path(args.dst)
     tensors = load_initializers(src)
+
+    if args.dtype == "turbo":
+        all_floats: list[float] = []
+        w_offsets: list[int] = []
+        b_offsets: list[int] = []
+        for idx, (pfx, oc, ic, k, stride) in enumerate(LAYERS):
+            w_dims, w_vals = tensors[f"{pfx}.weight"]
+            b_dims, b_vals = tensors[f"{pfx}.bias"]
+            assert w_dims == [oc, ic, k, k], f"{pfx}.weight: expected {[oc, ic, k, k]}, got {w_dims}"
+            assert b_dims == [oc], f"{pfx}.bias: expected {[oc]}, got {b_dims}"
+            w_offsets.append(len(all_floats))
+            if idx == 0:
+                all_floats.extend(pack_conv0_gray8(w_vals))
+            elif idx in SPARSE_BOX_LAYERS:
+                all_floats.extend(pack_conv_nhwc(w_vals, oc, ic, 3))
+            elif k == 3 and stride == 1:
+                all_floats.extend(pack_conv3x3_winograd4_24(w_vals, oc, ic))
+            elif k == 3 and stride == 2:
+                all_floats.extend(pack_conv_nhwc(w_vals, oc, ic, 3))
+            else:
+                all_floats.extend(pack_conv_nhwc_24(w_vals, oc, ic, 1))
+            b_offsets.append(len(all_floats))
+            all_floats.extend(b_vals)
+
+        header = bytearray(MAGIC_TURBO)
+        header += struct.pack("<II", len(LAYERS), len(all_floats))
+        for wo, bo in zip(w_offsets, b_offsets):
+            header += struct.pack("<II", wo, bo)
+        payload = struct.pack(f"<{len(all_floats)}f", *all_floats)
+        dst.write_bytes(bytes(header) + payload)
+        print(f"packed {len(LAYERS)} YOLOv8n layers [turbo] (Gray8-stem + Winograd F(4x4,3x3) 4x24 + direct s=2 + sparse cv2), "
+              f"{len(all_floats)} floats -> {dst} ({len(header) + len(payload):,} bytes)")
+        return
 
     if args.dtype == "fp32":
         all_floats: list[float] = []
