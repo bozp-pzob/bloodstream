@@ -92,14 +92,15 @@ avoid credentials in command-line arguments.
     `tools/compile_yolov8.py`): stock 63-Conv YOLOv8n at any stride-32
     resolution via `--aot-size N` (64–2048, default `640`, e.g. `1088`),
     supporting four auto-detected binary formats:
-    - `--dtype turbo` (`VNY80004`, 29.9 MB, **fastest**, 0.9996 IoU / 100% match):
+    - `--dtype turbo` (`VNY80004`, 29.9 MB, **fastest FP32**, 0.9996 IoU / 100% match):
       `4×24` AVX2 FMA GEMMs (`MC=72`), zero-`vdivps` minimax `silu_pw66`,
-      balanced Winograd `F(4x4, 3x3)` with strided zero-copy `C2f` (zero
-      `extract_channels`), direct zero-`im2col` `3×3 s=2`, algebraically factored
-      `upsample2x + 1×1`, fused `concat2 + 1×1`, separable parallel SPPF, 3-row
-      L2 ring-buffer stem with 16:9 constant-pad shortcut, and 100% bit-exact
-      sparse demand-driven Detect Box head (`cv2.{0,1,2}` evaluated only on
-      surviving class anchors).
+      balanced Winograd `F(4x4, 3x3)` with strided zero-copy `C2f`, split-helper
+      direct `3×3 s=2` `4×24`, rolling row-band cache-fused `model.2 + model.3`
+      (eliminating `p2_out`), algebraically factored `upsample2x + 1×1`, fused
+      `concat2 + 1×1`, separable parallel SPPF, fused Gray8 letterbox + 3-row
+      L2 ring-buffer stem with 16:9 pad-row shortcut, zero-`cls_out` L1-tiled
+      `cv3.2` + AVX2 scan, and 100% bit-exact sparse demand-driven Detect Box
+      head (`cv2.{0,1,2}` evaluated only on surviving class anchors).
     - `--dtype fp32` (`VNY80001`, 18.2 MB, Winograd `F(2x2, 3x3)`, bit-exact).
     - `--dtype f16` (`VNY80003`, 8.7 MB, hardware F16C `vcvtph2ps`, 0.9987 IoU).
     - `--dtype w8` (`VNY80002`, 4.5 MB, symmetric per-channel & per-Winograd-point
