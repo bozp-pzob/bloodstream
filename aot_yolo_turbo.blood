@@ -70,7 +70,7 @@ pub fn YoloTurboWeights.from_bytes(bytes: [u8])
     YoloTurboWeights { data, w_off, b_off }
 }
 
-priv fn repack_layer_16_to_24(mut data: [f32], w_base: u64, oc: u64, k_dim: u64) {
+pub fn repack_layer_16_to_24(mut data: [f32], w_base: u64, oc: u64, k_dim: u64) {
     let n = oc * k_dim
     let tmp = alloc_zeros_f32(n)
     let blocks24 = oc / 24
@@ -134,15 +134,23 @@ pub struct TurboThreadScratch {
     pub mid_band: Vec<f32>   // 6 * (S/4) * 16
     pub m2_band: Vec<f32>    // 5 * (S/4) * 32
     pub cls_tile: Vec<f32>   // 72 * 80 = 23 KB (L1-resident cv3.2 tile for zero-cls_out scan)
+    pub aq: Vec<i32>         // 72 * 256 = 72 KB (quantized i16 pairs for VNY80005 vpmaddwd)
+    pub a_scales: Vec<f32>   // 144 floats (per-row scales for VNY80005 vpmaddwd + concat2)
 }
 
-priv fn alloc_zeros_f32(n: u64) -> Vec<f32> {
+pub fn alloc_zeros_f32(n: u64) -> Vec<f32> {
     let v = Vec.with_capacity<f32>(n)
     for _ in 0u64..n { v.push(0.0f32) }
     v
 }
 
-priv fn TurboThreadScratch.new(size: u64) -> TurboThreadScratch {
+pub fn alloc_zeros_i32(n: u64) -> Vec<i32> {
+    let v = Vec.with_capacity<i32>(n)
+    for _ in 0u64..n { v.push(0i32) }
+    v
+}
+
+pub fn TurboThreadScratch.new(size: u64) -> TurboThreadScratch {
     let h1 = size / 2
     let h2 = size / 4
     let s16 = size / 16
@@ -164,17 +172,19 @@ priv fn TurboThreadScratch.new(size: u64) -> TurboThreadScratch {
         mid_band: alloc_zeros_f32(6 * h2 * 16),
         m2_band: alloc_zeros_f32(5 * h2 * 32),
         cls_tile: alloc_zeros_f32(72 * 80),
+        aq: alloc_zeros_i32(72 * 256),
+        a_scales: alloc_zeros_f32(144),
     }
 }
 
-priv fn take_turbo_scratch(pool: std.sync.Channel<TurboThreadScratch>, size: u64) -> TurboThreadScratch {
+pub fn take_turbo_scratch(pool: std.sync.Channel<TurboThreadScratch>, size: u64) -> TurboThreadScratch {
     match move pool.try_recv() {
         .Ok(ts) => ts,
         .Err(_) => TurboThreadScratch.new(size),
     }
 }
 
-priv fn return_turbo_scratch(pool: std.sync.Channel<TurboThreadScratch>, move ts: TurboThreadScratch) {
+pub fn return_turbo_scratch(pool: std.sync.Channel<TurboThreadScratch>, move ts: TurboThreadScratch) {
     let _ = pool.try_send(move ts)
 }
 
@@ -332,7 +342,7 @@ priv fn gemm_4x24_raw(
 }
 
 /// 4x24 register-blocked GEMM with MC=72 L1/L2 blocking, Bias, and optional `silu_pw66`.
-priv fn gemm_4x24_act(
+pub fn gemm_4x24_act(
     a: [f32],
     a_base: u64,
     m: u64,
@@ -1404,7 +1414,7 @@ priv fn s2_direct_tail8_row_at(
 
 /// Direct zero-`im2col` multi-threaded 3x3 s=2 p=1 Conv + `silu_pw66` (`[OC/24, 9*IC, 24]` + tail).
 /// Uses flat-`3*IC` zero-spill helpers and `r_strip = 8` `nb`-outer L1/L2 blocking (up to 49 GMAC/s 1T, 145 GMAC/s 4T).
-priv fn conv3x3_s2_direct_4x24_par(
+pub fn conv3x3_s2_direct_4x24_par(
     inp: [f32],
     in_h: u64,
     in_w: u64,
@@ -1646,7 +1656,7 @@ priv fn compute_m0_row_gray8(
 
 /// Fused Gray8 Letterbox + 3-row L2 ring-buffer stem (`model.0` + `model.1`) with bit-exact 16:9
 /// constant-pad row shortcut (eliminates `preprocess_gray8_letterbox_1ch` and `img_gray` 4.73 MB RAM!).
-priv fn fused_stem_m0_m1_turbo_gray8(
+pub fn fused_stem_m0_m1_turbo_gray8(
     frame_data: [u8],
     frame_stride: u64,
     size: u64,
@@ -1891,7 +1901,7 @@ priv fn emit_wino4_row_full(
 
 /// Multi-threaded Winograd F(4x4, 3x3) + 4x24 GEMM + `silu_pw66` with strided input
 /// (`in_stride, in_col`) and in-chunk residual Add (`has_res, res_col`) — zero `extract_channels`!
-priv fn conv3x3_wino4x4_4x24_silu_par(
+pub fn conv3x3_wino4x4_4x24_silu_par(
     inp: [f32],
     in_stride: u64,
     in_col: u64,
@@ -2452,7 +2462,7 @@ priv fn wino4_band_16x16_turbo(
 
 /// Rolling row-band cache-fused `model.2` (C2f 32->32, 1 block, shortcut=true) + `model.3` (3x3 s=2 32->64).
 /// Eliminates 61.5 MB DRAM traffic, 4 thread-pool barriers, and shrinks `cat_buf` by 4.73 MB/worker!
-priv fn fused_m2_m3_turbo(
+pub fn fused_m2_m3_turbo(
     p2: [f32],
     s4: u64,
     w24: [f32],
@@ -2667,7 +2677,7 @@ priv fn run_c2f_turbo(
 
 /// Separable two-pass 1x5 + 5x1 AVX2 MaxPool reading strided `src_col` and writing strided `dst_col`
 /// inside `cat_buf` (2.5x fewer ops, zero `insert_channels`, parallelized!).
-priv fn maxpool5x5_sep_strided(
+pub fn maxpool5x5_sep_strided(
     mut cat_buf: [f32],
     h: u64,
     width: u64,
@@ -2756,7 +2766,7 @@ priv fn run_sppf_turbo(
 
 /// Evaluates a spatial 3x3 s=1 p=1 Conv (`[OC/16, 9*IC, 16]`) ONLY at the `m_pts` listed
 /// `(ys[i], xs[i])` coordinates of `inp[h, width, ic]` -> compact `out[m_pts, oc]`.
-priv fn sparse_conv3x3_spatial_pts(
+pub fn sparse_conv3x3_spatial_pts(
     inp: [f32],
     h: u64,
     width: u64,
@@ -2815,7 +2825,7 @@ priv fn sparse_conv3x3_spatial_pts(
 
 /// Evaluates `cv2.1` (3x3 s=1 p=1 64->64) ONLY at the `k_cnt` surviving `(surv_y, surv_x)` anchors
 /// by gathering its 3x3 neighborhood from sparse `cv2_0_out` via `stamp_pos`!
-priv fn sparse_conv3x3_gather(
+pub fn sparse_conv3x3_gather(
     cv2_0_out: [f32],
     stamp_pos: [u32],
     h: u64,

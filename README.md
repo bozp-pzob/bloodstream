@@ -88,10 +88,10 @@ avoid credentials in command-line arguments.
   - `.veinsw` (`aot_cnn.blood`, compiled via `tools/compile_squeezenet.py`):
     SqueezeNet 1.1 with collapsed Gray8 stem, Winograd `F(2x2, 3x3)`, 6×16 AVX2
     `f32x8.fma`, and fused `Conv25+ReLU+GAP`.
-  - `.veinsy` (`aot_yolo.blood` + `aot_yolo_turbo.blood`, compiled via
-    `tools/compile_yolov8.py`): stock 63-Conv YOLOv8n at any stride-32
-    resolution via `--aot-size N` (64–2048, default `640`, e.g. `1088`),
-    supporting four auto-detected binary formats:
+  - `.veinsy` (`aot_yolo.blood` + `aot_yolo_turbo.blood` + `aot_yolo_vpmadd.blood`,
+    compiled via `tools/compile_yolov8.py`): stock 63-Conv YOLOv8n at any
+    stride-32 resolution via `--aot-size N` (64–2048, default `640`, e.g.
+    `1088`), supporting five auto-detected binary formats:
     - `--dtype turbo` (`VNY80004`, 29.9 MB, **fastest FP32**, 0.9996 IoU / 100% match):
       `4×24` AVX2 FMA GEMMs (`MC=72`), zero-`vdivps` minimax `silu_pw66`,
       balanced Winograd `F(4x4, 3x3)` with strided zero-copy `C2f`, split-helper
@@ -101,6 +101,13 @@ avoid credentials in command-line arguments.
       L2 ring-buffer stem with 16:9 pad-row shortcut, zero-`cls_out` L1-tiled
       `cv3.2` + AVX2 scan, and 100% bit-exact sparse demand-driven Detect Box
       head (`cv2.{0,1,2}` evaluated only on surviving class anchors).
+    - `--dtype vpmadd` (`VNY80005`, 16.8 MB, **256-bit `vpmaddwd`**, 0.9934 IoU / 100% match):
+      compiles all 37 heavy layers (`IC >= 64, OC >= 64`, 18 Winograd `F(4x4)` +
+      19 `1×1`) to overflow-proof `W11A12` signed 16-bit integer `vpmaddwd %ymm`
+      (`2×16_d2` dual-accumulator `wrapping_sub`, SROA `vpbroadcastd`, 7-insn
+      IEEE-754 magic-add per-row activation quantization, 44% smaller weights,
+      fastest at `640`/`320` on Haswell and unlocks 2× AVX2 FP32 compute ceiling
+      on Zen 3–5 & Intel 12th–15th Gen CPUs) over Round-2 Turbo's full fused graph.
     - `--dtype fp32` (`VNY80001`, 18.2 MB, Winograd `F(2x2, 3x3)`, bit-exact).
     - `--dtype f16` (`VNY80003`, 8.7 MB, hardware F16C `vcvtph2ps`, 0.9987 IoU).
     - `--dtype w8` (`VNY80002`, 4.5 MB, symmetric per-channel & per-Winograd-point

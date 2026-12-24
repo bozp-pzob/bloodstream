@@ -2125,6 +2125,9 @@ pub fn run_aot_yolo_pool(
     if raw.len() >= 8 && raw[7] == 52u8 {
         return run_aot_yolo_turbo_pool_bytes(raw.view_of(), infer_log_path, size, workers, threads, metrics_enabled, ready, free)?
     }
+    if raw.len() >= 8 && raw[7] == 53u8 {
+        return run_aot_yolo_vpmadd_pool_bytes(raw.view_of(), infer_log_path, size, workers, threads, metrics_enabled, ready, free)?
+    }
     defer FrameEdge.close_all(ready, free)
     let weights = YoloV8Weights.from_bytes(raw.view_of())?
     let log_enabled = !infer_log_path.is_empty()
