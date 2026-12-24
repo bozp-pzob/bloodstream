@@ -1,31 +1,50 @@
 namespace veins
 
-// Pure-Blood AOT YOLOv8n Object Detection Engine (VNY80001).
+// Pure-Blood AOT YOLOv8n Object Detection Engine (VNY80001 FP32 / VNY80002 W8 / VNY80003 F16).
 //
 // Zero C wrapper / zero ONNX Runtime / zero protobuf dependency:
 //   - Loads stock YOLOv8n weights compiled once into `.veinsy` (63 Convs,
 //     resolution-independent: runs at ANY stride-32 size such as 320, 640,
-//     1056, or 1088 via `--aot-size N`).
+//     1056, or 1088 via `--aot-size N`):
+//       * VNY80001 (FP32, 18.2 MB): exact FP32 weights + biases.
+//       * VNY80002 (W8,    4.5 MB): symmetric per-channel & per-Winograd-point
+//         INT8 weights (3.9x smaller, 100% L3-resident) + FP32 scales & biases.
+//       * VNY80003 (F16,   8.7 MB): IEEE-754 FP16 weights widened on-the-fly via
+//         hardware F16C `vcvtph2ps` (`std.simd.f16x8.to_f32`) + FP32 biases.
 //   - Exact Gray8 collapsed stem (`model.0`: 3->16 becomes 1->16, 3x fewer MACs).
 //   - Row-tiled fused stem (`model.0` + `model.1`): never materializes the
 //     18.9 MB `[544, 544, 16]` FP32 tensor at 1088x1088.
 //   - Winograd F(2x2, 3x3) on all 32 stride-1 3x3 Convs (2.25x fewer MACs)
 //     with fused branchless AVX2 `f32x8` SiLU (max err 2.2e-6) and fused
 //     bottleneck residual Add.
+//   - Zero-alloc steady-state thread scratch pool (`Channel<YoloThreadScratch>`).
 //   - Intra-frame multi-threading via `std.tasks.par_for_chunks_mut` so
 //     `--onnx-workers 1 --onnx-threads N` runs across all CPU cores on ONE
 //     shared activation workspace (~48 MB at 1088x1088 vs 304 MB in ORT).
 //   - Zero-output-tensor Detect head: skips 99.9% of anchors via AVX2 logit
 //     thresholding before computing Sigmoid + 16-bin DFL + pure-Blood IoU NMS.
 
+@derive(Copy, Eq)
+pub enum YoloWeightKind {
+    Fp32,
+    W8,
+    F16,
+}
+
 /// Immutable compiled weights for stock YOLOv8n (63 Conv layers).
 pub struct YoloV8Weights {
-    pub data: Vec<f32>
+    pub kind: YoloWeightKind
+    pub data_f32: Vec<f32>
+    pub data_f16: Vec<f16>
+    pub data_i8: Vec<i8>
+    pub scales: Vec<f32>
+    pub biases: Vec<f32>
     pub w_off: [u64; 63]
+    pub s_off: [u64; 63]
     pub b_off: [u64; 63]
 }
 
-/// Loads a compiled `.veinsy` file (`VNY80001` header + 63 layer offset pairs + f32 payload).
+/// Loads a compiled `.veinsy` file (`VNY80001` FP32, `VNY80002` W8, or `VNY80003` F16).
 pub fn YoloV8Weights.load(path: str)
     -> YoloV8Weights needs { std.sys.Fs, std.sys.Stdio } fails { StreamError } {
     let raw = try {
@@ -37,36 +56,151 @@ pub fn YoloV8Weights.load(path: str)
         }
     }
     let bytes = raw.view_of()
-    // Header: 8-byte magic + u32 layers + u32 num_floats + 63 * (u32 w_off, u32 b_off) = 520 bytes.
     if bytes.len() < 520 {
         std.sys.Stdio.eprintln("aot-yolo: weight file truncated")
         fail StreamError {}
     }
     if bytes[0] != 86u8 || bytes[1] != 78u8 || bytes[2] != 89u8 || bytes[3] != 56u8
-        || bytes[4] != 48u8 || bytes[5] != 48u8 || bytes[6] != 48u8 || bytes[7] != 49u8 {
-        std.sys.Stdio.eprintln("aot-yolo: invalid weight magic (expected VNY80001)")
+        || bytes[4] != 48u8 || bytes[5] != 48u8 || bytes[6] != 48u8 {
+        std.sys.Stdio.eprintln("aot-yolo: invalid weight magic (expected VNY80001/2/3)")
         fail StreamError {}
     }
-    let layers = std.bytes.load_u32_le(bytes, 8).to_u64()
-    let num_floats = std.bytes.load_u32_le(bytes, 12).to_u64()
-    if layers != 63 || bytes.len() != 520 + num_floats * 4 {
-        std.sys.Stdio.eprintln("aot-yolo: unexpected layer count or payload size")
-        fail StreamError {}
+    let ver = bytes[7]
+    if ver == 49u8 {
+        // VNY80001: FP32 weights + biases interleaved in `data_f32`.
+        let layers = std.bytes.load_u32_le(bytes, 8).to_u64()
+        let num_floats = std.bytes.load_u32_le(bytes, 12).to_u64()
+        if layers != 63 || bytes.len() != 520 + num_floats * 4 {
+            std.sys.Stdio.eprintln("aot-yolo: unexpected VNY80001 layer count or payload size")
+            fail StreamError {}
+        }
+        let w_off = [0u64; 63]
+        let s_off = [0u64; 63]
+        let b_off = [0u64; 63]
+        for i in 0u64..63 {
+            let base = 16 + i * 8
+            w_off[i] = std.bytes.load_u32_le(bytes, base).to_u64()
+            b_off[i] = std.bytes.load_u32_le(bytes, base + 4).to_u64()
+        }
+        let data_f32 = Vec.with_capacity<f32>(num_floats)
+        let pos = 520u64
+        for _ in 0u64..num_floats {
+            data_f32.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, pos)))
+            pos += 4
+        }
+        return YoloV8Weights {
+            kind: YoloWeightKind.Fp32,
+            data_f32,
+            data_f16: [],
+            data_i8: [],
+            scales: [],
+            biases: [],
+            w_off,
+            s_off,
+            b_off,
+        }
     }
-    let w_off = [0u64; 63]
-    let b_off = [0u64; 63]
-    for i in 0u64..63 {
-        let base = 16 + i * 8
-        w_off[i] = std.bytes.load_u32_le(bytes, base).to_u64()
-        b_off[i] = std.bytes.load_u32_le(bytes, base + 4).to_u64()
+    if ver == 50u8 {
+        // VNY80002: W8 symmetric i8 weights + f32 scales + f32 biases.
+        // Header: 8 magic + 4*u32 + 63*3*u32 = 780 bytes.
+        if bytes.len() < 780 {
+            std.sys.Stdio.eprintln("aot-yolo: VNY80002 header truncated")
+            fail StreamError {}
+        }
+        let layers = std.bytes.load_u32_le(bytes, 8).to_u64()
+        let num_q = std.bytes.load_u32_le(bytes, 12).to_u64()
+        let num_s = std.bytes.load_u32_le(bytes, 16).to_u64()
+        let num_b = std.bytes.load_u32_le(bytes, 20).to_u64()
+        if layers != 63 || bytes.len() != 780 + num_q + num_s * 4 + num_b * 4 {
+            std.sys.Stdio.eprintln("aot-yolo: unexpected VNY80002 layer count or payload size")
+            fail StreamError {}
+        }
+        let w_off = [0u64; 63]
+        let s_off = [0u64; 63]
+        let b_off = [0u64; 63]
+        for i in 0u64..63 {
+            let base = 24 + i * 12
+            w_off[i] = std.bytes.load_u32_le(bytes, base).to_u64()
+            s_off[i] = std.bytes.load_u32_le(bytes, base + 4).to_u64()
+            b_off[i] = std.bytes.load_u32_le(bytes, base + 8).to_u64()
+        }
+        let data_i8 = Vec.with_capacity<i8>(num_q)
+        let pos = 780u64
+        for _ in 0u64..num_q {
+            let b = bytes[pos]
+            let v = if b < 128u8 { b.to_i8() } else { (b.to_i32() - 256i32).to_i8() }
+            data_i8.push(v)
+            pos += 1
+        }
+        let scales = Vec.with_capacity<f32>(num_s)
+        for _ in 0u64..num_s {
+            scales.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, pos)))
+            pos += 4
+        }
+        let biases = Vec.with_capacity<f32>(num_b)
+        for _ in 0u64..num_b {
+            biases.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, pos)))
+            pos += 4
+        }
+        return YoloV8Weights {
+            kind: YoloWeightKind.W8,
+            data_f32: [],
+            data_f16: [],
+            data_i8,
+            scales,
+            biases,
+            w_off,
+            s_off,
+            b_off,
+        }
     }
-    let data = Vec.with_capacity<f32>(num_floats)
-    let pos = 520u64
-    for _ in 0u64..num_floats {
-        data.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, pos)))
-        pos += 4
+    if ver == 51u8 {
+        // VNY80003: F16 weights + FP32 biases.
+        // Header: 8 magic + 3*u32 + 63*2*u32 = 524 bytes.
+        if bytes.len() < 524 {
+            std.sys.Stdio.eprintln("aot-yolo: VNY80003 header truncated")
+            fail StreamError {}
+        }
+        let layers = std.bytes.load_u32_le(bytes, 8).to_u64()
+        let num_w = std.bytes.load_u32_le(bytes, 12).to_u64()
+        let num_b = std.bytes.load_u32_le(bytes, 16).to_u64()
+        if layers != 63 || bytes.len() != 524 + num_w * 2 + num_b * 4 {
+            std.sys.Stdio.eprintln("aot-yolo: unexpected VNY80003 layer count or payload size")
+            fail StreamError {}
+        }
+        let w_off = [0u64; 63]
+        let s_off = [0u64; 63]
+        let b_off = [0u64; 63]
+        for i in 0u64..63 {
+            let base = 20 + i * 8
+            w_off[i] = std.bytes.load_u32_le(bytes, base).to_u64()
+            b_off[i] = std.bytes.load_u32_le(bytes, base + 4).to_u64()
+        }
+        let data_f16 = Vec.with_capacity<f16>(num_w)
+        let pos = 524u64
+        for _ in 0u64..num_w {
+            data_f16.push(std.f16.from_bits(std.bytes.load_u16_le(bytes, pos)))
+            pos += 2
+        }
+        let biases = Vec.with_capacity<f32>(num_b)
+        for _ in 0u64..num_b {
+            biases.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, pos)))
+            pos += 4
+        }
+        return YoloV8Weights {
+            kind: YoloWeightKind.F16,
+            data_f32: [],
+            data_f16,
+            data_i8: [],
+            scales: [],
+            biases,
+            w_off,
+            s_off,
+            b_off,
+        }
     }
-    YoloV8Weights { data, w_off, b_off }
+    std.sys.Stdio.eprintln("aot-yolo: invalid weight magic version (expected VNY80001/2/3)")
+    fail StreamError {}
 }
 
 /// Branchless 10-instruction AVX2 `f32x8` SiLU (`x / (1 + exp(-x))`).
@@ -136,6 +270,7 @@ priv fn gemm_6x16_act(
     k_dim: u64,
     w: [f32],
     w_base: u64,
+    biases: [f32],
     b_base: u64,
     oc: u64,
     mut out: [f32],
@@ -147,7 +282,7 @@ priv fn gemm_6x16_act(
     assert oc % 16 == 0
     assert a_base + m * k_dim <= a.len()
     assert w_base + (oc / 16) * k_dim * 16 <= w.len()
-    assert b_base + oc <= w.len()
+    assert b_base + oc <= biases.len()
     assert out_base + m * out_stride <= out.len()
 
     let blocks = oc / 16
@@ -157,8 +292,8 @@ priv fn gemm_6x16_act(
         let oc_i = nb * 16
         let wb = w_base + nb * block_stride
         let w_blk = w[wb..wb + block_stride]
-        let b0 = std.simd.f32x8.load_slice(w, b_base + oc_i)
-        let b1 = std.simd.f32x8.load_slice(w, b_base + oc_i + 8)
+        let b0 = std.simd.f32x8.load_slice(biases, b_base + oc_i)
+        let b1 = std.simd.f32x8.load_slice(biases, b_base + oc_i + 8)
         let col = out_base + out_col + oc_i
 
         let r = 0u64
@@ -267,14 +402,547 @@ priv fn gemm_6x16_act(
     }
 }
 
+/// Widens 16 signed `i8` weights into two AVX2 `f32x8` vectors (`vpmovsxbw` + `vpmovsxwd` + `vcvtdq2ps`).
+@inline
+priv fn widen_i8x16_to_f32x8_pair(v: simd<i8, 16>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let w16 = std.simd.i16x16.widen_i8(v)
+    let arr = std.simd.i16x16.to_array(w16)
+    let lo = std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(std.simd.i16x8.from_array([
+        arr[0], arr[1], arr[2], arr[3], arr[4], arr[5], arr[6], arr[7],
+    ])))
+    let hi = std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(std.simd.i16x8.from_array([
+        arr[8], arr[9], arr[10], arr[11], arr[12], arr[13], arr[14], arr[15],
+    ])))
+    (lo, hi)
+}
+
+/// Register-blocked 6x16 AVX2/F16C `f16`-weight GEMM with FP32 Bias + optional fused SiLU.
+priv fn gemm_6x16_act_f16(
+    a: [f32],
+    a_base: u64,
+    m: u64,
+    k_dim: u64,
+    w: [f16],
+    w_base: u64,
+    biases: [f32],
+    b_base: u64,
+    oc: u64,
+    mut out: [f32],
+    out_base: u64,
+    out_stride: u64,
+    out_col: u64,
+    use_silu: bool,
+) {
+    assert oc % 16 == 0
+    assert a_base + m * k_dim <= a.len()
+    assert w_base + (oc / 16) * k_dim * 16 <= w.len()
+    assert b_base + oc <= biases.len()
+    assert out_base + m * out_stride <= out.len()
+
+    let blocks = oc / 16
+    let block_stride = k_dim * 16
+
+    for nb in 0u64..blocks {
+        let oc_i = nb * 16
+        let wb = w_base + nb * block_stride
+        let w_blk = w[wb..wb + block_stride]
+        let b0 = std.simd.f32x8.load_slice(biases, b_base + oc_i)
+        let b1 = std.simd.f32x8.load_slice(biases, b_base + oc_i + 8)
+        let col = out_base + out_col + oc_i
+
+        let r = 0u64
+        while r + 6 <= m {
+            let a0_b = a_base + r * k_dim
+            let a1_b = a0_b + k_dim
+            let a2_b = a1_b + k_dim
+            let a3_b = a2_b + k_dim
+            let a4_b = a3_b + k_dim
+            let a5_b = a4_b + k_dim
+
+            let c00 = b0; let c01 = b1
+            let c10 = b0; let c11 = b1
+            let c20 = b0; let c21 = b1
+            let c30 = b0; let c31 = b1
+            let c40 = b0; let c41 = b1
+            let c50 = b0; let c51 = b1
+
+            for k in 0u64..k_dim {
+                let wk = k * 16
+                let w0 = std.simd.f16x8.to_f32(std.simd.f16x8.load_slice(w_blk, wk))
+                let w1 = std.simd.f16x8.to_f32(std.simd.f16x8.load_slice(w_blk, wk + 8))
+
+                let v0 = std.simd.f32x8.splat(a[a0_b + k])
+                c00 = std.simd.f32x8.fma(v0, w0, c00); c01 = std.simd.f32x8.fma(v0, w1, c01)
+                let v1 = std.simd.f32x8.splat(a[a1_b + k])
+                c10 = std.simd.f32x8.fma(v1, w0, c10); c11 = std.simd.f32x8.fma(v1, w1, c11)
+                let v2 = std.simd.f32x8.splat(a[a2_b + k])
+                c20 = std.simd.f32x8.fma(v2, w0, c20); c21 = std.simd.f32x8.fma(v2, w1, c21)
+                let v3 = std.simd.f32x8.splat(a[a3_b + k])
+                c30 = std.simd.f32x8.fma(v3, w0, c30); c31 = std.simd.f32x8.fma(v3, w1, c31)
+                let v4 = std.simd.f32x8.splat(a[a4_b + k])
+                c40 = std.simd.f32x8.fma(v4, w0, c40); c41 = std.simd.f32x8.fma(v4, w1, c41)
+                let v5 = std.simd.f32x8.splat(a[a5_b + k])
+                c50 = std.simd.f32x8.fma(v5, w0, c50); c51 = std.simd.f32x8.fma(v5, w1, c51)
+            }
+
+            let d0 = col + r * out_stride
+            let d1 = d0 + out_stride
+            let d2 = d1 + out_stride
+            let d3 = d2 + out_stride
+            let d4 = d3 + out_stride
+            let d5 = d4 + out_stride
+            if use_silu {
+                std.simd.f32x8.store_slice(silu_f32x8(c00), mut out, d0)
+                std.simd.f32x8.store_slice(silu_f32x8(c01), mut out, d0 + 8)
+                std.simd.f32x8.store_slice(silu_f32x8(c10), mut out, d1)
+                std.simd.f32x8.store_slice(silu_f32x8(c11), mut out, d1 + 8)
+                std.simd.f32x8.store_slice(silu_f32x8(c20), mut out, d2)
+                std.simd.f32x8.store_slice(silu_f32x8(c21), mut out, d2 + 8)
+                std.simd.f32x8.store_slice(silu_f32x8(c30), mut out, d3)
+                std.simd.f32x8.store_slice(silu_f32x8(c31), mut out, d3 + 8)
+                std.simd.f32x8.store_slice(silu_f32x8(c40), mut out, d4)
+                std.simd.f32x8.store_slice(silu_f32x8(c41), mut out, d4 + 8)
+                std.simd.f32x8.store_slice(silu_f32x8(c50), mut out, d5)
+                std.simd.f32x8.store_slice(silu_f32x8(c51), mut out, d5 + 8)
+            } else {
+                std.simd.f32x8.store_slice(c00, mut out, d0)
+                std.simd.f32x8.store_slice(c01, mut out, d0 + 8)
+                std.simd.f32x8.store_slice(c10, mut out, d1)
+                std.simd.f32x8.store_slice(c11, mut out, d1 + 8)
+                std.simd.f32x8.store_slice(c20, mut out, d2)
+                std.simd.f32x8.store_slice(c21, mut out, d2 + 8)
+                std.simd.f32x8.store_slice(c30, mut out, d3)
+                std.simd.f32x8.store_slice(c31, mut out, d3 + 8)
+                std.simd.f32x8.store_slice(c40, mut out, d4)
+                std.simd.f32x8.store_slice(c41, mut out, d4 + 8)
+                std.simd.f32x8.store_slice(c50, mut out, d5)
+                std.simd.f32x8.store_slice(c51, mut out, d5 + 8)
+            }
+            r += 6
+        }
+
+        while r < m {
+            let ar = a_base + r * k_dim
+            let c0 = b0; let c1 = b1
+            for k in 0u64..k_dim {
+                let wk = k * 16
+                let w0 = std.simd.f16x8.to_f32(std.simd.f16x8.load_slice(w_blk, wk))
+                let w1 = std.simd.f16x8.to_f32(std.simd.f16x8.load_slice(w_blk, wk + 8))
+                let v = std.simd.f32x8.splat(a[ar + k])
+                c0 = std.simd.f32x8.fma(v, w0, c0); c1 = std.simd.f32x8.fma(v, w1, c1)
+            }
+            let d = col + r * out_stride
+            if use_silu {
+                std.simd.f32x8.store_slice(silu_f32x8(c0), mut out, d)
+                std.simd.f32x8.store_slice(silu_f32x8(c1), mut out, d + 8)
+            } else {
+                std.simd.f32x8.store_slice(c0, mut out, d)
+                std.simd.f32x8.store_slice(c1, mut out, d + 8)
+            }
+            r += 1
+        }
+    }
+}
+
+/// Register-blocked 6x16 AVX2/F16C raw GEMM (used by Winograd point-wise planes).
+priv fn gemm_6x16_raw_f16(
+    a: [f32],
+    a_base: u64,
+    m: u64,
+    k_dim: u64,
+    w: [f16],
+    w_base: u64,
+    oc: u64,
+    mut out: [f32],
+    out_base: u64,
+) {
+    assert oc % 16 == 0
+    assert a_base + m * k_dim <= a.len()
+    assert w_base + (oc / 16) * k_dim * 16 <= w.len()
+    assert out_base + m * oc <= out.len()
+
+    let blocks = oc / 16
+    let block_stride = k_dim * 16
+    let zero = std.simd.f32x8.splat(0.0f32)
+
+    for nb in 0u64..blocks {
+        let oc_i = nb * 16
+        let wb = w_base + nb * block_stride
+        let w_blk = w[wb..wb + block_stride]
+        let col = out_base + oc_i
+
+        let r = 0u64
+        while r + 6 <= m {
+            let a0_b = a_base + r * k_dim
+            let a1_b = a0_b + k_dim
+            let a2_b = a1_b + k_dim
+            let a3_b = a2_b + k_dim
+            let a4_b = a3_b + k_dim
+            let a5_b = a4_b + k_dim
+
+            let c00 = zero; let c01 = zero
+            let c10 = zero; let c11 = zero
+            let c20 = zero; let c21 = zero
+            let c30 = zero; let c31 = zero
+            let c40 = zero; let c41 = zero
+            let c50 = zero; let c51 = zero
+
+            for k in 0u64..k_dim {
+                let wk = k * 16
+                let w0 = std.simd.f16x8.to_f32(std.simd.f16x8.load_slice(w_blk, wk))
+                let w1 = std.simd.f16x8.to_f32(std.simd.f16x8.load_slice(w_blk, wk + 8))
+
+                let v0 = std.simd.f32x8.splat(a[a0_b + k])
+                c00 = std.simd.f32x8.fma(v0, w0, c00); c01 = std.simd.f32x8.fma(v0, w1, c01)
+                let v1 = std.simd.f32x8.splat(a[a1_b + k])
+                c10 = std.simd.f32x8.fma(v1, w0, c10); c11 = std.simd.f32x8.fma(v1, w1, c11)
+                let v2 = std.simd.f32x8.splat(a[a2_b + k])
+                c20 = std.simd.f32x8.fma(v2, w0, c20); c21 = std.simd.f32x8.fma(v2, w1, c21)
+                let v3 = std.simd.f32x8.splat(a[a3_b + k])
+                c30 = std.simd.f32x8.fma(v3, w0, c30); c31 = std.simd.f32x8.fma(v3, w1, c31)
+                let v4 = std.simd.f32x8.splat(a[a4_b + k])
+                c40 = std.simd.f32x8.fma(v4, w0, c40); c41 = std.simd.f32x8.fma(v4, w1, c41)
+                let v5 = std.simd.f32x8.splat(a[a5_b + k])
+                c50 = std.simd.f32x8.fma(v5, w0, c50); c51 = std.simd.f32x8.fma(v5, w1, c51)
+            }
+
+            let d0 = col + r * oc
+            let d1 = d0 + oc
+            let d2 = d1 + oc
+            let d3 = d2 + oc
+            let d4 = d3 + oc
+            let d5 = d4 + oc
+            std.simd.f32x8.store_slice(c00, mut out, d0); std.simd.f32x8.store_slice(c01, mut out, d0 + 8)
+            std.simd.f32x8.store_slice(c10, mut out, d1); std.simd.f32x8.store_slice(c11, mut out, d1 + 8)
+            std.simd.f32x8.store_slice(c20, mut out, d2); std.simd.f32x8.store_slice(c21, mut out, d2 + 8)
+            std.simd.f32x8.store_slice(c30, mut out, d3); std.simd.f32x8.store_slice(c31, mut out, d3 + 8)
+            std.simd.f32x8.store_slice(c40, mut out, d4); std.simd.f32x8.store_slice(c41, mut out, d4 + 8)
+            std.simd.f32x8.store_slice(c50, mut out, d5); std.simd.f32x8.store_slice(c51, mut out, d5 + 8)
+            r += 6
+        }
+
+        while r < m {
+            let ar = a_base + r * k_dim
+            let c0 = zero; let c1 = zero
+            for k in 0u64..k_dim {
+                let wk = k * 16
+                let w0 = std.simd.f16x8.to_f32(std.simd.f16x8.load_slice(w_blk, wk))
+                let w1 = std.simd.f16x8.to_f32(std.simd.f16x8.load_slice(w_blk, wk + 8))
+                let v = std.simd.f32x8.splat(a[ar + k])
+                c0 = std.simd.f32x8.fma(v, w0, c0); c1 = std.simd.f32x8.fma(v, w1, c1)
+            }
+            let d = col + r * oc
+            std.simd.f32x8.store_slice(c0, mut out, d); std.simd.f32x8.store_slice(c1, mut out, d + 8)
+            r += 1
+        }
+    }
+}
+
+/// Register-blocked 6x16 Pure-Blood W8 (`i8` weights + epilogue per-channel scale + bias + SiLU).
+priv fn gemm_6x16_act_w8(
+    a: [f32],
+    a_base: u64,
+    m: u64,
+    k_dim: u64,
+    w: [i8],
+    w_base: u64,
+    scales: [f32],
+    s_base: u64,
+    biases: [f32],
+    b_base: u64,
+    oc: u64,
+    mut out: [f32],
+    out_base: u64,
+    out_stride: u64,
+    out_col: u64,
+    use_silu: bool,
+) {
+    assert oc % 16 == 0
+    assert a_base + m * k_dim <= a.len()
+    assert w_base + (oc / 16) * k_dim * 16 <= w.len()
+    assert s_base + oc <= scales.len()
+    assert b_base + oc <= biases.len()
+    assert out_base + m * out_stride <= out.len()
+
+    let blocks = oc / 16
+    let block_stride = k_dim * 16
+    let zero = std.simd.f32x8.splat(0.0f32)
+
+    for nb in 0u64..blocks {
+        let oc_i = nb * 16
+        let wb = w_base + nb * block_stride
+        let w_blk = w[wb..wb + block_stride]
+        let s0 = std.simd.f32x8.load_slice(scales, s_base + oc_i)
+        let s1 = std.simd.f32x8.load_slice(scales, s_base + oc_i + 8)
+        let b0 = std.simd.f32x8.load_slice(biases, b_base + oc_i)
+        let b1 = std.simd.f32x8.load_slice(biases, b_base + oc_i + 8)
+        let col = out_base + out_col + oc_i
+
+        let r = 0u64
+        while r + 6 <= m {
+            let a0_b = a_base + r * k_dim
+            let a1_b = a0_b + k_dim
+            let a2_b = a1_b + k_dim
+            let a3_b = a2_b + k_dim
+            let a4_b = a3_b + k_dim
+            let a5_b = a4_b + k_dim
+
+            let c00 = zero; let c01 = zero
+            let c10 = zero; let c11 = zero
+            let c20 = zero; let c21 = zero
+            let c30 = zero; let c31 = zero
+            let c40 = zero; let c41 = zero
+            let c50 = zero; let c51 = zero
+
+            for k in 0u64..k_dim {
+                let (w0, w1) = widen_i8x16_to_f32x8_pair(std.simd.i8x16.load_slice(w_blk, k * 16))
+
+                let v0 = std.simd.f32x8.splat(a[a0_b + k])
+                c00 = std.simd.f32x8.fma(v0, w0, c00); c01 = std.simd.f32x8.fma(v0, w1, c01)
+                let v1 = std.simd.f32x8.splat(a[a1_b + k])
+                c10 = std.simd.f32x8.fma(v1, w0, c10); c11 = std.simd.f32x8.fma(v1, w1, c11)
+                let v2 = std.simd.f32x8.splat(a[a2_b + k])
+                c20 = std.simd.f32x8.fma(v2, w0, c20); c21 = std.simd.f32x8.fma(v2, w1, c21)
+                let v3 = std.simd.f32x8.splat(a[a3_b + k])
+                c30 = std.simd.f32x8.fma(v3, w0, c30); c31 = std.simd.f32x8.fma(v3, w1, c31)
+                let v4 = std.simd.f32x8.splat(a[a4_b + k])
+                c40 = std.simd.f32x8.fma(v4, w0, c40); c41 = std.simd.f32x8.fma(v4, w1, c41)
+                let v5 = std.simd.f32x8.splat(a[a5_b + k])
+                c50 = std.simd.f32x8.fma(v5, w0, c50); c51 = std.simd.f32x8.fma(v5, w1, c51)
+            }
+
+            c00 = std.simd.f32x8.fma(c00, s0, b0); c01 = std.simd.f32x8.fma(c01, s1, b1)
+            c10 = std.simd.f32x8.fma(c10, s0, b0); c11 = std.simd.f32x8.fma(c11, s1, b1)
+            c20 = std.simd.f32x8.fma(c20, s0, b0); c21 = std.simd.f32x8.fma(c21, s1, b1)
+            c30 = std.simd.f32x8.fma(c30, s0, b0); c31 = std.simd.f32x8.fma(c31, s1, b1)
+            c40 = std.simd.f32x8.fma(c40, s0, b0); c41 = std.simd.f32x8.fma(c41, s1, b1)
+            c50 = std.simd.f32x8.fma(c50, s0, b0); c51 = std.simd.f32x8.fma(c51, s1, b1)
+
+            let d0 = col + r * out_stride
+            let d1 = d0 + out_stride
+            let d2 = d1 + out_stride
+            let d3 = d2 + out_stride
+            let d4 = d3 + out_stride
+            let d5 = d4 + out_stride
+            if use_silu {
+                std.simd.f32x8.store_slice(silu_f32x8(c00), mut out, d0)
+                std.simd.f32x8.store_slice(silu_f32x8(c01), mut out, d0 + 8)
+                std.simd.f32x8.store_slice(silu_f32x8(c10), mut out, d1)
+                std.simd.f32x8.store_slice(silu_f32x8(c11), mut out, d1 + 8)
+                std.simd.f32x8.store_slice(silu_f32x8(c20), mut out, d2)
+                std.simd.f32x8.store_slice(silu_f32x8(c21), mut out, d2 + 8)
+                std.simd.f32x8.store_slice(silu_f32x8(c30), mut out, d3)
+                std.simd.f32x8.store_slice(silu_f32x8(c31), mut out, d3 + 8)
+                std.simd.f32x8.store_slice(silu_f32x8(c40), mut out, d4)
+                std.simd.f32x8.store_slice(silu_f32x8(c41), mut out, d4 + 8)
+                std.simd.f32x8.store_slice(silu_f32x8(c50), mut out, d5)
+                std.simd.f32x8.store_slice(silu_f32x8(c51), mut out, d5 + 8)
+            } else {
+                std.simd.f32x8.store_slice(c00, mut out, d0)
+                std.simd.f32x8.store_slice(c01, mut out, d0 + 8)
+                std.simd.f32x8.store_slice(c10, mut out, d1)
+                std.simd.f32x8.store_slice(c11, mut out, d1 + 8)
+                std.simd.f32x8.store_slice(c20, mut out, d2)
+                std.simd.f32x8.store_slice(c21, mut out, d2 + 8)
+                std.simd.f32x8.store_slice(c30, mut out, d3)
+                std.simd.f32x8.store_slice(c31, mut out, d3 + 8)
+                std.simd.f32x8.store_slice(c40, mut out, d4)
+                std.simd.f32x8.store_slice(c41, mut out, d4 + 8)
+                std.simd.f32x8.store_slice(c50, mut out, d5)
+                std.simd.f32x8.store_slice(c51, mut out, d5 + 8)
+            }
+            r += 6
+        }
+
+        while r < m {
+            let ar = a_base + r * k_dim
+            let c0 = zero; let c1 = zero
+            for k in 0u64..k_dim {
+                let (w0, w1) = widen_i8x16_to_f32x8_pair(std.simd.i8x16.load_slice(w_blk, k * 16))
+                let v = std.simd.f32x8.splat(a[ar + k])
+                c0 = std.simd.f32x8.fma(v, w0, c0); c1 = std.simd.f32x8.fma(v, w1, c1)
+            }
+            c0 = std.simd.f32x8.fma(c0, s0, b0); c1 = std.simd.f32x8.fma(c1, s1, b1)
+            let d = col + r * out_stride
+            if use_silu {
+                std.simd.f32x8.store_slice(silu_f32x8(c0), mut out, d)
+                std.simd.f32x8.store_slice(silu_f32x8(c1), mut out, d + 8)
+            } else {
+                std.simd.f32x8.store_slice(c0, mut out, d)
+                std.simd.f32x8.store_slice(c1, mut out, d + 8)
+            }
+            r += 1
+        }
+    }
+}
+
+/// Register-blocked 6x16 Pure-Blood W8 raw GEMM with epilogue per-(p,oc) scale (for Winograd planes).
+priv fn gemm_6x16_raw_w8(
+    a: [f32],
+    a_base: u64,
+    m: u64,
+    k_dim: u64,
+    w: [i8],
+    w_base: u64,
+    scales: [f32],
+    s_base: u64,
+    oc: u64,
+    mut out: [f32],
+    out_base: u64,
+) {
+    assert oc % 16 == 0
+    assert a_base + m * k_dim <= a.len()
+    assert w_base + (oc / 16) * k_dim * 16 <= w.len()
+    assert s_base + oc <= scales.len()
+    assert out_base + m * oc <= out.len()
+
+    let blocks = oc / 16
+    let block_stride = k_dim * 16
+    let zero = std.simd.f32x8.splat(0.0f32)
+
+    for nb in 0u64..blocks {
+        let oc_i = nb * 16
+        let wb = w_base + nb * block_stride
+        let w_blk = w[wb..wb + block_stride]
+        let s0 = std.simd.f32x8.load_slice(scales, s_base + oc_i)
+        let s1 = std.simd.f32x8.load_slice(scales, s_base + oc_i + 8)
+        let col = out_base + oc_i
+
+        let r = 0u64
+        while r + 6 <= m {
+            let a0_b = a_base + r * k_dim
+            let a1_b = a0_b + k_dim
+            let a2_b = a1_b + k_dim
+            let a3_b = a2_b + k_dim
+            let a4_b = a3_b + k_dim
+            let a5_b = a4_b + k_dim
+
+            let c00 = zero; let c01 = zero
+            let c10 = zero; let c11 = zero
+            let c20 = zero; let c21 = zero
+            let c30 = zero; let c31 = zero
+            let c40 = zero; let c41 = zero
+            let c50 = zero; let c51 = zero
+
+            for k in 0u64..k_dim {
+                let (w0, w1) = widen_i8x16_to_f32x8_pair(std.simd.i8x16.load_slice(w_blk, k * 16))
+
+                let v0 = std.simd.f32x8.splat(a[a0_b + k])
+                c00 = std.simd.f32x8.fma(v0, w0, c00); c01 = std.simd.f32x8.fma(v0, w1, c01)
+                let v1 = std.simd.f32x8.splat(a[a1_b + k])
+                c10 = std.simd.f32x8.fma(v1, w0, c10); c11 = std.simd.f32x8.fma(v1, w1, c11)
+                let v2 = std.simd.f32x8.splat(a[a2_b + k])
+                c20 = std.simd.f32x8.fma(v2, w0, c20); c21 = std.simd.f32x8.fma(v2, w1, c21)
+                let v3 = std.simd.f32x8.splat(a[a3_b + k])
+                c30 = std.simd.f32x8.fma(v3, w0, c30); c31 = std.simd.f32x8.fma(v3, w1, c31)
+                let v4 = std.simd.f32x8.splat(a[a4_b + k])
+                c40 = std.simd.f32x8.fma(v4, w0, c40); c41 = std.simd.f32x8.fma(v4, w1, c41)
+                let v5 = std.simd.f32x8.splat(a[a5_b + k])
+                c50 = std.simd.f32x8.fma(v5, w0, c50); c51 = std.simd.f32x8.fma(v5, w1, c51)
+            }
+
+            let d0 = col + r * oc
+            let d1 = d0 + oc
+            let d2 = d1 + oc
+            let d3 = d2 + oc
+            let d4 = d3 + oc
+            let d5 = d4 + oc
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(c00, s0), mut out, d0)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(c01, s1), mut out, d0 + 8)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(c10, s0), mut out, d1)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(c11, s1), mut out, d1 + 8)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(c20, s0), mut out, d2)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(c21, s1), mut out, d2 + 8)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(c30, s0), mut out, d3)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(c31, s1), mut out, d3 + 8)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(c40, s0), mut out, d4)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(c41, s1), mut out, d4 + 8)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(c50, s0), mut out, d5)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(c51, s1), mut out, d5 + 8)
+            r += 6
+        }
+
+        while r < m {
+            let ar = a_base + r * k_dim
+            let c0 = zero; let c1 = zero
+            for k in 0u64..k_dim {
+                let (w0, w1) = widen_i8x16_to_f32x8_pair(std.simd.i8x16.load_slice(w_blk, k * 16))
+                let v = std.simd.f32x8.splat(a[ar + k])
+                c0 = std.simd.f32x8.fma(v, w0, c0); c1 = std.simd.f32x8.fma(v, w1, c1)
+            }
+            let d = col + r * oc
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(c0, s0), mut out, d)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(c1, s1), mut out, d + 8)
+            r += 1
+        }
+    }
+}
+
+priv fn gemm_6x16_act_any(
+    a: [f32],
+    a_base: u64,
+    m: u64,
+    k_dim: u64,
+    kind: YoloWeightKind,
+    w_f32: [f32],
+    w_f16: [f16],
+    w_i8: [i8],
+    scales: [f32],
+    biases: [f32],
+    w_base: u64,
+    s_base: u64,
+    b_base: u64,
+    oc: u64,
+    mut out: [f32],
+    out_base: u64,
+    out_stride: u64,
+    out_col: u64,
+    use_silu: bool,
+) {
+    match kind {
+        .Fp32 => gemm_6x16_act(a, a_base, m, k_dim, w_f32, w_base, biases, b_base, oc, mut out, out_base, out_stride, out_col, use_silu),
+        .F16 => gemm_6x16_act_f16(a, a_base, m, k_dim, w_f16, w_base, biases, b_base, oc, mut out, out_base, out_stride, out_col, use_silu),
+        .W8 => gemm_6x16_act_w8(a, a_base, m, k_dim, w_i8, w_base, scales, s_base, biases, b_base, oc, mut out, out_base, out_stride, out_col, use_silu),
+    }
+}
+
+priv fn gemm_6x16_raw_any(
+    a: [f32],
+    a_base: u64,
+    m: u64,
+    k_dim: u64,
+    kind: YoloWeightKind,
+    w_f32: [f32],
+    w_f16: [f16],
+    w_i8: [i8],
+    scales: [f32],
+    w_base: u64,
+    s_base: u64,
+    oc: u64,
+    mut out: [f32],
+    out_base: u64,
+) {
+    match kind {
+        .Fp32 => gemm_6x16_raw(a, a_base, m, k_dim, w_f32, w_base, oc, mut out, out_base),
+        .F16 => gemm_6x16_raw_f16(a, a_base, m, k_dim, w_f16, w_base, oc, mut out, out_base),
+        .W8 => gemm_6x16_raw_w8(a, a_base, m, k_dim, w_i8, w_base, scales, s_base, oc, mut out, out_base),
+    }
+}
+
 /// Multi-threaded 1x1 convolution (`[m, ic] -> [m, out_stride]` at `out_col`).
 priv fn conv1x1_par(
     inp: [f32],
     m: u64,
     ic: u64,
     oc: u64,
-    w: [f32],
+    kind: YoloWeightKind,
+    w_f32: [f32],
+    w_f16: [f16],
+    w_i8: [i8],
+    scales: [f32],
+    biases: [f32],
     w_base: u64,
+    s_base: u64,
     b_base: u64,
     mut out: [f32],
     out_stride: u64,
@@ -284,7 +952,7 @@ priv fn conv1x1_par(
 ) needs { std.tasks.Tasks } {
     let t = threads.to_u64()
     if t <= 1 || m < t * 12 {
-        gemm_6x16_act(inp, 0, m, ic, w, w_base, b_base, oc, mut out, 0, out_stride, out_col, use_silu)
+        gemm_6x16_act_any(inp, 0, m, ic, kind, w_f32, w_f16, w_i8, scales, biases, w_base, s_base, b_base, oc, mut out, 0, out_stride, out_col, use_silu)
         return
     }
     let chunk_rows = ((m + t - 1) / t + 5) / 6 * 6
@@ -292,7 +960,7 @@ priv fn conv1x1_par(
     std.tasks.par_for_chunks_mut(mut out[0..m * out_stride], chunk_elems, |c_idx, mut chunk| {
         let r_start = c_idx * chunk_rows
         let rows = chunk.len() / out_stride
-        gemm_6x16_act(inp, r_start * ic, rows, ic, w, w_base, b_base, oc, mut chunk, 0, out_stride, out_col, use_silu)
+        gemm_6x16_act_any(inp, r_start * ic, rows, ic, kind, w_f32, w_f16, w_i8, scales, biases, w_base, s_base, b_base, oc, mut chunk, 0, out_stride, out_col, use_silu)
     })
 }
 
@@ -343,8 +1011,14 @@ priv fn return_thread_scratch(pool: std.sync.Channel<YoloThreadScratch>, move ts
 priv fn fused_stem_m0_m1(
     img: [f32],
     size: u64,
-    w: [f32],
+    kind: YoloWeightKind,
+    w_f32: [f32],
+    w_f16: [f16],
+    w_i8: [i8],
+    scales: [f32],
+    biases: [f32],
     w_off: [u64; 63],
+    s_off: [u64; 63],
     b_off: [u64; 63],
     mut p2_out: [f32],
     ts_pool: std.sync.Channel<YoloThreadScratch>,
@@ -353,8 +1027,10 @@ priv fn fused_stem_m0_m1(
     let h1 = size / 2
     let h2 = size / 4
     let w0_base = w_off[0]
+    let s0_base = s_off[0]
     let b0_base = b_off[0]
     let w1_base = w_off[1]
+    let s1_base = s_off[1]
     let b1_base = b_off[1]
     let t = if threads <= 1 { 1u64 } else { threads.to_u64() }
     let chunk_rows = (h2 + t - 1) / t
@@ -405,7 +1081,7 @@ priv fn fused_stem_m0_m1(
                             }
                         }
                     }
-                    gemm_6x16_act(im0_slice, 0, h1, 9, w, w0_base, b0_base, 16, mut strip_slice, dst_row, 16, 0, true)
+                    gemm_6x16_act_any(im0_slice, 0, h1, 9, kind, w_f32, w_f16, w_i8, scales, biases, w0_base, s0_base, b0_base, 16, mut strip_slice, dst_row, 16, 0, true)
                 }
             }
 
@@ -429,8 +1105,8 @@ priv fn fused_stem_m0_m1(
                         }
                     }
                 }
-                gemm_6x16_act(
-                    im1_slice, 0, h2, 144, w, w1_base, b1_base, 32,
+                gemm_6x16_act_any(
+                    im1_slice, 0, h2, 144, kind, w_f32, w_f16, w_i8, scales, biases, w1_base, s1_base, b1_base, 32,
                     mut chunk, (ly2 + r2) * out_row_elems, 32, 0, true,
                 )
             }
@@ -447,8 +1123,14 @@ priv fn conv3x3_s2p1_silu_par(
     in_w: u64,
     ic: u64,
     oc: u64,
-    w: [f32],
+    kind: YoloWeightKind,
+    w_f32: [f32],
+    w_f16: [f16],
+    w_i8: [i8],
+    scales: [f32],
+    biases: [f32],
     w_base: u64,
+    s_base: u64,
     b_base: u64,
     mut out: [f32],
     out_stride: u64,
@@ -501,8 +1183,8 @@ priv fn conv3x3_s2p1_silu_par(
                     }
                 }
             }
-            gemm_6x16_act(
-                im_s, 0, out_w, k_dim, w, w_base, b_base, oc,
+            gemm_6x16_act_any(
+                im_s, 0, out_w, k_dim, kind, w_f32, w_f16, w_i8, scales, biases, w_base, s_base, b_base, oc,
                 mut chunk, r * out_row_elems, out_stride, out_col, true,
             )
         }
@@ -520,8 +1202,14 @@ priv fn conv3x3_winograd_silu_par(
     width: u64,
     ic: u64,
     oc: u64,
-    w: [f32],
+    kind: YoloWeightKind,
+    w_f32: [f32],
+    w_f16: [f16],
+    w_i8: [i8],
+    scales: [f32],
+    biases: [f32],
     w_base: u64,
+    s_base: u64,
     b_base: u64,
     mut out: [f32],
     out_stride: u64,
@@ -656,9 +1344,9 @@ priv fn conv3x3_winograd_silu_par(
 
             // 2. 16 batched point-wise GEMMs
             for p in 0u64..16 {
-                gemm_6x16_raw(
+                gemm_6x16_raw_any(
                     wino_v, p * v_plane_stride, batch, ic,
-                    w, w_base + p * u_point_stride, oc,
+                    kind, w_f32, w_f16, w_i8, scales, w_base + p * u_point_stride, s_base + p * oc, oc,
                     mut wino_m, p * m_plane_stride,
                 )
             }
@@ -703,7 +1391,7 @@ priv fn conv3x3_winograd_silu_par(
                     let m32 = std.simd.f32x8.load_slice(wino_m, src + m_plane_stride * 14)
                     let m33 = std.simd.f32x8.load_slice(wino_m, src + m_plane_stride * 15)
 
-                    let bias = std.simd.f32x8.load_slice(w, b_base + co)
+                    let bias = std.simd.f32x8.load_slice(biases, b_base + co)
 
                     let s00 = std.simd.f32x8.add(std.simd.f32x8.add(m00, m10), m20)
                     let s01 = std.simd.f32x8.add(std.simd.f32x8.add(m01, m11), m21)
@@ -791,8 +1479,14 @@ priv fn run_c2f_inplace(
     n_blocks: u64,
     shortcut: bool,
     base_idx: u64,
-    w: [f32],
+    kind: YoloWeightKind,
+    w_f32: [f32],
+    w_f16: [f16],
+    w_i8: [i8],
+    scales: [f32],
+    biases: [f32],
     w_off: [u64; 63],
+    s_off: [u64; 63],
     b_off: [u64; 63],
     mut cat_buf: [f32],
     mut b_in: [f32],
@@ -804,25 +1498,25 @@ priv fn run_c2f_inplace(
     let hw = h * width
     let half = c / 2
     let cat_c = (2 + n_blocks) * half
-    conv1x1_par(buf, hw, c, c, w, w_off[base_idx], b_off[base_idx], mut cat_buf, cat_c, 0, true, threads)
+    conv1x1_par(buf, hw, c, c, kind, w_f32, w_f16, w_i8, scales, biases, w_off[base_idx], s_off[base_idx], b_off[base_idx], mut cat_buf, cat_c, 0, true, threads)
     extract_channels(cat_buf, hw, cat_c, half, half, mut b_in, threads)
     for bi in 0u64..n_blocks {
         let l1 = base_idx + 1 + bi * 2
         let l2 = l1 + 1
         conv3x3_winograd_silu_par(
             b_in, b_in, false, h, width, half, half,
-            w, w_off[l1], b_off[l1], mut b_mid, half, 0, ts_pool, size, threads,
+            kind, w_f32, w_f16, w_i8, scales, biases, w_off[l1], s_off[l1], b_off[l1], mut b_mid, half, 0, ts_pool, size, threads,
         )
         conv3x3_winograd_silu_par(
             b_mid, b_in, shortcut, h, width, half, half,
-            w, w_off[l2], b_off[l2], mut cat_buf, cat_c, (2 + bi) * half, ts_pool, size, threads,
+            kind, w_f32, w_f16, w_i8, scales, biases, w_off[l2], s_off[l2], b_off[l2], mut cat_buf, cat_c, (2 + bi) * half, ts_pool, size, threads,
         )
         if bi + 1 < n_blocks {
             extract_channels(cat_buf, hw, cat_c, (2 + bi) * half, half, mut b_in, threads)
         }
     }
     let cv2_idx = base_idx + 1 + n_blocks * 2
-    conv1x1_par(cat_buf, hw, cat_c, c, w, w_off[cv2_idx], b_off[cv2_idx], mut buf, c, 0, true, threads)
+    conv1x1_par(cat_buf, hw, cat_c, c, kind, w_f32, w_f16, w_i8, scales, biases, w_off[cv2_idx], s_off[cv2_idx], b_off[cv2_idx], mut buf, c, 0, true, threads)
 }
 
 /// Runs a YOLOv8 C2f block with `n_blocks` (1 or 2) bottlenecks and optional residual shortcut.
@@ -835,8 +1529,14 @@ priv fn run_c2f(
     n_blocks: u64,
     shortcut: bool,
     base_idx: u64,
-    w: [f32],
+    kind: YoloWeightKind,
+    w_f32: [f32],
+    w_f16: [f16],
+    w_i8: [i8],
+    scales: [f32],
+    biases: [f32],
     w_off: [u64; 63],
+    s_off: [u64; 63],
     b_off: [u64; 63],
     mut cat_buf: [f32],
     mut b_in: [f32],
@@ -849,7 +1549,7 @@ priv fn run_c2f(
     let hw = h * width
     let half = out_c / 2
     let cat_c = (2 + n_blocks) * half
-    conv1x1_par(inp, hw, in_c, out_c, w, w_off[base_idx], b_off[base_idx], mut cat_buf, cat_c, 0, true, threads)
+    conv1x1_par(inp, hw, in_c, out_c, kind, w_f32, w_f16, w_i8, scales, biases, w_off[base_idx], s_off[base_idx], b_off[base_idx], mut cat_buf, cat_c, 0, true, threads)
     extract_channels(cat_buf, hw, cat_c, half, half, mut b_in, threads)
 
     for bi in 0u64..n_blocks {
@@ -857,11 +1557,11 @@ priv fn run_c2f(
         let l2 = l1 + 1
         conv3x3_winograd_silu_par(
             b_in, b_in, false, h, width, half, half,
-            w, w_off[l1], b_off[l1], mut b_mid, half, 0, ts_pool, size, threads,
+            kind, w_f32, w_f16, w_i8, scales, biases, w_off[l1], s_off[l1], b_off[l1], mut b_mid, half, 0, ts_pool, size, threads,
         )
         conv3x3_winograd_silu_par(
             b_mid, b_in, shortcut, h, width, half, half,
-            w, w_off[l2], b_off[l2], mut cat_buf, cat_c, (2 + bi) * half, ts_pool, size, threads,
+            kind, w_f32, w_f16, w_i8, scales, biases, w_off[l2], s_off[l2], b_off[l2], mut cat_buf, cat_c, (2 + bi) * half, ts_pool, size, threads,
         )
         if bi + 1 < n_blocks {
             extract_channels(cat_buf, hw, cat_c, (2 + bi) * half, half, mut b_in, threads)
@@ -869,7 +1569,7 @@ priv fn run_c2f(
     }
 
     let cv2_idx = base_idx + 1 + n_blocks * 2
-    conv1x1_par(cat_buf, hw, cat_c, out_c, w, w_off[cv2_idx], b_off[cv2_idx], mut out, out_c, 0, true, threads)
+    conv1x1_par(cat_buf, hw, cat_c, out_c, kind, w_f32, w_f16, w_i8, scales, biases, w_off[cv2_idx], s_off[cv2_idx], b_off[cv2_idx], mut out, out_c, 0, true, threads)
 }
 
 /// NHWC MaxPool 5x5 stride 1 pad 2 using AVX2 `f32x8.max` (used 3x in SPPF).
@@ -903,8 +1603,14 @@ priv fn run_sppf(
     inp: [f32],
     h: u64,
     width: u64,
-    w: [f32],
+    kind: YoloWeightKind,
+    w_f32: [f32],
+    w_f16: [f16],
+    w_i8: [i8],
+    scales: [f32],
+    biases: [f32],
     w_off: [u64; 63],
+    s_off: [u64; 63],
     b_off: [u64; 63],
     mut cat_buf: [f32],
     mut mp_a: [f32],
@@ -913,7 +1619,7 @@ priv fn run_sppf(
     threads: u32,
 ) needs { std.tasks.Tasks } {
     let hw = h * width
-    conv1x1_par(inp, hw, 256, 128, w, w_off[25], b_off[25], mut mp_a, 128, 0, true, threads)
+    conv1x1_par(inp, hw, 256, 128, kind, w_f32, w_f16, w_i8, scales, biases, w_off[25], s_off[25], b_off[25], mut mp_a, 128, 0, true, threads)
     insert_channels(mp_a, hw, 128, mut cat_buf, 512, 0)
     maxpool5x5_s1p2(mp_a, h, width, 128, mut mp_b)
     insert_channels(mp_b, hw, 128, mut cat_buf, 512, 128)
@@ -921,7 +1627,7 @@ priv fn run_sppf(
     insert_channels(mp_a, hw, 128, mut cat_buf, 512, 256)
     maxpool5x5_s1p2(mp_a, h, width, 128, mut mp_b)
     insert_channels(mp_b, hw, 128, mut cat_buf, 512, 384)
-    conv1x1_par(cat_buf, hw, 512, 256, w, w_off[26], b_off[26], mut out, 256, 0, true, threads)
+    conv1x1_par(cat_buf, hw, 512, 256, kind, w_f32, w_f16, w_i8, scales, biases, w_off[26], s_off[26], b_off[26], mut out, 256, 0, true, threads)
 }
 
 /// Nearest-neighbor 2x upsample of `small [sh, sw, c1]` concatenated with `skip [2*sh, 2*sw, c2]`.
@@ -1009,8 +1715,14 @@ priv fn detect_head_scale(
     pad_x: f64,
     pad_y: f64,
     conf_thresh: f32,
-    w: [f32],
+    kind: YoloWeightKind,
+    w_f32: [f32],
+    w_f16: [f16],
+    w_i8: [i8],
+    scales: [f32],
+    biases: [f32],
     w_off: [u64; 63],
+    s_off: [u64; 63],
     b_off: [u64; 63],
     mut tmp_a: [f32],
     mut tmp_b: [f32],
@@ -1023,14 +1735,14 @@ priv fn detect_head_scale(
 ) needs { std.tasks.Tasks } {
     let hw = h * width
     // Box branch: cv2.{0,1} (3x3 Winograd SiLU) -> cv2.2 (1x1 linear -> 64)
-    conv3x3_winograd_silu_par(feat, feat, false, h, width, in_c, 64, w, w_off[base_idx], b_off[base_idx], mut tmp_a, 64, 0, ts_pool, size, threads)
-    conv3x3_winograd_silu_par(tmp_a, tmp_a, false, h, width, 64, 64, w, w_off[base_idx + 1], b_off[base_idx + 1], mut tmp_b, 64, 0, ts_pool, size, threads)
-    conv1x1_par(tmp_b, hw, 64, 64, w, w_off[base_idx + 2], b_off[base_idx + 2], mut box_out, 64, 0, false, threads)
+    conv3x3_winograd_silu_par(feat, feat, false, h, width, in_c, 64, kind, w_f32, w_f16, w_i8, scales, biases, w_off[base_idx], s_off[base_idx], b_off[base_idx], mut tmp_a, 64, 0, ts_pool, size, threads)
+    conv3x3_winograd_silu_par(tmp_a, tmp_a, false, h, width, 64, 64, kind, w_f32, w_f16, w_i8, scales, biases, w_off[base_idx + 1], s_off[base_idx + 1], b_off[base_idx + 1], mut tmp_b, 64, 0, ts_pool, size, threads)
+    conv1x1_par(tmp_b, hw, 64, 64, kind, w_f32, w_f16, w_i8, scales, biases, w_off[base_idx + 2], s_off[base_idx + 2], b_off[base_idx + 2], mut box_out, 64, 0, false, threads)
 
     // Class branch: cv3.{0,1} (3x3 Winograd SiLU) -> cv3.2 (1x1 linear -> 80)
-    conv3x3_winograd_silu_par(feat, feat, false, h, width, in_c, 80, w, w_off[base_idx + 3], b_off[base_idx + 3], mut tmp_a, 80, 0, ts_pool, size, threads)
-    conv3x3_winograd_silu_par(tmp_a, tmp_a, false, h, width, 80, 80, w, w_off[base_idx + 4], b_off[base_idx + 4], mut tmp_b, 80, 0, ts_pool, size, threads)
-    conv1x1_par(tmp_b, hw, 80, 80, w, w_off[base_idx + 5], b_off[base_idx + 5], mut cls_out, 80, 0, false, threads)
+    conv3x3_winograd_silu_par(feat, feat, false, h, width, in_c, 80, kind, w_f32, w_f16, w_i8, scales, biases, w_off[base_idx + 3], s_off[base_idx + 3], b_off[base_idx + 3], mut tmp_a, 80, 0, ts_pool, size, threads)
+    conv3x3_winograd_silu_par(tmp_a, tmp_a, false, h, width, 80, 80, kind, w_f32, w_f16, w_i8, scales, biases, w_off[base_idx + 4], s_off[base_idx + 4], b_off[base_idx + 4], mut tmp_b, 80, 0, ts_pool, size, threads)
+    conv1x1_par(tmp_b, hw, 80, 80, kind, w_f32, w_f16, w_i8, scales, biases, w_off[base_idx + 5], s_off[base_idx + 5], b_off[base_idx + 5], mut cls_out, 80, 0, false, threads)
 
     // Pre-sigmoid logit threshold for conf_thresh = 0.28 -> ln(0.28 / 0.72) = -0.94446
     let logit_thresh = -0.944462f32
@@ -1155,8 +1867,14 @@ pub fn YoloV8Scratch.new(size: u64) -> YoloV8Scratch {
 
 /// Runs the complete stock YOLOv8n forward pass in pure Blood + pure-Blood IoU NMS.
 pub fn yolov8_forward_detect(
-    w: [f32],
+    kind: YoloWeightKind,
+    w_f32: [f32],
+    w_f16: [f16],
+    w_i8: [i8],
+    scales: [f32],
+    biases: [f32],
     w_off: [u64; 63],
+    s_off: [u64; 63],
     b_off: [u64; 63],
     mut sc: YoloV8Scratch,
     ts_pool: std.sync.Channel<YoloThreadScratch>,
@@ -1188,78 +1906,84 @@ pub fn yolov8_forward_detect(
     let cls_len = sc.cls_out.len()
 
     // 1. Row-tiled fused stem: model.0 + model.1 -> p2 [S/4, S/4, 32]
-    fused_stem_m0_m1(img_s, size, w, w_off, b_off, mut sc.p2.slice_mut(0, p2_len), ts_pool, threads)
+    fused_stem_m0_m1(img_s, size, kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off, mut sc.p2.slice_mut(0, p2_len), ts_pool, threads)
 
     // 2. model.2 (C2f, 1 block, shortcut=true): p2 in-place, then model.3 (s=2) -> p3 [S/8, S/8, 64]
-    run_c2f_inplace(mut sc.p2.slice_mut(0, p2_len), s4, s4, 32, 1, true, 2, w, w_off, b_off,
+    run_c2f_inplace(mut sc.p2.slice_mut(0, p2_len), s4, s4, 32, 1, true, 2, kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off,
         mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_a.slice_mut(0, ta_len),
         mut sc.tmp_b.slice_mut(0, tb_len), ts_pool, size, threads)
-    conv3x3_s2p1_silu_par(sc.p2.view_of(), s4, s4, 32, 64, w, w_off[6], b_off[6], mut sc.p3.slice_mut(0, p3_len), 64, 0, ts_pool, size, threads)
+    conv3x3_s2p1_silu_par(sc.p2.view_of(), s4, s4, 32, 64, kind, w_f32, w_f16, w_i8, scales, biases, w_off[6], s_off[6], b_off[6], mut sc.p3.slice_mut(0, p3_len), 64, 0, ts_pool, size, threads)
 
     // 3. model.4 (C2f, 2 blocks, shortcut=true): p3 in-place (P3 skip, 64ch)
-    run_c2f_inplace(mut sc.p3.slice_mut(0, p3_len), s8, s8, 64, 2, true, 7, w, w_off, b_off,
+    run_c2f_inplace(mut sc.p3.slice_mut(0, p3_len), s8, s8, 64, 2, true, 7, kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off,
         mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_a.slice_mut(0, ta_len),
         mut sc.tmp_b.slice_mut(0, tb_len), ts_pool, size, threads)
 
     // 4. model.5 (s=2) -> p4, model.6 (C2f, 2 blocks, shortcut=true) -> p4 in-place (P4 skip, 128ch)
-    conv3x3_s2p1_silu_par(sc.p3.view_of(), s8, s8, 64, 128, w, w_off[13], b_off[13], mut sc.p4.slice_mut(0, p4_len), 128, 0, ts_pool, size, threads)
-    run_c2f_inplace(mut sc.p4.slice_mut(0, p4_len), s16, s16, 128, 2, true, 14, w, w_off, b_off,
+    conv3x3_s2p1_silu_par(sc.p3.view_of(), s8, s8, 64, 128, kind, w_f32, w_f16, w_i8, scales, biases, w_off[13], s_off[13], b_off[13], mut sc.p4.slice_mut(0, p4_len), 128, 0, ts_pool, size, threads)
+    run_c2f_inplace(mut sc.p4.slice_mut(0, p4_len), s16, s16, 128, 2, true, 14, kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off,
         mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_a.slice_mut(0, ta_len),
         mut sc.tmp_b.slice_mut(0, tb_len), ts_pool, size, threads)
 
     // 5. model.7 (s=2) -> p5, model.8 (C2f, 1 block, shortcut=true) -> h5, model.9 (SPPF) -> p5 (P5 skip, 256ch)
-    conv3x3_s2p1_silu_par(sc.p4.view_of(), s16, s16, 128, 256, w, w_off[20], b_off[20], mut sc.p5.slice_mut(0, p5_len), 256, 0, ts_pool, size, threads)
-    run_c2f(sc.p5.view_of(), s32, s32, 256, 256, 1, true, 21, w, w_off, b_off,
+    conv3x3_s2p1_silu_par(sc.p4.view_of(), s16, s16, 128, 256, kind, w_f32, w_f16, w_i8, scales, biases, w_off[20], s_off[20], b_off[20], mut sc.p5.slice_mut(0, p5_len), 256, 0, ts_pool, size, threads)
+    run_c2f(sc.p5.view_of(), s32, s32, 256, 256, 1, true, 21, kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off,
         mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_a.slice_mut(0, ta_len),
         mut sc.tmp_b.slice_mut(0, tb_len), mut sc.h5.slice_mut(0, h5_len), ts_pool, size, threads)
-    run_sppf(sc.h5.view_of(), s32, s32, w, w_off, b_off,
+    run_sppf(sc.h5.view_of(), s32, s32, kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off,
         mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_a.slice_mut(0, ta_len),
         mut sc.tmp_b.slice_mut(0, tb_len), mut sc.p5.slice_mut(0, p5_len), threads)
 
     // 6. Neck top-down: Upsample(p5) + p4 -> model.12 (C2f, shortcut=false) -> n4
     upsample2x_concat(sc.p5.view_of(), sc.p4.view_of(), s32, s32, 256, 128, mut sc.tmp_a.slice_mut(0, ta_len), threads)
-    run_c2f(sc.tmp_a.view_of(), s16, s16, 384, 128, 1, false, 27, w, w_off, b_off,
+    run_c2f(sc.tmp_a.view_of(), s16, s16, 384, 128, 1, false, 27, kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off,
         mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len),
         mut sc.h4.slice_mut(0, h4_len), mut sc.n4.slice_mut(0, n4_len), ts_pool, size, threads)
 
     // 7. Upsample(n4) + p3 -> model.15 (C2f, shortcut=false) -> p3 (Head P3 input!)
     upsample2x_concat(sc.n4.view_of(), sc.p3.view_of(), s16, s16, 128, 64, mut sc.cat_buf.slice_mut(0, cat_len), threads)
-    run_c2f(sc.cat_buf.view_of(), s8, s8, 192, 64, 1, false, 31, w, w_off, b_off,
+    run_c2f(sc.cat_buf.view_of(), s8, s8, 192, 64, 1, false, 31, kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off,
         mut sc.p2.slice_mut(0, p2_len), mut sc.tmp_a.slice_mut(0, ta_len),
         mut sc.tmp_b.slice_mut(0, tb_len), mut sc.p3.slice_mut(0, p3_len), ts_pool, size, threads)
 
     // 8. Neck bottom-up: model.16 (s=2 on Head P3) + n4 -> model.18 (C2f, shortcut=false) -> h4 (Head P4 input!)
-    conv3x3_s2p1_silu_par(sc.p3.view_of(), s8, s8, 64, 64, w, w_off[35], b_off[35], mut sc.tmp_a.slice_mut(0, ta_len), 64, 0, ts_pool, size, threads)
+    conv3x3_s2p1_silu_par(sc.p3.view_of(), s8, s8, 64, 64, kind, w_f32, w_f16, w_i8, scales, biases, w_off[35], s_off[35], b_off[35], mut sc.tmp_a.slice_mut(0, ta_len), 64, 0, ts_pool, size, threads)
     concat2_nhwc(sc.tmp_a.view_of(), sc.n4.view_of(), s16 * s16, 64, 128, mut sc.cat_buf.slice_mut(0, cat_len), threads)
-    run_c2f(sc.cat_buf.view_of(), s16, s16, 192, 128, 1, false, 36, w, w_off, b_off,
+    run_c2f(sc.cat_buf.view_of(), s16, s16, 192, 128, 1, false, 36, kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off,
         mut sc.p2.slice_mut(0, p2_len), mut sc.tmp_a.slice_mut(0, ta_len),
         mut sc.tmp_b.slice_mut(0, tb_len), mut sc.h4.slice_mut(0, h4_len), ts_pool, size, threads)
 
     // 9. model.19 (s=2 on Head P4) + p5 -> model.21 (C2f, shortcut=false) -> h5 (Head P5 input!)
-    conv3x3_s2p1_silu_par(sc.h4.view_of(), s16, s16, 128, 128, w, w_off[40], b_off[40], mut sc.tmp_a.slice_mut(0, ta_len), 128, 0, ts_pool, size, threads)
+    conv3x3_s2p1_silu_par(sc.h4.view_of(), s16, s16, 128, 128, kind, w_f32, w_f16, w_i8, scales, biases, w_off[40], s_off[40], b_off[40], mut sc.tmp_a.slice_mut(0, ta_len), 128, 0, ts_pool, size, threads)
     concat2_nhwc(sc.tmp_a.view_of(), sc.p5.view_of(), s32 * s32, 128, 256, mut sc.cat_buf.slice_mut(0, cat_len), threads)
-    run_c2f(sc.cat_buf.view_of(), s32, s32, 384, 256, 1, false, 41, w, w_off, b_off,
+    run_c2f(sc.cat_buf.view_of(), s32, s32, 384, 256, 1, false, 41, kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off,
         mut sc.p2.slice_mut(0, p2_len), mut sc.tmp_a.slice_mut(0, ta_len),
         mut sc.tmp_b.slice_mut(0, tb_len), mut sc.h5.slice_mut(0, h5_len), ts_pool, size, threads)
 
     // 10. Detect head across P3 (stride 8), P4 (stride 16), P5 (stride 32) -> candidates -> pure-Blood NMS
     let cands: Vec<DetBox> = []
     detect_head_scale(sc.p3.view_of(), s8, s8, 64, 8.0, 45, src_w, src_h, scale, pad_x, pad_y, 0.28f32,
-        w, w_off, b_off, mut sc.tmp_a.slice_mut(0, ta_len), mut sc.tmp_b.slice_mut(0, tb_len),
+        kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off, mut sc.tmp_a.slice_mut(0, ta_len), mut sc.tmp_b.slice_mut(0, tb_len),
         mut sc.box_out.slice_mut(0, box_len), mut sc.cls_out.slice_mut(0, cls_len), mut cands, ts_pool, size, threads)
     detect_head_scale(sc.h4.view_of(), s16, s16, 128, 16.0, 51, src_w, src_h, scale, pad_x, pad_y, 0.28f32,
-        w, w_off, b_off, mut sc.tmp_a.slice_mut(0, ta_len), mut sc.tmp_b.slice_mut(0, tb_len),
+        kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off, mut sc.tmp_a.slice_mut(0, ta_len), mut sc.tmp_b.slice_mut(0, tb_len),
         mut sc.box_out.slice_mut(0, box_len), mut sc.cls_out.slice_mut(0, cls_len), mut cands, ts_pool, size, threads)
     detect_head_scale(sc.h5.view_of(), s32, s32, 256, 32.0, 57, src_w, src_h, scale, pad_x, pad_y, 0.28f32,
-        w, w_off, b_off, mut sc.tmp_a.slice_mut(0, ta_len), mut sc.tmp_b.slice_mut(0, tb_len),
+        kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off, mut sc.tmp_a.slice_mut(0, ta_len), mut sc.tmp_b.slice_mut(0, tb_len),
         mut sc.box_out.slice_mut(0, box_len), mut sc.cls_out.slice_mut(0, cls_len), mut cands, ts_pool, size, threads)
 
     nms_det_boxes(move cands, 0.45)
 }
 
 priv fn run_aot_yolo_worker(
-    w: [f32],
+    kind: YoloWeightKind,
+    w_f32: [f32],
+    w_f16: [f16],
+    w_i8: [i8],
+    scales: [f32],
+    biases: [f32],
     w_off: [u64; 63],
+    s_off: [u64; 63],
     b_off: [u64; 63],
     size: u64,
     threads: u32,
@@ -1331,7 +2055,7 @@ priv fn run_aot_yolo_worker(
         FrameEdge.recycle(free, move frame)
         let t1 = std.sys.Clock.now()
         let dets = yolov8_forward_detect(
-            w, w_off, b_off, mut scratch, ts_pool,
+            kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off, mut scratch, ts_pool,
             fw, fh, lb_scale, lb_pad_x.to_f64(), lb_pad_y.to_f64(), threads,
         )
         let t2 = std.sys.Clock.now()
@@ -1358,8 +2082,14 @@ priv fn run_aot_yolo_worker(
 }
 
 priv fn run_aot_yolo_workers(
-    w: [f32],
+    kind: YoloWeightKind,
+    w_f32: [f32],
+    w_f16: [f16],
+    w_i8: [i8],
+    scales: [f32],
+    biases: [f32],
     w_off: [u64; 63],
+    s_off: [u64; 63],
     b_off: [u64; 63],
     size: u64,
     workers: u32,
@@ -1370,17 +2100,17 @@ priv fn run_aot_yolo_workers(
     free: std.sync.Channel<Video<Gray8>>,
 ) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Clock, std.tasks.Tasks } {
     if workers <= 1 {
-        return run_aot_yolo_worker(w, w_off, b_off, size, threads, metrics_enabled, log_enabled, ready, free)
+        return run_aot_yolo_worker(kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off, size, threads, metrics_enabled, log_enabled, ready, free)
     }
     scope {
-        let task = fork { run_aot_yolo_worker(w, w_off, b_off, size, threads, metrics_enabled, log_enabled, ready, free) }
-        let rest = run_aot_yolo_workers(w, w_off, b_off, size, workers - 1, threads, metrics_enabled, log_enabled, ready, free)
+        let task = fork { run_aot_yolo_worker(kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off, size, threads, metrics_enabled, log_enabled, ready, free) }
+        let rest = run_aot_yolo_workers(kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off, size, workers - 1, threads, metrics_enabled, log_enabled, ready, free)
         let first = std.tasks.Task.join_ok(move task)
         merge_infer_results(move first, move rest)
     }
 }
 
-/// Runs pure-Blood AOT stock YOLOv8n (`--aot yolov8n.veinsy`) at any stride-32
+/// Runs pure-Blood AOT stock YOLOv8n (`--aot yolov8n[_w8|_f16].veinsy`) at any stride-32
 /// resolution (`size`, e.g. 320, 640, 1056, 1088) with zero C / ONNX Runtime.
 pub fn run_aot_yolo_pool(
     weights_path: str,
@@ -1396,8 +2126,21 @@ pub fn run_aot_yolo_pool(
     let weights = YoloV8Weights.load(weights_path)?
     let log_enabled = !infer_log_path.is_empty()
     let eff_threads = if threads == 0 { 1u32 } else { threads }
+    let biases_view = match weights.kind {
+        .Fp32 => weights.data_f32.view_of(),
+        .W8 => weights.biases.view_of(),
+        .F16 => weights.biases.view_of(),
+    }
     let (stats, metrics, rows) = run_aot_yolo_workers(
-        weights.data.view_of(), weights.w_off, weights.b_off,
+        weights.kind,
+        weights.data_f32.view_of(),
+        weights.data_f16.view_of(),
+        weights.data_i8.view_of(),
+        weights.scales.view_of(),
+        biases_view,
+        weights.w_off,
+        weights.s_off,
+        weights.b_off,
         size, workers, eff_threads, metrics_enabled, log_enabled, ready, free,
     )
     write_infer_log(infer_log_path, move rows)?
@@ -1418,12 +2161,16 @@ test "aot_yolo silu_f32x8 matches exact x / (1 + exp(-x)) within 1e-5" {
 
 priv fn run_winograd_zero_alloc_step(
     inp: [f32],
-    w: [f32],
+    w_f32: [f32],
+    w_f16: [f16],
+    w_i8: [i8],
+    scales: [f32],
     mut out: [f32],
     ts_pool: std.sync.Channel<YoloThreadScratch>,
 ) needs { std.tasks.Tasks } {
     conv3x3_winograd_silu_par(
-        inp, inp, false, 8, 8, 16, 16, w, 0, 16 * 16 * 16,
+        inp, inp, false, 8, 8, 16, 16,
+        YoloWeightKind.Fp32, w_f32, w_f16, w_i8, scales, w_f32, 0, 0, 16 * 16 * 16,
         mut out, 16, 0, ts_pool, 320, 1,
     )
 }
@@ -1431,22 +2178,71 @@ priv fn run_winograd_zero_alloc_step(
 @budget(max_heap_allocs: 0)
 priv fn run_winograd_budget_checked(
     inp: [f32],
-    w: [f32],
+    w_f32: [f32],
+    w_f16: [f16],
+    w_i8: [i8],
+    scales: [f32],
     mut out: [f32],
     ts_pool: std.sync.Channel<YoloThreadScratch>,
 ) needs { std.tasks.Tasks } {
-    run_winograd_zero_alloc_step(inp, w, mut out, ts_pool)
+    run_winograd_zero_alloc_step(inp, w_f32, w_f16, w_i8, scales, mut out, ts_pool)
 }
 
 test "aot_yolo conv3x3_winograd_silu_par steady state is zero-alloc" {
     let inp = alloc_zeros(8 * 8 * 16)
     let w = alloc_zeros(16 * 16 * 16 + 16)
+    let empty_f16: Vec<f16> = []
+    let empty_i8: Vec<i8> = []
+    let empty_s: Vec<f32> = []
     let out = alloc_zeros(8 * 8 * 16)
     let ts_pool = std.sync.Channel.new<YoloThreadScratch>(1)
     defer std.sync.Channel.release(move ts_pool)
     let _ = ts_pool.try_send(YoloThreadScratch.new(320))
     provide { std.tasks.PoolTasks } {
-        run_winograd_budget_checked(inp.view_of(), w.view_of(), mut out.slice_mut(0, out.len()), ts_pool)
+        run_winograd_budget_checked(
+            inp.view_of(), w.view_of(), empty_f16.view_of(), empty_i8.view_of(), empty_s.view_of(),
+            mut out.slice_mut(0, out.len()), ts_pool,
+        )
     }
     assert out.len() == 8 * 8 * 16
+}
+
+test "aot_yolo W8 and F16 GEMM microkernels match FP32 reference" {
+    let m = 7u64
+    let k = 16u64
+    let oc = 16u64
+    let a = Vec.with_capacity<f32>(m * k)
+    for i in 0u64..(m * k) {
+        a.push(((i % 9).to_i32() - 4).to_f32() * 0.25f32)
+    }
+    let wf = Vec.with_capacity<f32>(k * oc)
+    let wh = Vec.with_capacity<f16>(k * oc)
+    let wq = Vec.with_capacity<i8>(k * oc)
+    let sc = Vec.with_capacity<f32>(oc)
+    let bi = Vec.with_capacity<f32>(oc)
+    for o in 0u64..oc {
+        sc.push(0.0625f32)
+        bi.push((o.to_i32() - 8).to_f32() * 0.1f32)
+    }
+    for ki in 0u64..k {
+        for o in 0u64..oc {
+            let qi = (((ki * 7 + o * 3) % 15).to_i32() - 7)
+            let fv = qi.to_f32() * 0.0625f32
+            wf.push(fv)
+            wh.push(fv.to_f16())
+            wq.push(qi.to_i8())
+        }
+    }
+    let out_fp = alloc_zeros(m * oc)
+    let out_f16 = alloc_zeros(m * oc)
+    let out_w8 = alloc_zeros(m * oc)
+    gemm_6x16_act(a.view_of(), 0, m, k, wf.view_of(), 0, bi.view_of(), 0, oc, mut out_fp.slice_mut(0, m * oc), 0, oc, 0, true)
+    gemm_6x16_act_f16(a.view_of(), 0, m, k, wh.view_of(), 0, bi.view_of(), 0, oc, mut out_f16.slice_mut(0, m * oc), 0, oc, 0, true)
+    gemm_6x16_act_w8(a.view_of(), 0, m, k, wq.view_of(), 0, sc.view_of(), 0, bi.view_of(), 0, oc, mut out_w8.slice_mut(0, m * oc), 0, oc, 0, true)
+    for i in 0u64..(m * oc) {
+        let d_f16 = out_f16[i] - out_fp[i]
+        let d_w8 = out_w8[i] - out_fp[i]
+        assert d_f16 > -0.001f32 && d_f16 < 0.001f32
+        assert d_w8 > -0.001f32 && d_w8 < 0.001f32
+    }
 }

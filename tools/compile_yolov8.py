@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """Offline AOT weight compiler for stock YOLOv8n ONNX -> Veins pure-Blood binary (.veinsy).
 
-Format VNY80001 compiles all 63 Conv layers of a stock yolov8n.onnx checkpoint
-(unmodified weights, zero retraining) into a single resolution-independent file
-that runs in pure Blood at ANY stride-32 input size (320, 640, 1056, 1088...):
+Compiles all 63 Conv layers of a stock yolov8n.onnx checkpoint (unmodified weights,
+zero retraining) into a single resolution-independent file that runs in pure Blood
+at ANY stride-32 input size (320, 640, 1056, 1088...):
+  - VNY80001 (--dtype fp32): FP32 packed weights + biases (~18.2 MB).
+  - VNY80002 (--dtype w8):   Symmetric per-channel (and per-Winograd-point) INT8
+    weights + FP32 scales + FP32 biases (~4.6 MB, 4x smaller, L3-resident).
+  - VNY80003 (--dtype f16):  IEEE-754 FP16 weights + FP32 biases (~9.1 MB,
+    hardware F16C `vcvtph2ps`, lossless).
+
+Offline transforms applied to every format:
   - Layer 0 (model.0, 3->16 3x3 s=2): exact algebraic Gray8 collapse (sum over RGB
     channels -> [16/16, 9, 16] since R=G=B=gray in [0, 1], 3x fewer stem MACs).
   - All 32 stride-1 3x3 p=1 Convs: offline Winograd F(2x2, 3x3) filter transform
@@ -11,11 +18,13 @@ that runs in pure Blood at ANY stride-32 input size (320, 640, 1056, 1088...):
   - All 6 stride-2 3x3 p=1 Convs: packed as [OC/16, 9*IC, 16] (NHWC K-order).
   - All 24 1x1 Convs: packed as [OC/16, IC, 16].
 """
+import argparse
 import struct
-import sys
 from pathlib import Path
 
-MAGIC = b"VNY80001"
+MAGIC_FP32 = b"VNY80001"
+MAGIC_W8 = b"VNY80002"
+MAGIC_F16 = b"VNY80003"
 
 # Exact 63 Conv layers of stock YOLOv8n in logical execution order:
 # (name_prefix, oc, ic, k, stride)
@@ -221,40 +230,150 @@ def pack_conv3x3_winograd(w: list[float], oc: int, ic: int) -> list[float]:
     return out
 
 
+def quantize_packed_w8(packed: list[float], oc: int, k_dim: int, points: int) -> tuple[list[int], list[float]]:
+    """Quantize packed [points, oc/16, k_dim, 16] floats to symmetric per-(p, oc) i8 + f32 scales."""
+    assert oc % 16 == 0
+    blocks = oc // 16
+    point_stride = blocks * k_dim * 16
+    assert len(packed) == points * point_stride
+    q_out = [0] * len(packed)
+    scales = [0.0] * (points * oc)
+    for p in range(points):
+        p_base = p * point_stride
+        for nb in range(blocks):
+            blk_base = p_base + nb * k_dim * 16
+            for lane in range(16):
+                o = nb * 16 + lane
+                amax = 0.0
+                for ki in range(k_dim):
+                    v = abs(packed[blk_base + ki * 16 + lane])
+                    if v > amax:
+                        amax = v
+                scale = amax / 127.0 if amax > 1e-12 else 1.0
+                inv_scale = 1.0 / scale
+                scales[p * oc + o] = scale
+                for ki in range(k_dim):
+                    v = packed[blk_base + ki * 16 + lane] * inv_scale
+                    qi = int(round(v))
+                    if qi > 127:
+                        qi = 127
+                    elif qi < -127:
+                        qi = -127
+                    q_out[blk_base + ki * 16 + lane] = qi
+    return q_out, scales
+
+
 def main() -> None:
-    src = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".deps/models/yolov8n.onnx")
-    dst = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(".deps/models/yolov8n.veinsy")
+    ap = argparse.ArgumentParser(description="Compile stock YOLOv8n ONNX into pure-Blood .veinsy")
+    ap.add_argument("src", nargs="?", default=".deps/models/yolov8n.onnx")
+    ap.add_argument("dst", nargs="?", default=".deps/models/yolov8n.veinsy")
+    ap.add_argument("--dtype", choices=["fp32", "w8", "f16"], default="fp32")
+    args = ap.parse_args()
+
+    src = Path(args.src)
+    dst = Path(args.dst)
     tensors = load_initializers(src)
 
-    all_floats: list[float] = []
-    w_offsets: list[int] = []
-    b_offsets: list[int] = []
+    if args.dtype == "fp32":
+        all_floats: list[float] = []
+        w_offsets: list[int] = []
+        b_offsets: list[int] = []
+        for idx, (pfx, oc, ic, k, stride) in enumerate(LAYERS):
+            w_dims, w_vals = tensors[f"{pfx}.weight"]
+            b_dims, b_vals = tensors[f"{pfx}.bias"]
+            assert w_dims == [oc, ic, k, k], f"{pfx}.weight: expected {[oc, ic, k, k]}, got {w_dims}"
+            assert b_dims == [oc], f"{pfx}.bias: expected {[oc]}, got {b_dims}"
+            w_offsets.append(len(all_floats))
+            if idx == 0:
+                all_floats.extend(pack_conv0_gray8(w_vals))
+            elif k == 3 and stride == 1:
+                all_floats.extend(pack_conv3x3_winograd(w_vals, oc, ic))
+            else:
+                all_floats.extend(pack_conv_nhwc(w_vals, oc, ic, k))
+            b_offsets.append(len(all_floats))
+            all_floats.extend(b_vals)
 
+        header = bytearray(MAGIC_FP32)
+        header += struct.pack("<II", len(LAYERS), len(all_floats))
+        for wo, bo in zip(w_offsets, b_offsets):
+            header += struct.pack("<II", wo, bo)
+        payload = struct.pack(f"<{len(all_floats)}f", *all_floats)
+        dst.write_bytes(bytes(header) + payload)
+        print(f"packed {len(LAYERS)} YOLOv8n layers [fp32] (Gray8-stem + Winograd F(2x2,3x3)), "
+              f"{len(all_floats)} floats -> {dst} ({len(header) + len(payload):,} bytes)")
+        return
+
+    if args.dtype == "f16":
+        all_w: list[float] = []
+        all_b: list[float] = []
+        w_offsets = []
+        b_offsets = []
+        for idx, (pfx, oc, ic, k, stride) in enumerate(LAYERS):
+            w_dims, w_vals = tensors[f"{pfx}.weight"]
+            b_dims, b_vals = tensors[f"{pfx}.bias"]
+            assert w_dims == [oc, ic, k, k]
+            assert b_dims == [oc]
+            w_offsets.append(len(all_w))
+            if idx == 0:
+                all_w.extend(pack_conv0_gray8(w_vals))
+            elif k == 3 and stride == 1:
+                all_w.extend(pack_conv3x3_winograd(w_vals, oc, ic))
+            else:
+                all_w.extend(pack_conv_nhwc(w_vals, oc, ic, k))
+            b_offsets.append(len(all_b))
+            all_b.extend(b_vals)
+
+        header = bytearray(MAGIC_F16)
+        header += struct.pack("<III", len(LAYERS), len(all_w), len(all_b))
+        for wo, bo in zip(w_offsets, b_offsets):
+            header += struct.pack("<II", wo, bo)
+        w_bytes = struct.pack(f"<{len(all_w)}e", *all_w)
+        b_bytes = struct.pack(f"<{len(all_b)}f", *all_b)
+        dst.write_bytes(bytes(header) + w_bytes + b_bytes)
+        print(f"packed {len(LAYERS)} YOLOv8n layers [f16] (Gray8-stem + Winograd F(2x2,3x3)), "
+              f"{len(all_w)} f16 weights + {len(all_b)} f32 biases -> {dst} "
+              f"({len(header) + len(w_bytes) + len(b_bytes):,} bytes)")
+        return
+
+    # args.dtype == "w8"
+    all_q: list[int] = []
+    all_s: list[float] = []
+    all_b = []
+    w_offsets = []
+    s_offsets: list[int] = []
+    b_offsets = []
     for idx, (pfx, oc, ic, k, stride) in enumerate(LAYERS):
         w_dims, w_vals = tensors[f"{pfx}.weight"]
         b_dims, b_vals = tensors[f"{pfx}.bias"]
-        assert w_dims == [oc, ic, k, k], f"{pfx}.weight: expected {[oc, ic, k, k]}, got {w_dims}"
-        assert b_dims == [oc], f"{pfx}.bias: expected {[oc]}, got {b_dims}"
-
-        w_offsets.append(len(all_floats))
+        assert w_dims == [oc, ic, k, k]
+        assert b_dims == [oc]
         if idx == 0:
-            all_floats.extend(pack_conv0_gray8(w_vals))
+            packed = pack_conv0_gray8(w_vals)
+            q, s = quantize_packed_w8(packed, oc, 9, 1)
         elif k == 3 and stride == 1:
-            all_floats.extend(pack_conv3x3_winograd(w_vals, oc, ic))
+            packed = pack_conv3x3_winograd(w_vals, oc, ic)
+            q, s = quantize_packed_w8(packed, oc, ic, 16)
         else:
-            all_floats.extend(pack_conv_nhwc(w_vals, oc, ic, k))
+            packed = pack_conv_nhwc(w_vals, oc, ic, k)
+            q, s = quantize_packed_w8(packed, oc, k * k * ic, 1)
+        w_offsets.append(len(all_q))
+        s_offsets.append(len(all_s))
+        b_offsets.append(len(all_b))
+        all_q.extend(q)
+        all_s.extend(s)
+        all_b.extend(b_vals)
 
-        b_offsets.append(len(all_floats))
-        all_floats.extend(b_vals)
-
-    header = bytearray(MAGIC)
-    header += struct.pack("<II", len(LAYERS), len(all_floats))
-    for wo, bo in zip(w_offsets, b_offsets):
-        header += struct.pack("<II", wo, bo)
-    payload = struct.pack(f"<{len(all_floats)}f", *all_floats)
-    dst.write_bytes(bytes(header) + payload)
-    print(f"packed {len(LAYERS)} YOLOv8n layers (Gray8-stem + Winograd F(2x2,3x3)), "
-          f"{len(all_floats)} floats -> {dst} ({len(header) + len(payload):,} bytes)")
+    header = bytearray(MAGIC_W8)
+    header += struct.pack("<IIII", len(LAYERS), len(all_q), len(all_s), len(all_b))
+    for wo, so, bo in zip(w_offsets, s_offsets, b_offsets):
+        header += struct.pack("<III", wo, so, bo)
+    q_bytes = struct.pack(f"<{len(all_q)}b", *all_q)
+    s_bytes = struct.pack(f"<{len(all_s)}f", *all_s)
+    b_bytes = struct.pack(f"<{len(all_b)}f", *all_b)
+    dst.write_bytes(bytes(header) + q_bytes + s_bytes + b_bytes)
+    print(f"packed {len(LAYERS)} YOLOv8n layers [w8] (Gray8-stem + Winograd F(2x2,3x3)), "
+          f"{len(all_q)} i8 weights + {len(all_s)} f32 scales + {len(all_b)} f32 biases -> {dst} "
+          f"({len(header) + len(q_bytes) + len(s_bytes) + len(b_bytes):,} bytes)")
 
 
 if __name__ == "__main__":

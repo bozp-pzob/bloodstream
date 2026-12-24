@@ -90,10 +90,15 @@ avoid credentials in command-line arguments.
     `f32x8.fma`, and fused `Conv25+ReLU+GAP`.
   - `.veinsy` (`aot_yolo.blood`, compiled via `tools/compile_yolov8.py`): stock
     63-Conv YOLOv8n at any stride-32 resolution via `--aot-size N` (64–2048,
-    default `640`, e.g. `1088`), featuring row-tiled fused `model.0+model.1`
-    stem, Winograd `F(2x2, 3x3)` + branchless AVX2 `f32x8` SiLU, intra-frame
-    `par_for_chunks_mut` threading (`--onnx-threads`), and zero-output-tensor
-    DFL + IoU NMS.
+    default `640`, e.g. `1088`), supporting three auto-detected binary formats:
+    `--dtype fp32` (`VNY80001`, 18.2 MB, bit-exact boxes vs ONNX Runtime),
+    `--dtype f16` (`VNY80003`, 8.7 MB, hardware F16C `vcvtph2ps`, 0.9987 IoU),
+    and `--dtype w8` (`VNY80002`, 4.5 MB, symmetric per-channel & per-Winograd-point
+    INT8 weights, 3.9× smaller / L3-resident, 0.9728 IoU). Features row-tiled
+    fused `model.0+model.1` stem, Winograd `F(2x2, 3x3)` + branchless AVX2
+    `f32x8` SiLU, zero-alloc steady-state thread scratch pool (`Channel<YoloThreadScratch>`),
+    intra-frame `par_for_chunks_mut` threading (`--onnx-threads`), and
+    zero-output-tensor DFL + IoU NMS.
   - Both support `--onnx-workers`, `--motion-threshold`, `--infer-log PATH`
     (lock-free `pts_us`-sorted JSONL), and JSON `--config`.
 
