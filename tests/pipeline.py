@@ -166,7 +166,10 @@ def file_test(tmp):
                  ["--fakesink", clip, "1", output],
                  ["--fakesink", "--decode-only", clip],
                  ["--rtsp-sink", "http://bad", clip],
-                 ["--sink", f"file:{output}", clip, "1", output]):
+                 ["--sink", f"file:{output}", clip, "1", output],
+                 ["--onnx"], ["--onnx", tmp / "missing.onnx", clip, "1"],
+                 ["--onnx-threads", "0", clip], ["--onnx-threads", "65", clip],
+                 ["--onnx", tmp / "missing.onnx", "--decode-only", clip]):
         result = sp.run(["./veins", *args], capture_output=True, timeout=5)
         assert result.returncode == 1 and b"trap" not in result.stderr, result
 
@@ -487,8 +490,33 @@ def bench(tmp):
             print(f"tool={name} median_transform_us={statistics.median(transforms[name]):.1f}")
 
 
+def onnx(tmp):
+    model = Path(os.environ.get("ONNX_MODEL", ".deps/models/mobilenetv2-12.onnx"))
+    assert model.exists(), f"missing ONNX model: {model}"
+    clip = tmp / "onnx1080p.mp4"
+    sp.run(FFMPEG + SOURCE + ENCODER + ["-frames:v", "60", clip], check=True)
+    log1 = sp.check_output(
+        ["./veins", "--onnx", str(model), "--onnx-threads", "4", "--fakesink", "--metrics", str(clip), "60"],
+        text=True, timeout=60)
+    print(log1, end="")
+    m1 = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", log1)}
+    assert m1["frames"] == 60 and m1["infer_frames"] == 60
+    assert 0 <= m1["infer_top1"] < 1000
+    assert "stage=infer count=60 " in log1, log1
+
+    # Verify JSON --config dispatch + deterministic top-1 class.
+    cfg = tmp / "onnx.json"
+    cfg.write_text(
+        f'{{"input":"{clip}","count":60,"sink":"fake","metrics":true,'
+        f'"onnx":"{model}","onnx_threads":4}}'
+    )
+    log2 = sp.check_output(["./veins", "--config", str(cfg)], text=True, timeout=60)
+    m2 = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", log2)}
+    assert m2["infer_frames"] == 60 and m2["infer_top1"] == m1["infer_top1"]
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         tests = {"file": file_test, "rtsp": rtsp, "bench": bench, "multi": multi, "latency": latency}
-        tests.update(cuda=cuda, reconnect=reconnect, soak=soak, rtspsink=rtspsink)
+        tests.update(cuda=cuda, reconnect=reconnect, soak=soak, rtspsink=rtspsink, onnx=onnx)
         tests[sys.argv[1]](Path(directory))

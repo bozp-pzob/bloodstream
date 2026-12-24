@@ -23,6 +23,7 @@ make build
 ./veins --fakesink sample.mp4 300
 ./veins --preview sample.mp4 60
 ./veins --filter invert --sink rtsp://127.0.0.1:8554/out rtsp://127.0.0.1:8554/in 300
+./veins --onnx .deps/models/mobilenetv2-12.onnx --onnx-threads 4 --fakesink --metrics sample.mp4 120
 ./veins --config pipeline.json
 ./veins rtsp://127.0.0.1:8554/stream 150 preview.pgm
 ./veins --decode-only rtsp://127.0.0.1:8554/stream 150
@@ -70,6 +71,14 @@ avoid credentials in command-line arguments.
     24-bit truecolor Unicode half-block (`▀`) preview with status bar over
     `FrameEdge<Gray8>` using a reusable zero-alloc frame buffer.
   - `file:PATH`: saves the final frame to `PATH` (`.pgm` or `.ppm`).
+- `--onnx MODEL.onnx` attaches a concurrent ONNX Runtime inference stage over
+  `FrameEdge<Gray8>` (`dlopen("libonnxruntime.so")`, so builds without ONNX
+  Runtime stay independent). Blood preprocesses `Video<Gray8>` to NCHW `f32`
+  via precomputed resize + ImageNet normalization LUTs (zero steady-state
+  allocations), runs the model, and reports `infer_frames`, `infer_top1`,
+  `preprocess_us`, `infer_us`, and `stage=infer` under `--metrics`. Use
+  `--onnx-threads N` (1–64) to pin intra-op CPU threads (also configurable via
+  `"onnx"` and `"onnx_threads"` in `--config`).
 
 - `--cuda` requests NVIDIA hardware decoding via FFmpeg. It requires an
   FFmpeg build with CUDA support, a working NVIDIA driver and a compatible
@@ -147,6 +156,9 @@ time. They publish a pre-encoded 1080p30 H.264 clip with a one-second GOP.
 - `make rtspsink` runs a live 1080p30 RTSP-in → Blood SIMD invert → H.264
   RTSP-out relay against MediaMTX while a second Veins reader verifies 45
   relayed frames, plus checks clean failure against an unreachable RTSP port.
+- `make onnx` runs ONNX Runtime inference (`ONNX_MODEL`, defaulting to
+  `.deps/models/mobilenetv2-12.onnx`) on a 1080p clip via CLI and JSON
+  `--config`, checking `stage=infer` metrics and deterministic top-1 output.
 - `make reconnect` stops the publisher after 30 frames, starts it again,
   verifies the combined output and checks that the retry budget is enforced.
 - `make soak` runs four publishers on distinct RTSP paths with different

@@ -28,6 +28,6 @@ latency: build
 	@test -x "$(BASELINE)" || { echo "Use make latency BASELINE=/path/to/previous-veins"; exit 1; }
 	python3 tests/pipeline.py latency
 
-.PHONY: cuda reconnect soak rtspsink
-cuda reconnect soak rtspsink: build
+.PHONY: cuda reconnect soak rtspsink onnx
+cuda reconnect soak rtspsink onnx: build
 	python3 tests/pipeline.py $@

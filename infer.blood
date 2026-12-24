@@ -1,0 +1,231 @@
+namespace veins
+
+// C-ABI bridge for ONNX Runtime CPU/GPU execution (dlopen("libonnxruntime.so")).
+shareable extern service OnnxInfer {
+    fn open(path: [u8], threads: u32) -> Option<std.ffi.MutPtr<u8>> = "veins_onnx_open";
+    fn channels(ctx: std.ffi.MutPtr<u8>) -> u64 = "veins_onnx_channels";
+    fn height(ctx: std.ffi.MutPtr<u8>) -> u64 = "veins_onnx_height";
+    fn width(ctx: std.ffi.MutPtr<u8>) -> u64 = "veins_onnx_width";
+    fn out_len(ctx: std.ffi.MutPtr<u8>) -> u64 = "veins_onnx_out_len";
+    fn run(ctx: std.ffi.MutPtr<u8>, input: [f32], mut output: [f32]) -> i64 = "veins_onnx_run";
+    fn close(ctx: std.ffi.MutPtr<u8>) = "veins_onnx_close";
+}
+
+/// Summary statistics produced by an ONNX inference stage.
+@derive(Copy, Eq)
+pub struct InferStats {
+    pub frames: u64
+    pub last_class: u64
+    pub last_score_milli: i64
+    pub preprocess_ns_total: u64
+    pub infer_ns_total: u64
+}
+
+pub fn InferStats.empty() -> InferStats {
+    InferStats {
+        frames: 0,
+        last_class: 0,
+        last_score_milli: 0,
+        preprocess_ns_total: 0,
+        infer_ns_total: 0,
+    }
+}
+
+/// Precomputed normalization LUTs (ImageNet mean/std for 3-channel RGB, or
+/// [0, 1] linear scale for 1-channel grayscale) so per-pixel preprocessing does
+/// zero floating-point math or integer division in the inner loop.
+pub struct NormTables {
+    pub r: [f32; 256]
+    pub g: [f32; 256]
+    pub b: [f32; 256]
+    pub gray: [f32; 256]
+}
+
+pub fn NormTables.imagenet() -> NormTables {
+    let r = [0.0f32; 256]
+    let g = [0.0f32; 256]
+    let b = [0.0f32; 256]
+    let gray = [0.0f32; 256]
+    for i in 0u64..256 {
+        let f = i.to_f64() / 255.0
+        gray[i] = f.to_f32()
+        r[i] = ((f - 0.485) / 0.229).to_f32()
+        g[i] = ((f - 0.456) / 0.224).to_f32()
+        b[i] = ((f - 0.406) / 0.225).to_f32()
+    }
+    NormTables { r, g, b, gray }
+}
+
+/// Builds a nearest-neighbor horizontal coordinate map once per resolution so
+/// per-pixel resize avoids division inside the inner loop.
+pub fn build_resize_lut(src_len: u64, dst_len: u64) -> Vec<u64> {
+    let lut = Vec.with_capacity<u64>(dst_len)
+    for i in 0u64..dst_len {
+        lut.push(i * src_len / dst_len)
+    }
+    lut
+}
+
+/// Resizes and normalizes a `Video<Gray8>` frame into a pre-allocated NCHW `f32`
+/// tensor buffer (`[1, channels, dst_h, dst_w]`) using precomputed LUTs.
+/// Allocates zero heap memory.
+pub fn preprocess_gray8_nchw(
+    frame: Video<Gray8>,
+    channels: u64,
+    dst_w: u64,
+    dst_h: u64,
+    x_lut: [u64],
+    y_lut: [u64],
+    tables: NormTables,
+    mut tensor: [f32],
+) {
+    let plane = dst_w * dst_h
+    if channels == 1 {
+        let out_row = 0u64
+        for y in 0u64..dst_h {
+            let src_row = y_lut[y] * frame.stride
+            for x in 0u64..dst_w {
+                let px = frame.data[src_row + x_lut[x]].to_u64()
+                tensor[out_row + x] = tables.gray[px]
+            }
+            out_row += dst_w
+        }
+        return
+    }
+    let g_base = plane
+    let b_base = plane * 2
+    let out_row = 0u64
+    for y in 0u64..dst_h {
+        let src_row = y_lut[y] * frame.stride
+        for x in 0u64..dst_w {
+            let px = frame.data[src_row + x_lut[x]].to_u64()
+            let idx = out_row + x
+            tensor[idx] = tables.r[px]
+            tensor[g_base + idx] = tables.g[px]
+            tensor[b_base + idx] = tables.b[px]
+        }
+        out_row += dst_w
+    }
+}
+
+/// Returns `(argmax_index, max_score_milli)` over an output logit slice.
+pub fn argmax_f32(scores: [f32]) -> (u64, i64) {
+    if scores.len() == 0 { return (0, 0) }
+    let best_i = 0u64
+    let best_v = scores[0]
+    for i in 1u64..scores.len() {
+        let v = scores[i]
+        if v > best_v {
+            best_v = v
+            best_i = i
+        }
+    }
+    (best_i, (best_v.to_f64() * 1000.0).to_i64())
+}
+
+/// Concurrent ONNX Runtime inference stage fed by a bounded `FrameEdge<Gray8>`.
+/// Overlaps decode+SIMD filtering with LUT-based Blood preprocessing and ONNX
+/// Runtime CPU execution, recycling frame buffers back upstream.
+pub fn run_onnx_stage(
+    model_path: str,
+    threads: u32,
+    metrics_enabled: bool,
+    ready: std.sync.Channel<Video<Gray8>>,
+    free: std.sync.Channel<Video<Gray8>>,
+) -> (InferStats, StageMetrics) needs { OnnxInfer, std.sys.Clock } fails { StreamError } {
+    defer FrameEdge.close_all(ready, free)
+    let .Some(ctx) = OnnxInfer.open(model_path, threads) else { fail StreamError {} }
+    defer OnnxInfer.close(ctx)
+
+    let channels = OnnxInfer.channels(ctx)
+    let dst_h = OnnxInfer.height(ctx)
+    let dst_w = OnnxInfer.width(ctx)
+    let out_len = OnnxInfer.out_len(ctx)
+    let in_len = channels * dst_h * dst_w
+    let input_buf = Vec.with_capacity<f32>(in_len)
+    for _ in 0u64..in_len { input_buf.push(0.0f32) }
+    let output_buf = Vec.with_capacity<f32>(out_len)
+    for _ in 0u64..out_len { output_buf.push(0.0f32) }
+
+    let tables = NormTables.imagenet()
+    let cached_w = 0u64
+    let cached_h = 0u64
+    let x_lut: Vec<u64> = []
+    let y_lut: Vec<u64> = []
+
+    let metrics = StageMetrics.new(metrics_enabled, 4096)
+    let frames = 0u64
+    let last_class = 0u64
+    let last_score_milli = 0i64
+    let preprocess_ns_total = 0u64
+    let infer_ns_total = 0u64
+
+    loop {
+        let .Some(frame) = FrameEdge.recv(ready) else { break }
+        if frame.width != cached_w || frame.height != cached_h {
+            x_lut = build_resize_lut(frame.width, dst_w)
+            y_lut = build_resize_lut(frame.height, dst_h)
+            cached_w = frame.width
+            cached_h = frame.height
+        }
+        let t0 = std.sys.Clock.now()
+        preprocess_gray8_nchw(
+            frame,
+            channels,
+            dst_w,
+            dst_h,
+            x_lut.view_of(),
+            y_lut.view_of(),
+            tables,
+            mut input_buf.slice_mut(0, in_len),
+        )
+        FrameEdge.recycle(free, move frame)
+        let t1 = std.sys.Clock.now()
+        let got = OnnxInfer.run(ctx, input_buf.view_of(), mut output_buf.slice_mut(0, out_len))
+        if got < 0 { fail StreamError {} }
+        let t2 = std.sys.Clock.now()
+        let (cls, score_milli) = argmax_f32(output_buf.view_of()[0..got.to_u64()])
+        last_class = cls
+        last_score_milli = score_milli
+        preprocess_ns_total += t1 - t0
+        infer_ns_total += t2 - t1
+        if metrics_enabled {
+            metrics.record(t2 - t0)
+        }
+        frames += 1
+    }
+    (InferStats { frames, last_class, last_score_milli, preprocess_ns_total, infer_ns_total }, metrics)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_preprocess_zero_alloc(
+    frame: Video<Gray8>,
+    x_lut: [u64],
+    y_lut: [u64],
+    tables: NormTables,
+    mut tensor: [f32],
+) {
+    preprocess_gray8_nchw(frame, 3, 8, 8, x_lut, y_lut, tables, mut tensor)
+}
+
+test "onnx preprocess resizes and normalizes with zero steady-state allocs" {
+    let pool = FramePool.new(Gray8 {})
+    let frame = FramePool.take(mut pool, 16, 16, 0)
+    for i in 0u64..256 { frame.data[i] = 255u8 }
+    let x_lut = build_resize_lut(16, 8)
+    let y_lut = build_resize_lut(16, 8)
+    let tables = NormTables.imagenet()
+    let tensor = Vec.with_capacity<f32>(3 * 8 * 8)
+    for _ in 0u64..(3 * 8 * 8) { tensor.push(0.0f32) }
+    run_preprocess_zero_alloc(frame, x_lut.view_of(), y_lut.view_of(), tables, mut tensor.slice_mut(0, 192))
+    // White (1.0) normalized by ImageNet R/G/B means & stds: ~2.2489, ~2.4286, ~2.6400
+    assert tensor[0] > 2.24f32 && tensor[0] < 2.26f32
+    assert tensor[64] > 2.42f32 && tensor[64] < 2.44f32
+    assert tensor[128] > 2.63f32 && tensor[128] < 2.65f32
+}
+
+test "argmax_f32 picks highest logit class and score" {
+    let scores: [f32; 4] = [-1.5f32, 3.25f32, 0.5f32, 2.0f32]
+    let (cls, score_milli) = argmax_f32(scores)
+    assert cls == 1 && score_milli == 3250
+}
