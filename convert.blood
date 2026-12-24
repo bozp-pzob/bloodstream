@@ -1,0 +1,222 @@
+namespace veins
+
+/// Pairs a source pixel format `Src` with a destination pixel format `Dst` so
+/// each format conversion resolves to a distinct compile-time `Converts` impl.
+@derive(Copy, Eq)
+pub struct ConvertPlan<Src, Dst> {
+    pub src: Src
+    pub dst: Dst
+}
+
+pub fn ConvertPlan.new<Src: Copy, Dst: Copy>(src: Src, dst: Dst) -> ConvertPlan<Src, Dst> {
+    ConvertPlan<Src, Dst> { src, dst }
+}
+
+/// Compile-time format conversion capability from `Video<Src>` to `Video<Dst>`.
+pub trait Converts<Src, Dst> {
+    fn convert(plan: Self, src: Video<Src>, mut pool: FramePool<Dst>) -> Video<Dst>
+}
+
+/// Converts a typed host frame from `Src` to `Dst`, recycling the destination
+/// buffer from `pool` and preserving presentation timestamps.
+pub fn convert_frame<Src: Pix, Dst: Pix, C: Converts<Src, Dst>>(
+    plan: C,
+    src: Video<Src>,
+    mut pool: FramePool<Dst>,
+) -> Video<Dst> {
+    plan.convert(src, mut pool)
+}
+
+/// Composes a format conversion (`Src -> Mid`) with a specialized kernel
+/// (`Supports<Mid>`) while recycling the intermediate buffer through `mid_pool`.
+/// Useful when `Src` does not natively support a kernel (e.g. `RGBA` + `Threshold`).
+priv fn convert_and_transform<Src: Pix, Mid: Pix, C: Converts<Src, Mid>, S: Supports<Mid>>(
+    conv: C,
+    spec: S,
+    src: Video<Src>,
+    mut mid_pool: FramePool<Mid>,
+) -> Video<Mid> {
+    let mid = convert_frame(conv, src, mut mid_pool)
+    let out = transform_frame(spec, mid, mut mid_pool)
+    FramePool.give(mut mid_pool, move mid)
+    out
+}
+
+priv fn clamp_u8_i64(v: i64) -> u8 {
+    if v <= 0 { 0u8 }
+    else if v >= 255 { 255u8 }
+    else { v.to_u8() }
+}
+
+impl Converts<Gray8, RGBA> for ConvertPlan<Gray8, RGBA> {
+    fn convert(plan: ConvertPlan<Gray8, RGBA>, src: Video<Gray8>, mut pool: FramePool<RGBA>) -> Video<RGBA> {
+        let _ = plan
+        let out = FramePool.take(mut pool, src.width, src.height, src.pts_us)
+        let s_row = 0u64
+        let d_row = 0u64
+        for _ in 0u64..src.height {
+            let x = 0u64
+            while x < src.width {
+                let y = src.data[s_row + x]
+                let d_off = d_row + x * 4
+                out.data[d_off] = y
+                out.data[d_off + 1] = y
+                out.data[d_off + 2] = y
+                out.data[d_off + 3] = 255u8
+                x += 1
+            }
+            s_row += src.stride
+            d_row += out.stride
+        }
+        out
+    }
+}
+
+impl Converts<RGBA, Gray8> for ConvertPlan<RGBA, Gray8> {
+    fn convert(plan: ConvertPlan<RGBA, Gray8>, src: Video<RGBA>, mut pool: FramePool<Gray8>) -> Video<Gray8> {
+        let _ = plan
+        let out = FramePool.take(mut pool, src.width, src.height, src.pts_us)
+        let s_row = 0u64
+        let d_row = 0u64
+        for _ in 0u64..src.height {
+            let x = 0u64
+            while x < src.width {
+                let off = s_row + x * 4
+                let r = src.data[off].to_u64()
+                let g = src.data[off + 1].to_u64()
+                let b = src.data[off + 2].to_u64()
+                // Integer BT.601 luma: (77*R + 150*G + 29*B + 128) >> 8
+                out.data[d_row + x] = ((r * 77 + g * 150 + b * 29 + 128) >> 8).to_u8()
+                x += 1
+            }
+            s_row += src.stride
+            d_row += out.stride
+        }
+        out
+    }
+}
+
+impl Converts<NV12, Gray8> for ConvertPlan<NV12, Gray8> {
+    fn convert(plan: ConvertPlan<NV12, Gray8>, src: Video<NV12>, mut pool: FramePool<Gray8>) -> Video<Gray8> {
+        let _ = plan
+        let out = FramePool.take(mut pool, src.width, src.height, src.pts_us)
+        let y_src_end = src.stride * src.height
+        copy_plane(src.data.view_of()[0..y_src_end], src.width, src.height, src.stride, mut out.data, out.stride)
+        out
+    }
+}
+
+impl Converts<Gray8, NV12> for ConvertPlan<Gray8, NV12> {
+    fn convert(plan: ConvertPlan<Gray8, NV12>, src: Video<Gray8>, mut pool: FramePool<NV12>) -> Video<NV12> {
+        let _ = plan
+        let out = FramePool.take(mut pool, src.width, src.height, src.pts_us)
+        let y_dst_end = out.stride * out.height
+        let out_len = out.data.len()
+        copy_plane(src.data, src.width, src.height, src.stride, mut out.data.slice_mut(0, y_dst_end), out.stride)
+        let uv_rows = (out.height + 1) / 2
+        let uv_bytes = ((out.width + 1) / 2) * 2
+        let uv_stride = if out.stride < uv_bytes { uv_bytes } else { out.stride }
+        fill_plane(128, uv_bytes, uv_rows, mut out.data.slice_mut(y_dst_end, out_len), uv_stride)
+        out
+    }
+}
+
+impl Converts<NV12, RGBA> for ConvertPlan<NV12, RGBA> {
+    fn convert(plan: ConvertPlan<NV12, RGBA>, src: Video<NV12>, mut pool: FramePool<RGBA>) -> Video<RGBA> {
+        let _ = plan
+        let out = FramePool.take(mut pool, src.width, src.height, src.pts_us)
+        let uv_base = src.stride * src.height
+        let uv_bytes = ((src.width + 1) / 2) * 2
+        let uv_stride = if src.stride < uv_bytes { uv_bytes } else { src.stride }
+        for y in 0u64..src.height {
+            let y_row = y * src.stride
+            let uv_row = uv_base + (y / 2) * uv_stride
+            let d_row = y * out.stride
+            for x in 0u64..src.width {
+                let yv = src.data[y_row + x].to_i64()
+                let uv_off = uv_row + (x / 2) * 2
+                let u = src.data[uv_off].to_i64() - 128
+                let v = src.data[uv_off + 1].to_i64() - 128
+                let r = clamp_u8_i64(yv + ((359 * v + 128) >> 8))
+                let g = clamp_u8_i64(yv - ((88 * u + 183 * v + 128) >> 8))
+                let b = clamp_u8_i64(yv + ((454 * u + 128) >> 8))
+                let d_off = d_row + x * 4
+                out.data[d_off] = r
+                out.data[d_off + 1] = g
+                out.data[d_off + 2] = b
+                out.data[d_off + 3] = 255u8
+            }
+        }
+        out
+    }
+}
+
+test "gray8 <-> rgba and nv12 conversions round-trip grayscale values" {
+    let gray_pool = FramePool.new(Gray8 {})
+    let rgba_pool = FramePool.new(RGBA {})
+    let nv12_pool = FramePool.new(NV12 {})
+
+    let src = FramePool.take(mut gray_pool, 6, 4, 1234)
+    for i in 0u64..24 { src.data[i] = (i * 10).to_u8() }
+
+    let rgba = convert_frame(ConvertPlan.new(Gray8 {}, RGBA {}), src, mut rgba_pool)
+    assert rgba.pts_us == 1234 && rgba.stride == 24
+    assert rgba.data[0] == 0u8 && rgba.data[3] == 255u8
+    assert rgba.data[4] == 10u8 && rgba.data[5] == 10u8 && rgba.data[6] == 10u8 && rgba.data[7] == 255u8
+
+    let back = convert_frame(ConvertPlan.new(RGBA {}, Gray8 {}), rgba, mut gray_pool)
+    assert back.pts_us == 1234
+    for i in 0u64..24 { assert back.data[i] == src.data[i] }
+
+    let nv12 = convert_frame(ConvertPlan.new(Gray8 {}, NV12 {}), src, mut nv12_pool)
+    assert nv12.data.len() == 6 * 4 * 3 / 2
+    assert nv12.data[24] == 128u8 && nv12.data[35] == 128u8
+
+    let nv12_to_gray = convert_frame(ConvertPlan.new(NV12 {}, Gray8 {}), nv12, mut gray_pool)
+    for i in 0u64..24 { assert nv12_to_gray.data[i] == src.data[i] }
+
+    let nv12_to_rgba = convert_frame(ConvertPlan.new(NV12 {}, RGBA {}), nv12, mut rgba_pool)
+    for px in 0u64..24 {
+        let y = src.data[px]
+        let off = px * 4
+        assert nv12_to_rgba.data[off] == y && nv12_to_rgba.data[off + 1] == y
+        assert nv12_to_rgba.data[off + 2] == y && nv12_to_rgba.data[off + 3] == 255u8
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_convert_and_threshold(src: Video<RGBA>, mut gray_pool: FramePool<Gray8>) -> Video<Gray8> {
+    convert_and_transform(
+        ConvertPlan.new(RGBA {}, Gray8 {}),
+        Spec.new(Threshold { cutoff: 128 }, Gray8 {}),
+        src,
+        mut gray_pool,
+    )
+}
+
+test "convert_and_transform bridges unsupported RGBA threshold with zero steady-state allocs" {
+    let rgba_pool = FramePool.new(RGBA {})
+    let gray_pool = FramePool.new(Gray8 {})
+    // Pre-warm two gray buffers (intermediate + output) so conversion + kernel allocates zero heap.
+    let g1 = FramePool.take(mut gray_pool, 8, 2, 0)
+    let g2 = FramePool.take(mut gray_pool, 8, 2, 0)
+    FramePool.give(mut gray_pool, move g1)
+    FramePool.give(mut gray_pool, move g2)
+
+    let rgba = FramePool.take(mut rgba_pool, 8, 2, 55)
+    for px in 0u64..16 {
+        let v = if px < 8 { 40u8 } else { 220u8 }
+        let off = px * 4
+        rgba.data[off] = v
+        rgba.data[off + 1] = v
+        rgba.data[off + 2] = v
+        rgba.data[off + 3] = 255u8
+    }
+    let mask = run_convert_and_threshold(rgba, mut gray_pool)
+    assert mask.pts_us == 55
+    for px in 0u64..16 {
+        assert mask.data[px] == if px < 8 { 0u8 } else { 255u8 }
+    }
+    FramePool.give(mut gray_pool, move mask)
+    assert pool_available(gray_pool) == 2
+}

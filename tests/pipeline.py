@@ -60,6 +60,26 @@ def file_test(tmp):
         assert stats["frames"] == 7
         assert output.read_bytes() == header + expected
 
+    # Typed Gray8 -> RGBA format conversion and binary P6 PPM output.
+    ppm = tmp / "out.ppm"
+    stats = run(clip, 7, ppm)
+    assert stats["frames"] == 7
+    expected_ppm = b"P6\n322 182\n255\n" + b"".join(bytes([b, b, b]) for b in ref[(7 - 1) * size:7 * size])
+    assert ppm.read_bytes() == expected_ppm
+
+    # Concurrent DAG fan-out (--tee): primary saves brighten:40 PGM while
+    # concurrent tee branch applies invert and converts to RGBA PPM.
+    tee_ppm = tmp / "tee.ppm"
+    tee_stats = run(clip, 7, output, flags=["--filter", "brighten:40", "--tee", f"invert={tee_ppm}"])
+    assert tee_stats["frames"] == 7 and tee_stats["tee_frames"] == 7
+    bright_ref = bytes(min(255, b + 40) for b in raw_y)
+    assert output.read_bytes() == header + bright_ref
+    assert tee_ppm.read_bytes() == b"P6\n322 182\n255\n" + b"".join(bytes([255 - b, 255 - b, 255 - b]) for b in bright_ref)
+
+    # A/V sync against clip.mp4's interleaved AAC audio stream.
+    av_stats = run(clip, 30, output, flags=["--av-sync"])
+    assert av_stats["frames"] + av_stats["av_dropped"] == 30
+
     # Packed RGB exercises the swscale fallback.
     rgb = tmp / "rgb.bmp"
     sp.run(FFMPEG + ["-f", "lavfi", "-i", "color=white:s=64x48",
@@ -92,7 +112,10 @@ def file_test(tmp):
                  ["--reconnect", "101", clip], ["--unknown", clip], ["--host-filter", clip],
                  ["--cuda", "--host-filter", "--decode-only", clip],
                  ["--filter"], ["--filter", "bogus", clip], ["--filter", "brighten:256", clip],
-                 ["--filter", "invert", "--decode-only", clip]):
+                 ["--filter", "invert", "--decode-only", clip],
+                 ["--tee"], ["--tee", "badspec", clip], ["--tee", f"copy={clip}", clip],
+                 ["--tee", f"copy={output}", clip, "1", output],
+                 ["--tee", f"copy={tmp / 't.pgm'}", "--decode-only", clip]):
         result = sp.run(["./veins", *args], capture_output=True, timeout=5)
         assert result.returncode == 1 and b"trap" not in result.stderr, result
 

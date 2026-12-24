@@ -17,16 +17,19 @@ Tests use Python 3 and an FFmpeg build with libx264.
 ```sh
 make build
 ./veins sample.mp4 30 last.pgm
-./veins --filter brighten:40,invert sample.mp4 30 chain.pgm
+./veins --filter brighten:40,invert sample.mp4 30 chain.ppm
+./veins --filter brighten:40 --tee invert=branch.ppm sample.mp4 30 primary.pgm
 ./veins rtsp://127.0.0.1:8554/stream 150 preview.pgm
 ./veins --decode-only rtsp://127.0.0.1:8554/stream 150
 ./veins --latest --reconnect 6 rtsp://127.0.0.1:8554/stream 900 live.pgm
 ./veins --cuda sample.mp4 90 gpu.pgm
 ```
 
-Run `./veins [OPTIONS] INPUT [COUNT [OUTPUT.pgm]]`. The default limit is 30
-decoded frames. Choose a separate destination because an existing output is
-overwritten. Use trusted inputs and avoid credentials in command-line arguments.
+Run `./veins [OPTIONS] INPUT [COUNT [OUTPUT.pgm|.ppm]]`. The default limit is 30
+decoded frames. Output ending in `.ppm` runs typed `Gray8 -> RGBA` conversion
+and writes binary P6 PPM; all other paths write binary P5 PGM. Choose a separate
+destination because an existing output is overwritten. Use trusted inputs and
+avoid credentials in command-line arguments.
 
 - `--filter SPEC` selects one or more comma-separated Blood SIMD kernels:
   `invert` (default), `brighten[:N]` (0–255, default 32), `darken[:N]`
@@ -34,6 +37,13 @@ overwritten. Use trusted inputs and avoid credentials in command-line arguments.
   stage runs directly on the borrowed decoder plane; subsequent stages chain
   through `transform_frame` and recycle `Video<Gray8>` buffers from
   `FramePool<Gray8>`. Cannot be combined with `--decode-only`.
+- `--tee SPEC=OUTPUT` fans out filtered frames concurrently over a bounded
+  `FrameEdge<Gray8>` to a second Blood task (`copy=PATH` or `FILTER_CHAIN=PATH`,
+  writing `.pgm` or `.ppm`). Recycled buffers avoid per-frame heap allocations
+  and refcount atomics. Cannot be combined with `--decode-only`.
+- `--av-sync` tracks interleaved audio timestamps from the demuxer and classifies
+  video frames against the audio clock via `SyncClock` (40 ms tolerance, 100 ms
+  late-drop threshold), reporting `av_dropped`.
 
 - `--cuda` requests NVIDIA hardware decoding via FFmpeg. It requires an
   FFmpeg build with CUDA support, a working NVIDIA driver and a compatible
@@ -189,8 +199,13 @@ Phases:
    chaining (verified with `@budget(max_heap_allocs: 0)`) and `--filter`
    CLI chaining. The C layer stays strictly for demux/decode and optional
    CUDA device execution.
-3. **Conversion and graphs** — the swscale `convert` stage inserted by
-   the builder, and the typed DAG builder covering fan-out and A/V sync.
+3. **Conversion and graphs** — landed in `convert.blood`, `graph.blood`, and
+   `main.blood`: typed `Converts<Src, Dst>` via `ConvertPlan<Src, Dst>`
+   (`Gray8 <-> RGBA`, `Gray8 <-> NV12`, `NV12 -> RGBA`), compile-time `RGBA`-only
+   `encode_ppm`, zero-alloc `convert_and_transform` bridging unsupported
+   format/kernel pairs (`RGBA -> Gray8 -> Threshold`), concurrent pooled fan-out
+   over `FrameEdge<F>` (`--tee SPEC=OUTPUT`), and audio-master `SyncClock`
+   (`--av-sync` using demuxed audio PTS from `decoder.c`).
 4. **Scheduling** — per-stage latency metrics, live reconfiguration,
    and a small runtime dispatcher for pipelines built from config.
 5. **UI** — a preview window fed by the same sink interface.

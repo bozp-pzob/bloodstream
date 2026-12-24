@@ -1,0 +1,189 @@
+namespace veins
+
+/// Bounded, typed host-frame edge for concurrent DAG fan-out (`Tee`) and
+/// multi-stage Blood pipelines. Uses a `ready` channel for downstream delivery
+/// and a `free` return channel so steady-state fan-out recycles buffers with
+/// zero per-frame allocations and zero refcount atomics.
+@derive(Copy)
+pub struct FrameEdge {}
+
+pub fn FrameEdge.open<F: Pix + std.Portable>(cap: u64)
+    -> (std.sync.Channel<Video<F>>, std.sync.Channel<Video<F>>) {
+    let ready = std.sync.Channel.new<Video<F>>(cap)
+    let free = std.sync.Channel.new<Video<F>>(cap + 1)
+    (ready, free)
+}
+
+/// Dispatches a pooled copy of `src` to a concurrent downstream branch.
+/// Reuses a recycled `Video<F>` from `free` when available and copies pixel
+/// bytes via `u8x32` SIMD. Returns `false` if the downstream branch closed.
+pub fn FrameEdge.dispatch<F: Pix + Copy + std.Portable>(
+    ready: std.sync.Channel<Video<F>>,
+    free: std.sync.Channel<Video<F>>,
+    src: Video<F>,
+) -> bool {
+    let needed = src.data.len()
+    let dst = match move free.try_recv() {
+        .Ok(existing) => {
+            if existing.data.len() != needed {
+                std.Vec.resize_u8(mut existing.data, needed, 0)
+            }
+            existing.width = src.width
+            existing.height = src.height
+            existing.stride = src.stride
+            existing.pts_us = src.pts_us
+            existing
+        }
+        .Err(_) => {
+            let buf = Vec.with_capacity_u8(needed)
+            std.Vec.resize_u8(mut buf, needed, 0)
+            Video<F> {
+                fmt: src.fmt,
+                width: src.width,
+                height: src.height,
+                stride: src.stride,
+                pts_us: src.pts_us,
+                data: buf,
+            }
+        }
+    }
+    copy_bytes(src.data, mut dst.data)
+    ready.send(move dst) is .Ok(_)
+}
+
+/// Receives the next frame on a downstream branch, or `.None` when closed.
+pub fn FrameEdge.recv<F: Pix + std.Portable>(ready: std.sync.Channel<Video<F>>) -> Option<Video<F>> {
+    match move (try ready.recv()) {
+        .Ok(frame) => .Some(frame),
+        .Err(_) => .None,
+    }
+}
+
+/// Returns a consumed frame's buffer to the upstream dispatcher for reuse.
+pub fn FrameEdge.recycle<F: Pix + std.Portable>(free: std.sync.Channel<Video<F>>, move frame: Video<F>) {
+    let _ = free.try_send(move frame)
+}
+
+/// Closes the ready queue (signals upstream EOS to the downstream branch).
+pub fn FrameEdge.close_ready<F: Pix + std.Portable>(ready: std.sync.Channel<Video<F>>) {
+    std.sync.Channel.close(ready)
+}
+
+/// Closes both directions to wake blocked stages on cancellation or error.
+pub fn FrameEdge.close_all<F: Pix + std.Portable>(
+    ready: std.sync.Channel<Video<F>>,
+    free: std.sync.Channel<Video<F>>,
+) {
+    std.sync.Channel.close(ready)
+    std.sync.Channel.close(free)
+}
+
+/// Releases both channels and drops any queued buffers.
+pub fn FrameEdge.release<F: Pix + std.Portable>(
+    move ready: std.sync.Channel<Video<F>>,
+    move free: std.sync.Channel<Video<F>>,
+) {
+    std.sync.Channel.release(move ready)
+    std.sync.Channel.release(move free)
+}
+
+/// Decision produced by `SyncClock` when aligning a video frame to the audio clock.
+@derive(Copy, Eq)
+pub enum SyncAction {
+    Present
+    DropLate
+    WaitEarly { delay_us: u64 }
+}
+
+/// Audio-master A/V synchronization state for merging video presentation
+/// timestamps against an interleaved audio stream clock.
+@derive(Copy, Eq)
+pub struct SyncClock {
+    pub tolerance_us: i64
+    pub max_late_us: i64
+    pub audio_pts_us: i64
+    pub has_audio: bool
+}
+
+pub fn SyncClock.new(tolerance_us: i64, max_late_us: i64) -> SyncClock {
+    SyncClock {
+        tolerance_us,
+        max_late_us,
+        audio_pts_us: PTS_UNKNOWN,
+        has_audio: false,
+    }
+}
+
+/// Updates the master audio clock monotonically whenever a valid audio PTS arrives.
+pub fn SyncClock.advance_audio(mut clock: SyncClock, audio_pts_us: i64) {
+    if audio_pts_us == PTS_UNKNOWN { return }
+    if !clock.has_audio || audio_pts_us > clock.audio_pts_us {
+        clock.audio_pts_us = audio_pts_us
+        clock.has_audio = true
+    }
+}
+
+/// Classifies a video frame's presentation timestamp relative to the audio clock.
+pub fn SyncClock.classify_video(clock: SyncClock, video_pts_us: i64) -> SyncAction {
+    if !clock.has_audio || video_pts_us == PTS_UNKNOWN { return .Present }
+    let delta = video_pts_us - clock.audio_pts_us
+    if delta < -clock.max_late_us { return .DropLate }
+    if delta > clock.tolerance_us {
+        return .WaitEarly { delay_us: delta.to_u64() }
+    }
+    .Present
+}
+
+test "frame edge fans out concurrently with buffer recycling" {
+    provide { std.tasks.PoolTasks } {
+        let (ready, free) = FrameEdge.open<Gray8>(2)
+        defer FrameEdge.release(move ready, move free)
+        scope {
+            let branch = fork {
+                let pool = FramePool.new(Gray8 {})
+                let seen = 0u64
+                let last_sum = 0u64
+                loop {
+                    let .Some(frame) = FrameEdge.recv(ready) else { break }
+                    let inv = transform_frame(Spec.new(Invert {}, Gray8 {}), frame, mut pool)
+                    last_sum = inv.data[0].to_u64() + inv.data[inv.data.len() - 1].to_u64()
+                    FramePool.give(mut pool, move inv)
+                    FrameEdge.recycle(free, move frame)
+                    seen += 1
+                }
+                (seen, last_sum)
+            }
+            let src_pool = FramePool.new(Gray8 {})
+            let src = FramePool.take(mut src_pool, 32, 2, 0)
+            for n in 0u64..10 {
+                src.pts_us = (n * 33333).to_i64()
+                for i in 0u64..64 { src.data[i] = (n * 10).to_u8() }
+                assert FrameEdge.dispatch(ready, free, src)
+            }
+            FrameEdge.close_ready(ready)
+            let (seen, last_sum) = std.tasks.Task.join_ok(move branch)
+            assert seen == 10
+            // Last frame had value 90 -> inverted 165 -> 165 + 165 = 330.
+            assert last_sum == 330
+        }
+    }
+}
+
+test "sync clock aligns video pts against audio master clock" {
+    let clock = SyncClock.new(40_000, 100_000)
+    assert clock.classify_video(500_000) == .Present
+    clock.advance_audio(PTS_UNKNOWN)
+    assert !clock.has_audio
+
+    clock.advance_audio(1_000_000)
+    assert clock.has_audio && clock.audio_pts_us == 1_000_000
+    // Monotonic guard ignores older timestamps.
+    clock.advance_audio(800_000)
+    assert clock.audio_pts_us == 1_000_000
+
+    assert clock.classify_video(PTS_UNKNOWN) == .Present
+    assert clock.classify_video(1_020_000) == .Present
+    assert clock.classify_video(950_000) == .Present
+    assert clock.classify_video(850_000) == .DropLate
+    assert clock.classify_video(1_075_000) == .WaitEarly { delay_us: 75_000 }
+}

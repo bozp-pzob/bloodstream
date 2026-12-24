@@ -18,8 +18,10 @@ typedef struct {
     atomic_bool cancelled;
     AVPacket *packet;
     struct SwsContext *scale;
-    int video, width, height;
+    int video, audio, width, height;
     AVRational time_base;
+    AVRational audio_time_base;
+    atomic_int_least64_t audio_pts_us;
     int64_t deadline;
 } Decoder;
 
@@ -84,6 +86,8 @@ Decoder *veins_open(const uint8_t *source, size_t len, uint32_t cuda) {
     const char *stage = "allocate decoder";
     d->input = avformat_alloc_context();
     atomic_init(&d->cancelled, 0);
+    atomic_init(&d->audio_pts_us, AV_NOPTS_VALUE);
+    d->audio = -1;
     for (int i = 0; i < 3; ++i) {
         d->frames[i] = av_frame_alloc();
         if (!d->frames[i]) goto fail;
@@ -113,6 +117,11 @@ Decoder *veins_open(const uint8_t *source, size_t len, uint32_t cuda) {
     rc = av_find_best_stream(d->input, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (rc < 0) goto fail;
     d->video = rc;
+    int audio = av_find_best_stream(d->input, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
+    if (audio >= 0) {
+        d->audio = audio;
+        d->audio_time_base = d->input->streams[audio]->time_base;
+    }
     AVCodecParameters *params = d->input->streams[d->video]->codecpar;
     const AVCodec *codec = avcodec_find_decoder(params->codec_id);
     if (!codec) {
@@ -169,6 +178,10 @@ int64_t veins_pts(Decoder *d, uint32_t slot) {
     int64_t pts = d->frames[slot]->best_effort_timestamp;
     if (pts == AV_NOPTS_VALUE) return pts;
     return av_rescale_q(pts, d->time_base, AV_TIME_BASE_Q);
+}
+
+int64_t veins_audio_pts(Decoder *d) {
+    return atomic_load_explicit(&d->audio_pts_us, memory_order_acquire);
 }
 
 // Only the consumer touches the converter and scratch frame. Keep padding for
@@ -281,6 +294,13 @@ int32_t veins_next(Decoder *d, uint32_t slot) {
                 rc = avcodec_send_packet(d->codec, d->packet);
                 av_packet_unref(d->packet);
                 break;
+            }
+            if (d->packet->stream_index == d->audio) {
+                int64_t pts = d->packet->pts != AV_NOPTS_VALUE ? d->packet->pts : d->packet->dts;
+                if (pts != AV_NOPTS_VALUE) {
+                    int64_t us = av_rescale_q(pts, d->audio_time_base, AV_TIME_BASE_Q);
+                    atomic_store_explicit(&d->audio_pts_us, us, memory_order_release);
+                }
             }
             av_packet_unref(d->packet);
         }
