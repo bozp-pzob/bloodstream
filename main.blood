@@ -5,8 +5,10 @@ namespace veins
 // bounded SlotEdge so the decoder never reuses a slot before the consumer
 // returns it. Host pixel transforms dispatch to monomorphized Blood SIMD
 // kernels via `Supports<F>`, optional fan-out branches run concurrently over
-// bounded `FrameEdge<Gray8>` channels, and `--av-sync` aligns video PTS to the
-// interleaved audio clock via `SyncClock`.
+// bounded `FrameEdge<Gray8>` channels, `--av-sync` aligns video PTS to the
+// interleaved audio clock via `SyncClock`, and Phase 4 adds per-stage latency
+// metrics (`StageMetrics`), lock-free live filter reconfiguration (`ControlBus`),
+// and a JSON runtime pipeline dispatcher (`--config`).
 shareable extern service Decoder {
     fn open(url: [u8], cuda: u32) -> Option<std.ffi.MutPtr<u8>> = "veins_open";
     fn width(ctx: std.ffi.MutPtr<u8>) -> u64 = "veins_width";
@@ -31,26 +33,26 @@ shareable extern service Decoder {
     fn close(ctx: std.ffi.MutPtr<u8>) = "veins_close";
 }
 
-@derive(Copy, Eq)
-priv enum FilterOp {
-    Invert
-    Brighten { delta: u8 }
-    Darken { delta: u8 }
-    Threshold { cutoff: u8 }
-}
-
 priv struct Options {
+    has_input: bool
+    input: str
+    has_count: bool
+    count: u64
+    has_output: bool
+    output: str
     decode_only: bool
     cuda: bool
     host_filter: bool
     latest: bool
     av_sync: bool
+    metrics: bool
     retries: u64
     filter_set: bool
     filters: Vec<FilterOp>
     tee_enabled: bool
     tee_filters: Vec<FilterOp>
     tee_output: str
+    reconfigs: Vec<ReconfigRule>
 }
 
 @derive(Copy)
@@ -65,69 +67,28 @@ priv struct StreamMeta {
     host_filter: bool
     latest: bool
     av_sync: bool
+    metrics: bool
+    tee_enabled: bool
     retries: u64
-    use_device_invert: bool
-    first_op: FilterOp
 }
 
 priv struct Output {
     pool: FramePool<Gray8>
     last_frame: Option<Video<Gray8>>
     tee_frame: Option<Video<Gray8>>
+    active_filters: Vec<FilterOp>
+    next_rule: u64
     count: u64
     tee_count: u64
     av_dropped: u64
+    reconfigs: u64
     first: u64
     processing: u64
     gpu_frames: u64
     last_on_device: bool
-}
-
-priv fn parse_u8_param(text: str) -> u8 fails { StreamError } {
-    let val = std.num.parse_u64(text) ?? 256u64
-    if val > 255 { fail StreamError {} }
-    val.to_u8()
-}
-
-priv fn parse_filter_op(spec: str) -> FilterOp fails { StreamError } {
-    if spec == "invert" { return .Invert }
-    if spec == "brighten" { return .Brighten { delta: 32 } }
-    if spec == "darken" { return .Darken { delta: 32 } }
-    if spec == "threshold" { return .Threshold { cutoff: 128 } }
-    if spec.starts_with("brighten:") {
-        return .Brighten { delta: parse_u8_param(spec[9..])? }
-    }
-    if spec.starts_with("darken:") {
-        return .Darken { delta: parse_u8_param(spec[7..])? }
-    }
-    if spec.starts_with("threshold:") {
-        return .Threshold { cutoff: parse_u8_param(spec[10..])? }
-    }
-    fail StreamError {}
-}
-
-priv fn parse_filter_chain(spec: str) -> Vec<FilterOp> fails { StreamError } {
-    if spec.is_empty() { fail StreamError {} }
-    let ops: Vec<FilterOp> = []
-    for part in spec.split(",") {
-        ops.push(parse_filter_op(part)?)
-    }
-    if ops.is_empty() { fail StreamError {} }
-    ops
-}
-
-priv fn parse_tee_spec(spec: str) -> (Vec<FilterOp>, str) fails { StreamError } {
-    let eq = try { spec.find("=")? } catch {
-        NotFound { .. } => fail StreamError {}
-    }
-    let lhs = spec[0..eq]
-    let rhs = spec[eq + 1..].clone()
-    if lhs.is_empty() || rhs.is_empty() { fail StreamError {} }
-    if lhs == "copy" {
-        let empty: Vec<FilterOp> = []
-        return (empty, rhs)
-    }
-    (parse_filter_chain(lhs)?, rhs)
+    decode_metrics: StageMetrics
+    filter_metrics: StageMetrics
+    tee_metrics: StageMetrics
 }
 
 priv fn resolve_first_kernel(op: FilterOp)
@@ -165,13 +126,16 @@ priv fn write_image(path: str, frame: Video<Gray8>) needs { std.sys.Fs } fails {
     std.sys.Fs.write(path, encode_pgm(frame))?
 }
 
-/// Source stage: decodes packets into exclusive linear `Slot<Decoded>` tokens.
+/// Source stage: decodes packets into exclusive linear `Slot<Decoded>` tokens
+/// and optionally records per-frame decode latency.
 priv fn produce(s: StreamMeta, offset: u64, free: std.sync.Channel<Slot<Decoded>>, ready: std.sync.Channel<Slot<Decoded>>)
-    -> u64 needs { Decoder } fails { StreamError } {
+    -> (u64, StageMetrics) needs { Decoder, std.sys.Clock } fails { StreamError } {
     defer SlotEdge.close_ready(ready)
+    let metrics = StageMetrics.new(s.metrics, 4096)
     let decoded = offset
     while decoded < s.limit {
         let .Some(slot) = SlotEdge.acquire(free) else { break }
+        let before = if s.metrics { std.sys.Clock.now() } else { 0u64 }
         let result = Decoder.next(s.ctx, slot.index)
         if result == 0 || (result == -2 && s.retries > 0) {
             Slot.retire(move slot)
@@ -181,25 +145,31 @@ priv fn produce(s: StreamMeta, offset: u64, free: std.sync.Channel<Slot<Decoded>
             Slot.retire(move slot)
             fail StreamError {}
         }
+        if s.metrics {
+            metrics.record(std.sys.Clock.now() - before)
+        }
         decoded += 1
         if !SlotEdge.publish(s.latest, free, ready, Slot.stamp(move slot, decoded)) { break }
     }
-    decoded
+    (decoded, metrics)
 }
 
 /// Concurrent downstream tee branch: transforms frames from a bounded
-/// `FrameEdge<Gray8>` and recycles both upstream and internal frame buffers.
+/// `FrameEdge<Gray8>`, records optional tee latency, and recycles buffers.
 priv fn run_tee_branch(
     ops: [FilterOp],
+    metrics_enabled: bool,
     ready: std.sync.Channel<Video<Gray8>>,
     free: std.sync.Channel<Video<Gray8>>,
-) -> (u64, Option<Video<Gray8>>) {
+) -> (u64, Option<Video<Gray8>>, StageMetrics) needs { std.sys.Clock } {
     defer FrameEdge.close_all(ready, free)
     let pool = FramePool.new(Gray8 {})
+    let metrics = StageMetrics.new(metrics_enabled, 4096)
     let seen = 0u64
     let last: Option<Video<Gray8>> = .None
     loop {
         let .Some(frame) = FrameEdge.recv(ready) else { break }
+        let before = if metrics_enabled { std.sys.Clock.now() } else { 0u64 }
         let processed = if ops.len() == 0 {
             let copy_out = FramePool.take(mut pool, frame.width, frame.height, frame.pts_us)
             copy_bytes(frame.data, mut copy_out.data)
@@ -211,6 +181,9 @@ priv fn run_tee_branch(
             }
             cur
         }
+        if metrics_enabled {
+            metrics.record(std.sys.Clock.now() - before)
+        }
         if move last is .Some(prev) {
             FramePool.give(mut pool, move prev)
         }
@@ -218,19 +191,25 @@ priv fn run_tee_branch(
         FrameEdge.recycle(free, move frame)
         seen += 1
     }
-    (seen, last)
+    (seen, last, metrics)
 }
 
-/// Consumer stage: runs GPU inversion or specialized Blood SIMD kernels,
-/// recycles host `Video<Gray8>` buffers through `FramePool<Gray8>`, optionally
-/// fans out over `FrameEdge<Gray8>`, and returns slots to the source stage.
+priv fn can_use_device_invert(s: StreamMeta, filters: [FilterOp]) -> bool {
+    s.cuda && !s.host_filter && !s.tee_enabled && filters.len() == 1 && filters[0] == .Invert
+}
+
+/// Consumer stage: executes GPU inversion or specialized Blood SIMD kernels,
+/// applies live filter reconfigurations via `ControlBus`, recycles `Video<Gray8>`
+/// buffers through `FramePool<Gray8>`, and optionally fans out over `FrameEdge`.
 priv fn consume(
     s: StreamMeta,
-    extra_ops: [FilterOp],
+    move initial_filters: Vec<FilterOp>,
+    rules: [ReconfigRule],
+    initial_rule: u64,
+    ctrl: std.sync.Channel<ReconfigCmd>,
     move pool: FramePool<Gray8>,
     free: std.sync.Channel<Slot<Decoded>>,
     ready: std.sync.Channel<Slot<Decoded>>,
-    tee_enabled: bool,
     tee_ready: std.sync.Channel<Video<Gray8>>,
     tee_free: std.sync.Channel<Video<Gray8>>,
 ) -> Output needs { Decoder, std.sys.Clock, std.sys.Stdio }
@@ -241,13 +220,18 @@ priv fn consume(
     let width = s.width
     let height = s.height
     let pixels = width * height
-    let (first_kernel, first_param) = resolve_first_kernel(s.first_op)
-    let last_frame: Option<Video<Gray8>> = if !s.decode_only && !s.use_device_invert {
+    let active_filters = initial_filters
+    let (first_kernel, first_param) = resolve_first_kernel(active_filters[0])
+    let use_device_invert = can_use_device_invert(s, active_filters.view_of())
+    let last_frame: Option<Video<Gray8>> = if !s.decode_only && !use_device_invert {
         .Some(FramePool.take(mut pool, width, height, 0))
     } else {
         .None
     }
+    let filter_metrics = StageMetrics.new(s.metrics, 4096)
     let sync = SyncClock.new(40_000, 100_000)
+    let next_rule = initial_rule
+    let reconfigs = 0u64
     let av_dropped = 0u64
     let gpu_frames = 0u64
     let last_on_device = false
@@ -258,6 +242,20 @@ priv fn consume(
         let .Some(slot) = SlotEdge.next_ready(ready) else { break }
         let index = slot.index
         let number = slot.number
+        while next_rule < rules.len() && rules[next_rule].at_frame <= number {
+            let _ = ControlBus.send(ctrl, rules[next_rule].filters.clone())
+            next_rule += 1
+        }
+        while ControlBus.poll(ctrl) is .Some(new_filters) {
+            if !new_filters.is_empty() {
+                active_filters = new_filters
+                let (k, p) = resolve_first_kernel(active_filters[0])
+                first_kernel = k
+                first_param = p
+                use_device_invert = can_use_device_invert(s, active_filters.view_of())
+                reconfigs += 1
+            }
+        }
         let next_count = count + 1
         let need_log = next_count == 1 || number == s.limit || next_count % 30 == 0
         let stamp = if need_log || s.av_sync { Decoder.pts(s.ctx, index) } else { 0i64 }
@@ -271,7 +269,7 @@ priv fn consume(
         }
         if !s.decode_only {
             let before = std.sys.Clock.now()
-            let device = if s.use_device_invert {
+            let device = if use_device_invert {
                 Decoder.device_filter(s.ctx, index)
             } else { 0i32 }
             if device < 0 {
@@ -292,15 +290,17 @@ priv fn consume(
                     fail StreamError {}
                 }
                 target.pts_us = stamp
-                for op in extra_ops {
-                    target = apply_chained_op(op, move target, mut pool)
+                for i in 1u64..active_filters.len() {
+                    target = apply_chained_op(active_filters[i], move target, mut pool)
                 }
-                if tee_enabled {
+                if s.tee_enabled {
                     let _ = FrameEdge.dispatch(tee_ready, tee_free, target)
                 }
                 last_frame = .Some(target)
             }
-            processing += std.sys.Clock.now() - before
+            let elapsed = std.sys.Clock.now() - before
+            processing += elapsed
+            filter_metrics.record(elapsed)
         }
         if count == 0 { first = std.sys.Clock.now() - s.start }
         count = next_count
@@ -315,20 +315,27 @@ priv fn consume(
         pool,
         last_frame,
         tee_frame: .None,
+        active_filters,
+        next_rule,
         count,
         tee_count: 0,
         av_dropped,
+        reconfigs,
         first,
         processing,
         gpu_frames,
         last_on_device,
+        decode_metrics: StageMetrics.new(false, 0),
+        filter_metrics,
+        tee_metrics: StageMetrics.new(false, 0),
     }
 }
 
 priv fn session(
     s: StreamMeta,
-    extra_ops: [FilterOp],
-    tee_enabled: bool,
+    move active_filters: Vec<FilterOp>,
+    rules: [ReconfigRule],
+    next_rule: u64,
     tee_ops: [FilterOp],
     offset: u64,
     move pool: FramePool<Gray8>,
@@ -341,12 +348,14 @@ priv fn session(
     defer SlotEdge.release(move free, move ready)
     let (tee_ready, tee_free) = FrameEdge.open<Gray8>(2)
     defer FrameEdge.release(move tee_ready, move tee_free)
-    if !tee_enabled {
+    let ctrl = ControlBus.open(8)
+    defer ControlBus.release(move ctrl)
+    if !s.tee_enabled {
         FrameEdge.close_all(tee_ready, tee_free)
         return scope {
             let producer = fork { produce(s, offset, free, ready)? }
             let out = try {
-                consume(s, extra_ops, move pool, free, ready, false, tee_ready, tee_free)?
+                consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free)?
             } catch {
                 StreamError { .. } => {
                     std.tasks.Task.cancel(move producer)
@@ -357,18 +366,19 @@ priv fn session(
                     fail std.sys.IoError { kind, path }
                 }
             }
-            let total = match std.tasks.Task.join(move producer) {
-                .Ok(n) => n,
+            let (total, decode_metrics) = match move std.tasks.Task.join(move producer) {
+                .Ok(res) => res,
                 .Err(err) => fail err,
             }
+            out.decode_metrics = decode_metrics
             (total, out)
         }
     }
     scope {
         let producer = fork { produce(s, offset, free, ready)? }
-        let tee_worker = fork { run_tee_branch(tee_ops, tee_ready, tee_free) }
+        let tee_worker = fork { run_tee_branch(tee_ops, s.metrics, tee_ready, tee_free) }
         let out = try {
-            consume(s, extra_ops, move pool, free, ready, true, tee_ready, tee_free)?
+            consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free)?
         } catch {
             StreamError { .. } => {
                 std.tasks.Task.cancel(move producer)
@@ -381,32 +391,79 @@ priv fn session(
                 fail std.sys.IoError { kind, path }
             }
         }
-        let (tee_count, tee_frame) = std.tasks.Task.join_ok(move tee_worker)
-        let total = match std.tasks.Task.join(move producer) {
-            .Ok(n) => n,
+        let (tee_count, tee_frame, tee_metrics) = std.tasks.Task.join_ok(move tee_worker)
+        let (total, decode_metrics) = match move std.tasks.Task.join(move producer) {
+            .Ok(res) => res,
             .Err(err) => fail err,
         }
+        out.decode_metrics = decode_metrics
         out.tee_count = tee_count
         out.tee_frame = tee_frame
+        out.tee_metrics = tee_metrics
         (total, out)
     }
 }
 
-priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Stdio } fails { StreamError } {
+priv fn apply_config_file(mut opts: Options, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { StreamError, std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let cfg = try { parse_pipeline_config(raw)? } catch {
+        StreamError { .. } => {
+            std.sys.Stdio.eprintln("invalid pipeline config JSON")
+            fail StreamError {}
+        }
+    }
+    if cfg.has_input { opts.has_input = true; opts.input = cfg.input }
+    if cfg.has_count { opts.has_count = true; opts.count = cfg.count }
+    if cfg.has_output { opts.has_output = true; opts.output = cfg.output }
+    if cfg.decode_only { opts.decode_only = true }
+    if cfg.cuda { opts.cuda = true }
+    if cfg.host_filter { opts.host_filter = true }
+    if cfg.latest { opts.latest = true }
+    if cfg.av_sync { opts.av_sync = true }
+    if cfg.metrics { opts.metrics = true }
+    if cfg.retries > 0 { opts.retries = cfg.retries }
+    if cfg.filter_set {
+        opts.filter_set = true
+        opts.filters = cfg.filters
+    }
+    if cfg.tee_enabled {
+        opts.tee_enabled = true
+        opts.tee_filters = cfg.tee_filters
+        opts.tee_output = cfg.tee_output
+    }
+    for r in move cfg.reconfigs {
+        opts.reconfigs.push(move r)
+    }
+}
+
+priv fn sort_reconfig_rules(mut rules: Vec<ReconfigRule>) {
+    rules.sort_by { a, b => a.at_frame.cmp(b.at_frame) }
+}
+
+priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio } fails { StreamError, std.sys.IoError } {
     let filters: Vec<FilterOp> = [.Invert]
     let tee_filters: Vec<FilterOp> = []
+    let reconfigs: Vec<ReconfigRule> = []
     let opts = Options {
+        has_input: false,
+        input: "",
+        has_count: false,
+        count: 30,
+        has_output: false,
+        output: "",
         decode_only: false,
         cuda: false,
         host_filter: false,
         latest: false,
         av_sync: false,
+        metrics: false,
         retries: 0,
         filter_set: false,
         filters,
         tee_enabled: false,
         tee_filters,
         tee_output: "",
+        reconfigs,
     }
     while args.len() > 0 && args[0].starts_with("--") {
         let flag = args[0].clone()
@@ -417,7 +474,16 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Stdio } fails { S
         else if flag == "--host-filter" { opts.host_filter = true }
         else if flag == "--latest" { opts.latest = true }
         else if flag == "--av-sync" { opts.av_sync = true }
-        else if flag == "--filter" {
+        else if flag == "--metrics" { opts.metrics = true }
+        else if flag == "--config" {
+            if args.len() == 0 {
+                std.sys.Stdio.eprintln("--config requires a JSON file path")
+                fail StreamError {}
+            }
+            let path = args[0].clone()
+            args.drop_front(1)
+            apply_config_file(mut opts, path)?
+        } else if flag == "--filter" {
             if args.len() == 0 {
                 std.sys.Stdio.eprintln("--filter requires a filter specification")
                 fail StreamError {}
@@ -447,6 +513,20 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Stdio } fails { S
             opts.tee_enabled = true
             opts.tee_filters = ops
             opts.tee_output = path
+        } else if flag == "--reconfig" {
+            if args.len() == 0 {
+                std.sys.Stdio.eprintln("--reconfig requires FRAME=FILTER_CHAIN")
+                fail StreamError {}
+            }
+            let spec = args[0].clone()
+            args.drop_front(1)
+            let rule = try { parse_reconfig_spec(spec)? } catch {
+                StreamError { .. } => {
+                    std.sys.Stdio.eprintln("invalid --reconfig (expected FRAME=FILTER_CHAIN with FRAME >= 1)")
+                    fail StreamError {}
+                }
+            }
+            opts.reconfigs.push(move rule)
         } else if flag == "--reconnect" {
             let n = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 0 } else { 0u64 }
             if n == 0 || n > 100 {
@@ -460,12 +540,34 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Stdio } fails { S
             fail StreamError {}
         }
     }
+    sort_reconfig_rules(mut opts.reconfigs)
     opts
 }
 
 priv fn run(move args: Vec<str>) needs { Decoder, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
     fails { StreamError, std.sys.IoError } {
     let opts = options(mut args)?
+    if args.len() > 3 {
+        std.sys.Stdio.eprintln("usage: veins [--config FILE.json] [--cuda [--host-filter]] [--filter SPEC] [--reconfig N=SPEC] [--tee SPEC=OUT] [--av-sync] [--metrics] [--latest] [--reconnect N] [--decode-only] [INPUT [COUNT [LAST_FRAME.pgm|.ppm]]]")
+        fail StreamError {}
+    }
+    if args.len() >= 1 {
+        opts.has_input = true
+        opts.input = args[0].clone()
+    }
+    if args.len() >= 2 {
+        let parsed = std.num.parse_u64(args[1]) ?? 0u64
+        if parsed == 0 {
+            std.sys.Stdio.eprintln("frame count must be a positive integer")
+            fail StreamError {}
+        }
+        opts.has_count = true
+        opts.count = parsed
+    }
+    if args.len() == 3 {
+        opts.has_output = true
+        opts.output = args[2].clone()
+    }
     if opts.host_filter && (!opts.cuda || opts.decode_only) {
         std.sys.Stdio.eprintln("--host-filter requires --cuda without --decode-only")
         fail StreamError {}
@@ -478,27 +580,31 @@ priv fn run(move args: Vec<str>) needs { Decoder, std.sys.Clock, std.sys.Stdio, 
         std.sys.Stdio.eprintln("--tee cannot be combined with --decode-only")
         fail StreamError {}
     }
-    let limit = if args.len() >= 2 { std.num.parse_u64(args[1]) ?? 0 } else { 30u64 }
-    if args.len() == 0 || args.len() > 3 || (opts.decode_only && args.len() == 3) || limit == 0 {
-        std.sys.Stdio.eprintln("usage: veins [--cuda [--host-filter]] [--filter SPEC] [--tee SPEC=OUT] [--av-sync] [--latest] [--reconnect N] [--decode-only] INPUT [COUNT [LAST_FRAME.pgm|.ppm]]")
+    if opts.reconfigs.len() > 0 && opts.decode_only {
+        std.sys.Stdio.eprintln("--reconfig cannot be combined with --decode-only")
         fail StreamError {}
     }
-    if opts.retries > 0 && !args[0].starts_with("rtsp://") && !args[0].starts_with("rtsps://") {
+    if !opts.has_input || (opts.decode_only && opts.has_output) || opts.count == 0 {
+        std.sys.Stdio.eprintln("usage: veins [--config FILE.json] [--cuda [--host-filter]] [--filter SPEC] [--reconfig N=SPEC] [--tee SPEC=OUT] [--av-sync] [--metrics] [--latest] [--reconnect N] [--decode-only] [INPUT [COUNT [LAST_FRAME.pgm|.ppm]]]")
+        fail StreamError {}
+    }
+    if opts.retries > 0 && !opts.input.starts_with("rtsp://") && !opts.input.starts_with("rtsps://") {
         std.sys.Stdio.eprintln("--reconnect requires an RTSP URL")
         fail StreamError {}
     }
-    if args.len() == 3 && args[0] == args[2] {
+    if opts.has_output && opts.input == opts.output {
         std.sys.Stdio.eprintln("choose a separate output path")
         fail StreamError {}
     }
-    if opts.tee_enabled && (opts.tee_output == args[0] || (args.len() == 3 && opts.tee_output == args[2])) {
+    if opts.tee_enabled && (opts.tee_output == opts.input || (opts.has_output && opts.tee_output == opts.output)) {
         std.sys.Stdio.eprintln("choose a separate tee output path")
         fail StreamError {}
     }
-    let first_op = opts.filters[0]
-    let extra_ops = opts.filters.view_of()[1..]
+    let limit = opts.count
     let tee_ops = opts.tee_filters.view_of()
-    let use_device_invert = opts.cuda && !opts.host_filter && !opts.tee_enabled && extra_ops.len() == 0 && first_op == .Invert
+    let rules = opts.reconfigs.view_of()
+    let active_filters = opts.filters
+    let next_rule = 0u64
     let start = std.sys.Clock.now()
     let opened = 0u64
     let first = 0u64
@@ -508,11 +614,15 @@ priv fn run(move args: Vec<str>) needs { Decoder, std.sys.Clock, std.sys.Stdio, 
     let count = 0u64
     let tee_count = 0u64
     let av_dropped = 0u64
+    let reconfigs = 0u64
     let retries = 0u64
     let delay = 250i64
     let pool = FramePool.new(Gray8 {})
+    let total_decode_metrics = StageMetrics.new(opts.metrics, 4096)
+    let total_filter_metrics = StageMetrics.new(opts.metrics, 4096)
+    let total_tee_metrics = StageMetrics.new(opts.metrics, 4096)
     loop {
-        if Decoder.open(args[0], if opts.cuda { 1u32 } else { 0u32 }) is .Some(ctx) {
+        if Decoder.open(opts.input, if opts.cuda { 1u32 } else { 0u32 }) is .Some(ctx) {
             defer Decoder.close(ctx)
             if opened == 0 { opened = std.sys.Clock.now() }
             let s = StreamMeta {
@@ -526,19 +636,25 @@ priv fn run(move args: Vec<str>) needs { Decoder, std.sys.Clock, std.sys.Stdio, 
                 host_filter: opts.host_filter,
                 latest: opts.latest,
                 av_sync: opts.av_sync,
+                metrics: opts.metrics,
+                tee_enabled: opts.tee_enabled,
                 retries: opts.retries,
-                use_device_invert,
-                first_op,
             }
-            let (total, out) = session(s, extra_ops, opts.tee_enabled, tee_ops, decoded, move pool)?
+            let (total, out) = session(s, move active_filters, rules, next_rule, tee_ops, decoded, move pool)?
             pool = out.pool
+            active_filters = out.active_filters
+            next_rule = out.next_rule
             decoded = total
             if count == 0 { first = out.first }
             count += out.count
             tee_count += out.tee_count
             av_dropped += out.av_dropped
+            reconfigs += out.reconfigs
             processing += out.processing
             gpu_frames += out.gpu_frames
+            total_decode_metrics.merge(out.decode_metrics)
+            total_filter_metrics.merge(out.filter_metrics)
+            total_tee_metrics.merge(out.tee_metrics)
             if decoded == limit || opts.retries == 0 {
                 if count == 0 {
                     std.sys.Stdio.eprintln("no video frames decoded")
@@ -546,7 +662,7 @@ priv fn run(move args: Vec<str>) needs { Decoder, std.sys.Clock, std.sys.Stdio, 
                 }
                 let finish = std.sys.Clock.now()
                 let downloads = if opts.cuda && !opts.decode_only { count - gpu_frames } else { 0u64 }
-                if args.len() == 3 {
+                if opts.has_output {
                     if out.last_on_device {
                         let snap = FramePool.take(mut pool, s.width, s.height, 0)
                         if Decoder.snapshot(ctx, mut snap.data.slice_mut(0, s.width * s.height)) < 0 {
@@ -554,10 +670,10 @@ priv fn run(move args: Vec<str>) needs { Decoder, std.sys.Clock, std.sys.Stdio, 
                             fail StreamError {}
                         }
                         downloads += 1
-                        write_image(args[2], snap)?
+                        write_image(opts.output, snap)?
                         FramePool.give(mut pool, move snap)
                     } else if move out.last_frame is .Some(frame) {
-                        write_image(args[2], frame)?
+                        write_image(opts.output, frame)?
                         FramePool.give(mut pool, move frame)
                     }
                 } else if move out.last_frame is .Some(frame) {
@@ -572,14 +688,20 @@ priv fn run(move args: Vec<str>) needs { Decoder, std.sys.Clock, std.sys.Stdio, 
                 let open_us = (opened - start) / 1000
                 let loop_us = (finish - opened) / 1000
                 let transform = processing / count
-                if opts.tee_enabled && opts.av_sync {
-                    std.sys.Stdio.write_out("frames=$count decoded=$decoded dropped=${decoded - count} retries=$retries gpu_frames=$gpu_frames downloads=$downloads open_us=$open_us first_frame_us=${first / 1000} loop_us=$loop_us transform_ns_per_frame=$transform tee_frames=$tee_count av_dropped=$av_dropped\n")?
-                } else if opts.tee_enabled {
-                    std.sys.Stdio.write_out("frames=$count decoded=$decoded dropped=${decoded - count} retries=$retries gpu_frames=$gpu_frames downloads=$downloads open_us=$open_us first_frame_us=${first / 1000} loop_us=$loop_us transform_ns_per_frame=$transform tee_frames=$tee_count\n")?
-                } else if opts.av_sync {
-                    std.sys.Stdio.write_out("frames=$count decoded=$decoded dropped=${decoded - count} retries=$retries gpu_frames=$gpu_frames downloads=$downloads open_us=$open_us first_frame_us=${first / 1000} loop_us=$loop_us transform_ns_per_frame=$transform av_dropped=$av_dropped\n")?
-                } else {
-                    std.sys.Stdio.write_out("frames=$count decoded=$decoded dropped=${decoded - count} retries=$retries gpu_frames=$gpu_frames downloads=$downloads open_us=$open_us first_frame_us=${first / 1000} loop_us=$loop_us transform_ns_per_frame=$transform\n")?
+                let line = "frames=$count decoded=$decoded dropped=${decoded - count} retries=$retries gpu_frames=$gpu_frames downloads=$downloads open_us=$open_us first_frame_us=${first / 1000} loop_us=$loop_us transform_ns_per_frame=$transform"
+                if opts.tee_enabled { line.push(" tee_frames=$tee_count") }
+                if opts.av_sync { line.push(" av_dropped=$av_dropped") }
+                if reconfigs > 0 { line.push(" reconfigs=$reconfigs") }
+                line.push("\n")
+                std.sys.Stdio.write_out(line)?
+                if opts.metrics {
+                    std.sys.Stdio.write_out(StageMetrics.format_line("decode", total_decode_metrics))?
+                    if !opts.decode_only {
+                        std.sys.Stdio.write_out(StageMetrics.format_line("filter", total_filter_metrics))?
+                    }
+                    if opts.tee_enabled {
+                        std.sys.Stdio.write_out(StageMetrics.format_line("tee", total_tee_metrics))?
+                    }
                 }
                 return
             }

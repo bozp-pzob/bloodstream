@@ -80,6 +80,30 @@ def file_test(tmp):
     av_stats = run(clip, 30, output, flags=["--av-sync"])
     assert av_stats["frames"] + av_stats["av_dropped"] == 30
 
+    # Live mid-stream filter reconfiguration (--reconfig) + per-stage --metrics.
+    reconfig_log = sp.check_output(
+        ["./veins", "--filter", "invert", "--reconfig", "5=threshold:128", "--metrics", str(clip), "7", str(output)],
+        text=True, timeout=15)
+    assert "reconfigs=1" in reconfig_log, reconfig_log
+    assert "stage=decode count=7 " in reconfig_log and "stage=filter count=7 " in reconfig_log, reconfig_log
+    assert output.read_bytes() == header + bytes(255 if b >= 128 else 0 for b in raw_y)
+
+    # Runtime JSON config dispatcher (--config) with tee + reconfig + metrics.
+    cfg_out = tmp / "cfg_primary.pgm"
+    cfg_tee = tmp / "cfg_tee.ppm"
+    cfg_path = tmp / "pipeline.json"
+    cfg_path.write_text(
+        f'{{"input":"{clip}","count":7,"output":"{cfg_out}","metrics":true,'
+        f'"filter":"brighten:40","tee":"invert={cfg_tee}",'
+        f'"reconfig":[{{"at":4,"filter":"darken:40"}}]}}'
+    )
+    cfg_log = sp.check_output(["./veins", "--config", str(cfg_path)], text=True, timeout=15)
+    assert "frames=7 " in cfg_log and "tee_frames=7" in cfg_log and "reconfigs=1" in cfg_log, cfg_log
+    assert "stage=decode count=7 " in cfg_log and "stage=filter count=7 " in cfg_log and "stage=tee count=7 " in cfg_log, cfg_log
+    dark_ref = bytes(max(0, b - 40) for b in raw_y)
+    assert cfg_out.read_bytes() == header + dark_ref
+    assert cfg_tee.read_bytes() == b"P6\n322 182\n255\n" + b"".join(bytes([255 - b, 255 - b, 255 - b]) for b in dark_ref)
+
     # Packed RGB exercises the swscale fallback.
     rgb = tmp / "rgb.bmp"
     sp.run(FFMPEG + ["-f", "lavfi", "-i", "color=white:s=64x48",
@@ -115,7 +139,10 @@ def file_test(tmp):
                  ["--filter", "invert", "--decode-only", clip],
                  ["--tee"], ["--tee", "badspec", clip], ["--tee", f"copy={clip}", clip],
                  ["--tee", f"copy={output}", clip, "1", output],
-                 ["--tee", f"copy={tmp / 't.pgm'}", "--decode-only", clip]):
+                 ["--tee", f"copy={tmp / 't.pgm'}", "--decode-only", clip],
+                 ["--reconfig"], ["--reconfig", "0=invert", clip],
+                 ["--reconfig", "5=invert", "--decode-only", clip],
+                 ["--config"], ["--config", tmp / "missing.json"]):
         result = sp.run(["./veins", *args], capture_output=True, timeout=5)
         assert result.returncode == 1 and b"trap" not in result.stderr, result
 
@@ -272,6 +299,12 @@ def cuda(tmp):
     stats = run(padded, 7, gpu, flags=["--cuda", "--filter", "threshold:128"])
     assert stats["frames"] == 7 and stats["gpu_frames"] == 0 and stats["downloads"] == 7
     assert gpu.read_bytes() == cpu.read_bytes()
+
+    # Live reconfiguration transitions mid-stream from CUDA GPU invert (frames 1-4)
+    # to host Blood SIMD threshold (frames 5-7) without reopening the decoder.
+    reconf = run(padded, 7, gpu, flags=["--cuda", "--reconfig", "5=threshold:128"])
+    assert reconf["frames"] == 7 and reconf["gpu_frames"] == 4 and reconf["downloads"] == 3
+    assert reconf["reconfigs"] == 1 and gpu.read_bytes() == cpu.read_bytes()
 
     hidden = sp.run(["./veins", "--cuda", clip, "1"], capture_output=True, timeout=10,
                     env={**os.environ, "CUDA_VISIBLE_DEVICES": "-1"})

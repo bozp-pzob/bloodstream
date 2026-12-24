@@ -19,6 +19,8 @@ make build
 ./veins sample.mp4 30 last.pgm
 ./veins --filter brighten:40,invert sample.mp4 30 chain.ppm
 ./veins --filter brighten:40 --tee invert=branch.ppm sample.mp4 30 primary.pgm
+./veins --filter invert --reconfig 15=threshold:128 --metrics sample.mp4 30 switched.pgm
+./veins --config pipeline.json
 ./veins rtsp://127.0.0.1:8554/stream 150 preview.pgm
 ./veins --decode-only rtsp://127.0.0.1:8554/stream 150
 ./veins --latest --reconnect 6 rtsp://127.0.0.1:8554/stream 900 live.pgm
@@ -44,6 +46,15 @@ avoid credentials in command-line arguments.
 - `--av-sync` tracks interleaved audio timestamps from the demuxer and classifies
   video frames against the audio clock via `SyncClock` (40 ms tolerance, 100 ms
   late-drop threshold), reporting `av_dropped`.
+- `--metrics` enables fixed-capacity per-stage latency recording (`decode`,
+  `filter`, and `tee`) with zero steady-state allocations, printing `avg_us`,
+  `p50_us`, `p99_us`, and `max_us` per stage at exit.
+- `--reconfig FRAME=FILTER_CHAIN` (repeatable) pushes live filter updates over
+  `ControlBus` at decoded frame `FRAME` without reopening the decoder or
+  dropping the connection — including live GPU-to-host transitions under `--cuda`.
+- `--config FILE.json` loads a runtime pipeline definition (`input`, `count`,
+  `output`, `filter`, `tee`, `reconfig`, `metrics`, `av_sync`, `cuda`, etc.)
+  via `std.json.Cursor` and dispatches over the same monomorphized stages.
 
 - `--cuda` requests NVIDIA hardware decoding via FFmpeg. It requires an
   FFmpeg build with CUDA support, a working NVIDIA driver and a compatible
@@ -206,8 +217,12 @@ Phases:
    format/kernel pairs (`RGBA -> Gray8 -> Threshold`), concurrent pooled fan-out
    over `FrameEdge<F>` (`--tee SPEC=OUTPUT`), and audio-master `SyncClock`
    (`--av-sync` using demuxed audio PTS from `decoder.c`).
-4. **Scheduling** — per-stage latency metrics, live reconfiguration,
-   and a small runtime dispatcher for pipelines built from config.
+4. **Scheduling** — landed in `schedule.blood` and wired into `main.blood`:
+   fixed-capacity zero-alloc per-stage latency metrics (`StageMetrics`: `avg`,
+   `p50`, `p99`, `max` for `decode`, `filter`, and `tee`), lock-free live filter
+   reconfiguration over `ControlBus` (`--reconfig FRAME=SPEC`, including live
+   CUDA GPU-to-host switching), and a JSON runtime pipeline dispatcher
+   (`--config FILE.json` via `std.json.Cursor`).
 5. **UI** — a preview window fed by the same sink interface.
 
 ## Limits

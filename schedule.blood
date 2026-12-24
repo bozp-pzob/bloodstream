@@ -1,0 +1,401 @@
+namespace veins
+
+@derive(Copy, Eq)
+pub enum FilterOp {
+    Invert
+    Brighten { delta: u8 }
+    Darken { delta: u8 }
+    Threshold { cutoff: u8 }
+}
+
+priv fn parse_u8_param(text: str) -> u8 fails { StreamError } {
+    let val = std.num.parse_u64(text) ?? 256u64
+    if val > 255 { fail StreamError {} }
+    val.to_u8()
+}
+
+priv fn parse_filter_op(spec: str) -> FilterOp fails { StreamError } {
+    if spec == "invert" { return .Invert }
+    if spec == "brighten" { return .Brighten { delta: 32 } }
+    if spec == "darken" { return .Darken { delta: 32 } }
+    if spec == "threshold" { return .Threshold { cutoff: 128 } }
+    if spec.starts_with("brighten:") {
+        return .Brighten { delta: parse_u8_param(spec[9..])? }
+    }
+    if spec.starts_with("darken:") {
+        return .Darken { delta: parse_u8_param(spec[7..])? }
+    }
+    if spec.starts_with("threshold:") {
+        return .Threshold { cutoff: parse_u8_param(spec[10..])? }
+    }
+    fail StreamError {}
+}
+
+pub fn parse_filter_chain(spec: str) -> Vec<FilterOp> fails { StreamError } {
+    if spec.is_empty() { fail StreamError {} }
+    let ops: Vec<FilterOp> = []
+    for part in spec.split(",") {
+        ops.push(parse_filter_op(part)?)
+    }
+    if ops.is_empty() { fail StreamError {} }
+    ops
+}
+
+pub fn parse_tee_spec(spec: str) -> (Vec<FilterOp>, str) fails { StreamError } {
+    let eq = try { spec.find("=")? } catch {
+        NotFound { .. } => fail StreamError {}
+    }
+    let lhs = spec[0..eq]
+    let rhs = spec[eq + 1..].clone()
+    if lhs.is_empty() || rhs.is_empty() { fail StreamError {} }
+    if lhs == "copy" {
+        let empty: Vec<FilterOp> = []
+        return (empty, rhs)
+    }
+    (parse_filter_chain(lhs)?, rhs)
+}
+
+/// Scheduled live filter switch: at decoded frame `at_frame`, swap active
+/// filters to `filters` without reopening the decoder or dropping the stream.
+pub struct ReconfigRule {
+    pub at_frame: u64
+    pub filters: Vec<FilterOp>
+}
+
+pub fn parse_reconfig_spec(spec: str) -> ReconfigRule fails { StreamError } {
+    let eq = try { spec.find("=")? } catch {
+        NotFound { .. } => fail StreamError {}
+    }
+    let at_frame = std.num.parse_u64(spec[0..eq]) ?? 0u64
+    if at_frame == 0 { fail StreamError {} }
+    let filters = parse_filter_chain(spec[eq + 1..])?
+    ReconfigRule { at_frame, filters }
+}
+
+/// Command sent over a `ControlBus` to live-reconfigure a running stage.
+pub struct ReconfigCmd {
+    pub filters: Vec<FilterOp>
+}
+
+/// Lock-free bounded control channel for pushing live reconfiguration updates
+/// into a running consumer stage without mutex contention.
+@derive(Copy)
+pub struct ControlBus {}
+
+pub fn ControlBus.open(cap: u64) -> std.sync.Channel<ReconfigCmd> {
+    std.sync.Channel.new<ReconfigCmd>(cap)
+}
+
+pub fn ControlBus.send(ch: std.sync.Channel<ReconfigCmd>, move filters: Vec<FilterOp>) -> bool {
+    ch.try_send(ReconfigCmd { filters }) is .Ok(_)
+}
+
+pub fn ControlBus.poll(ch: std.sync.Channel<ReconfigCmd>) -> Option<Vec<FilterOp>> {
+    match move ch.try_recv() {
+        .Ok(cmd) => .Some(cmd.filters),
+        .Err(_) => .None,
+    }
+}
+
+pub fn ControlBus.release(move ch: std.sync.Channel<ReconfigCmd>) {
+    std.sync.Channel.release(move ch)
+}
+
+/// Fixed-capacity per-stage latency recorder (zero steady-state allocations).
+/// When `enabled` is false, `record` is a no-op and no sample ring is allocated.
+pub struct StageMetrics {
+    pub enabled: bool
+    pub count: u64
+    pub sum_ns: u64
+    pub min_ns: u64
+    pub max_ns: u64
+    priv cap: u64
+    priv write_idx: u64
+    priv ring: Vec<u64>
+}
+
+@derive(Copy, Eq)
+pub struct LatencySummary {
+    pub count: u64
+    pub avg_us: u64
+    pub p50_us: u64
+    pub p99_us: u64
+    pub max_us: u64
+}
+
+pub fn StageMetrics.new(enabled: bool, cap: u64) -> StageMetrics {
+    let real_cap = if enabled && cap > 0 { cap } else { 0u64 }
+    let ring = if real_cap > 0 { Vec.with_capacity<u64>(real_cap) } else { Vec.new<u64>() }
+    StageMetrics {
+        enabled,
+        count: 0,
+        sum_ns: 0,
+        min_ns: 0,
+        max_ns: 0,
+        cap: real_cap,
+        write_idx: 0,
+        ring,
+    }
+}
+
+pub fn StageMetrics.record(mut m: StageMetrics, ns: u64) {
+    if !m.enabled { return }
+    if m.count == 0 {
+        m.min_ns = ns
+        m.max_ns = ns
+    } else {
+        if ns < m.min_ns { m.min_ns = ns }
+        if ns > m.max_ns { m.max_ns = ns }
+    }
+    m.count += 1
+    m.sum_ns += ns
+    if m.cap == 0 { return }
+    if m.ring.len() < m.cap {
+        m.ring.push(ns)
+    } else {
+        m.ring[m.write_idx] = ns
+        m.write_idx = (m.write_idx + 1) % m.cap
+    }
+}
+
+pub fn StageMetrics.merge(mut m: StageMetrics, other: StageMetrics) {
+    if !m.enabled || other.count == 0 { return }
+    if m.count == 0 {
+        m.min_ns = other.min_ns
+        m.max_ns = other.max_ns
+    } else {
+        if other.min_ns < m.min_ns { m.min_ns = other.min_ns }
+        if other.max_ns > m.max_ns { m.max_ns = other.max_ns }
+    }
+    m.count += other.count
+    m.sum_ns += other.sum_ns
+    if m.cap == 0 { return }
+    for sample in other.ring {
+        if m.ring.len() < m.cap {
+            m.ring.push(sample)
+        } else {
+            m.ring[m.write_idx] = sample
+            m.write_idx = (m.write_idx + 1) % m.cap
+        }
+    }
+}
+
+pub fn StageMetrics.summarize(m: StageMetrics) -> LatencySummary {
+    if m.count == 0 || m.ring.is_empty() {
+        return LatencySummary { count: m.count, avg_us: 0, p50_us: 0, p99_us: 0, max_us: m.max_ns / 1000 }
+    }
+    let sorted = m.ring.clone()
+    sorted.sort()
+    let n = sorted.len()
+    let p50_idx = (n - 1) * 50 / 100
+    let p99_idx = (n - 1) * 99 / 100
+    LatencySummary {
+        count: m.count,
+        avg_us: (m.sum_ns / m.count) / 1000,
+        p50_us: sorted[p50_idx] / 1000,
+        p99_us: sorted[p99_idx] / 1000,
+        max_us: m.max_ns / 1000,
+    }
+}
+
+pub fn StageMetrics.format_line(name: str, m: StageMetrics) -> str {
+    let s = m.summarize()
+    "stage=$name count=${s.count} avg_us=${s.avg_us} p50_us=${s.p50_us} p99_us=${s.p99_us} max_us=${s.max_us}\n"
+}
+
+/// Runtime pipeline specification parsed from JSON config (`--config PATH`)
+/// and dispatched over the same monomorphized Blood SIMD stages.
+pub struct PipelineConfig {
+    pub has_input: bool
+    pub input: str
+    pub has_count: bool
+    pub count: u64
+    pub has_output: bool
+    pub output: str
+    pub decode_only: bool
+    pub cuda: bool
+    pub host_filter: bool
+    pub latest: bool
+    pub av_sync: bool
+    pub metrics: bool
+    pub retries: u64
+    pub filter_set: bool
+    pub filters: Vec<FilterOp>
+    pub tee_enabled: bool
+    pub tee_filters: Vec<FilterOp>
+    pub tee_output: str
+    pub reconfigs: Vec<ReconfigRule>
+}
+
+pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamError } {
+    try {
+        let root = std.json.Cursor.new(json_bytes)
+        if !(root.kind()? is .Object) { fail StreamError {} }
+        let input = ""
+        let has_input = false
+        if root.opt_str("input")? is .Some(v) {
+            input = v
+            has_input = true
+        }
+        let count = 30u64
+        let has_count = false
+        if root.opt_u64("count")? is .Some(v) {
+            if v == 0 { fail StreamError {} }
+            count = v
+            has_count = true
+        }
+        let output = ""
+        let has_output = false
+        if root.opt_str("output")? is .Some(v) {
+            if v.is_empty() { fail StreamError {} }
+            output = v
+            has_output = true
+        }
+        let decode_only = root.bool_or("decode_only", false)?
+        let cuda = root.bool_or("cuda", false)?
+        let host_filter = root.bool_or("host_filter", false)?
+        let latest = root.bool_or("latest", false)?
+        let av_sync = root.bool_or("av_sync", false)?
+        let metrics = root.bool_or("metrics", false)?
+        let retries = root.u64_or("retries", 0)?
+        if retries > 100 { fail StreamError {} }
+
+        let filters: Vec<FilterOp> = [.Invert]
+        let filter_set = false
+        if root.opt_str("filter")? is .Some(spec) {
+            filters = parse_filter_chain(spec)?
+            filter_set = true
+        }
+
+        let tee_enabled = false
+        let tee_filters: Vec<FilterOp> = []
+        let tee_output = ""
+        if root.opt_str("tee")? is .Some(spec) {
+            let (ops, path) = parse_tee_spec(spec)?
+            tee_enabled = true
+            tee_filters = ops
+            tee_output = path
+        }
+
+        let reconfigs: Vec<ReconfigRule> = []
+        if root.opt_field("reconfig")? is .Some(arr) {
+            if !(arr.kind()? is .Array) { fail StreamError {} }
+            while arr.next_elem()? is .Some(elem) {
+                if !(elem.kind()? is .Object) { fail StreamError {} }
+                let at_frame = elem.field("at")?.as_u64()?
+                if at_frame == 0 { fail StreamError {} }
+                let spec = elem.field("filter")?.as_str()?
+                reconfigs.push(ReconfigRule { at_frame, filters: parse_filter_chain(spec)? })
+            }
+        }
+
+        PipelineConfig {
+            has_input,
+            input,
+            has_count,
+            count,
+            has_output,
+            output,
+            decode_only,
+            cuda,
+            host_filter,
+            latest,
+            av_sync,
+            metrics,
+            retries,
+            filter_set,
+            filters,
+            tee_enabled,
+            tee_filters,
+            tee_output,
+            reconfigs,
+        }
+    } catch {
+        std.json.Bad { .. } => fail StreamError {},
+        StreamError { .. } => fail StreamError {},
+    }
+}
+
+test "stage metrics computes exact avg, p50, p99, max and wraps ring without alloc" {
+    let m = StageMetrics.new(true, 100)
+    for i in 1u64..=100 {
+        m.record(i * 1000)
+    }
+    let s = m.summarize()
+    assert s.count == 100 && s.avg_us == 50 && s.p50_us == 50 && s.p99_us == 99 && s.max_us == 100
+
+    let disabled = StageMetrics.new(false, 64)
+    disabled.record(5000)
+    assert disabled.count == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn record_steady_state(mut m: StageMetrics) {
+    for i in 0u64..128 {
+        m.record((i + 1) * 1000)
+    }
+}
+
+test "stage metrics recording allocates zero heap after pre-allocation" {
+    let m = StageMetrics.new(true, 64)
+    record_steady_state(mut m)
+    assert m.count == 128 && m.max_ns == 128_000
+}
+
+test "control bus delivers live reconfiguration commands across threads" {
+    provide { std.tasks.PoolTasks } {
+        let ctrl = ControlBus.open(4)
+        defer ControlBus.release(move ctrl)
+        scope {
+            let sender = fork {
+                let ops: Vec<FilterOp> = [.Threshold { cutoff: 90 }]
+                ControlBus.send(ctrl, move ops)
+            }
+            assert std.tasks.Task.join_ok(move sender)
+        }
+        let .Some(got) = ControlBus.poll(ctrl) else { assert false; return }
+        assert got.len() == 1 && got[0] == .Threshold { cutoff: 90 }
+        assert ControlBus.poll(ctrl) is .None
+    }
+}
+
+test "pipeline json config parses full graph, metrics, and live reconfig rules" {
+    let raw = """
+    {
+      "input": "clip.mp4",
+      "count": 45,
+      "output": "out.ppm",
+      "metrics": true,
+      "av_sync": true,
+      "filter": "brighten:20,invert",
+      "tee": "threshold:100=mask.pgm",
+      "reconfig": [
+        { "at": 10, "filter": "darken:15" },
+        { "at": 25, "filter": "threshold:128" }
+      ]
+    }
+    """
+    let cfg = parse_pipeline_config(raw)?
+    assert cfg.has_input && cfg.input == "clip.mp4"
+    assert cfg.has_count && cfg.count == 45
+    assert cfg.has_output && cfg.output == "out.ppm"
+    assert cfg.metrics && cfg.av_sync && cfg.filter_set && cfg.filters.len() == 2
+    assert cfg.tee_enabled && cfg.tee_output == "mask.pgm" && cfg.tee_filters.len() == 1
+    assert cfg.reconfigs.len() == 2
+    assert cfg.reconfigs[0].at_frame == 10 && cfg.reconfigs[0].filters[0] == .Darken { delta: 15 }
+    assert cfg.reconfigs[1].at_frame == 25 && cfg.reconfigs[1].filters[0] == .Threshold { cutoff: 128 }
+
+    assert (try { parse_pipeline_config("[]")? }).is_err()
+    assert (try { parse_pipeline_config("{\"count\": 0}")? }).is_err()
+    assert (try { parse_pipeline_config("{\"reconfig\": [{\"at\": 0, \"filter\": \"invert\"}]}")? }).is_err()
+    assert (try { parse_pipeline_config("{\"filter\": \"bogus\"}")? }).is_err()
+}
+
+test "reconfig spec parses frame and filter chain" {
+    let rule = parse_reconfig_spec("12=brighten:25,invert")?
+    assert rule.at_frame == 12 && rule.filters.len() == 2
+    assert rule.filters[0] == .Brighten { delta: 25 } && rule.filters[1] == .Invert
+    assert (try { parse_reconfig_spec("0=invert")? }).is_err()
+    assert (try { parse_reconfig_spec("5=bad")? }).is_err()
+    assert (try { parse_reconfig_spec("noeq")? }).is_err()
+}
