@@ -47,6 +47,19 @@ def file_test(tmp):
     assert latest["decoded"] == latest["frames"] + latest["dropped"] == 30
     assert output.read_bytes() == b"P5\n322 182\n255\n" + ref[-size:]
 
+    # Specialized Blood SIMD kernels and multi-stage filter chains.
+    raw_y = bytes(255 - b for b in ref[(7 - 1) * size:7 * size])
+    header = b"P5\n322 182\n255\n"
+    for spec, expected in (
+        ("brighten:40", bytes(min(255, b + 40) for b in raw_y)),
+        ("darken:40", bytes(max(0, b - 40) for b in raw_y)),
+        ("threshold:128", bytes(255 if b >= 128 else 0 for b in raw_y)),
+        ("brighten:40,invert", bytes(255 - min(255, b + 40) for b in raw_y)),
+    ):
+        stats = run(clip, 7, output, flags=["--filter", spec])
+        assert stats["frames"] == 7
+        assert output.read_bytes() == header + expected
+
     # Packed RGB exercises the swscale fallback.
     rgb = tmp / "rgb.bmp"
     sp.run(FFMPEG + ["-f", "lavfi", "-i", "color=white:s=64x48",
@@ -77,7 +90,9 @@ def file_test(tmp):
                  ["--decode-only"], ["--decode-only", clip, "1", output],
                  ["--reconnect", "0", clip], ["--reconnect", "1", clip],
                  ["--reconnect", "101", clip], ["--unknown", clip], ["--host-filter", clip],
-                 ["--cuda", "--host-filter", "--decode-only", clip]):
+                 ["--cuda", "--host-filter", "--decode-only", clip],
+                 ["--filter"], ["--filter", "bogus", clip], ["--filter", "brighten:256", clip],
+                 ["--filter", "invert", "--decode-only", clip]):
         result = sp.run(["./veins", *args], capture_output=True, timeout=5)
         assert result.returncode == 1 and b"trap" not in result.stderr, result
 
@@ -228,6 +243,13 @@ def cuda(tmp):
         assert stats["gpu_frames"] == stats["frames"] and stats["downloads"] == 1
         assert stats["decoded"] == min(30, limit)
         assert gpu.read_bytes() == cpu.read_bytes()
+
+    # Non-invert specialized Blood SIMD kernels run cleanly with --cuda decode.
+    run(padded, 7, cpu, flags=["--filter", "threshold:128"])
+    stats = run(padded, 7, gpu, flags=["--cuda", "--filter", "threshold:128"])
+    assert stats["frames"] == 7 and stats["gpu_frames"] == 0 and stats["downloads"] == 7
+    assert gpu.read_bytes() == cpu.read_bytes()
+
     hidden = sp.run(["./veins", "--cuda", clip, "1"], capture_output=True, timeout=10,
                     env={**os.environ, "CUDA_VISIBLE_DEVICES": "-1"})
     assert hidden.returncode == 1 and b"CUDA" in hidden.stderr, hidden

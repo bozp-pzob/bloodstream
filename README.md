@@ -17,6 +17,7 @@ Tests use Python 3 and an FFmpeg build with libx264.
 ```sh
 make build
 ./veins sample.mp4 30 last.pgm
+./veins --filter brighten:40,invert sample.mp4 30 chain.pgm
 ./veins rtsp://127.0.0.1:8554/stream 150 preview.pgm
 ./veins --decode-only rtsp://127.0.0.1:8554/stream 150
 ./veins --latest --reconnect 6 rtsp://127.0.0.1:8554/stream 900 live.pgm
@@ -26,6 +27,13 @@ make build
 Run `./veins [OPTIONS] INPUT [COUNT [OUTPUT.pgm]]`. The default limit is 30
 decoded frames. Choose a separate destination because an existing output is
 overwritten. Use trusted inputs and avoid credentials in command-line arguments.
+
+- `--filter SPEC` selects one or more comma-separated Blood SIMD kernels:
+  `invert` (default), `brighten[:N]` (0–255, default 32), `darken[:N]`
+  (0–255, default 32), and `threshold[:N]` (0–255, default 128). The first
+  stage runs directly on the borrowed decoder plane; subsequent stages chain
+  through `transform_frame` and recycle `Video<Gray8>` buffers from
+  `FramePool<Gray8>`. Cannot be combined with `--decode-only`.
 
 - `--cuda` requests NVIDIA hardware decoding via FFmpeg. It requires an
   FFmpeg build with CUDA support, a working NVIDIA driver and a compatible
@@ -173,9 +181,14 @@ Phases:
    compile-time `Gray8`-only `encode_pgm`; and linear `Slot<F>` tokens moved
    over bounded `SlotEdge` channels so zero-copy decoder AVFrame ownership is
    checked statically without magic sentinels or refcounts.
-2. **Kernel specialization** — SIMD pixel transforms in Blood itself,
-   monomorphized per format via `Supports<T>`, replacing the C filter;
-   the C layer stays only for demux/decode and CUDA upload/download.
+2. **Kernel specialization** — landed in `kernel.blood` and wired into
+   `main.blood`: monomorphized `u8x32` Blood SIMD kernels (`Invert`,
+   `Brighten`, `Darken`, `Threshold`) specialized per pixel format via
+   `Supports<F>` on `Spec<K, F>` (`Gray8`, `NV12` luma+chroma, `RGBA`
+   alpha-preserving), plus zero-allocation steady-state `transform_frame`
+   chaining (verified with `@budget(max_heap_allocs: 0)`) and `--filter`
+   CLI chaining. The C layer stays strictly for demux/decode and optional
+   CUDA device execution.
 3. **Conversion and graphs** — the swscale `convert` stage inserted by
    the builder, and the typed DAG builder covering fan-out and A/V sync.
 4. **Scheduling** — per-stage latency metrics, live reconfiguration,

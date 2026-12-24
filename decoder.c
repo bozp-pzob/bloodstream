@@ -209,10 +209,10 @@ int32_t veins_snapshot(Decoder *d, uint8_t *dst, size_t size) {
     return cuda_filter_snapshot(d->filter, dst, size);
 }
 
-typedef void (*Filter)(const uint8_t *, size_t, uint64_t, uint64_t, uint8_t *, size_t);
+typedef void (*Filter)(const uint8_t *, size_t, uint64_t, uint64_t, uint64_t, uint64_t, uint8_t *, size_t);
 
 // The callback borrows the plane only while this slot belongs to the consumer.
-int32_t veins_render(Decoder *d, uint32_t slot, Filter filter, uint8_t *dst, size_t length) {
+int32_t veins_render(Decoder *d, uint32_t slot, Filter filter, uint64_t param, uint8_t *dst, size_t length) {
     if (slot >= 3 || length != (size_t)d->width * d->height)
         return report("invalid render target", AVERROR(EINVAL));
     AVFrame *source = d->frames[slot];
@@ -232,11 +232,11 @@ int32_t veins_render(Decoder *d, uint32_t slot, Filter filter, uint8_t *dst, siz
     ptrdiff_t stride = f->linesize[0];
     if (stride < 0) {
         for (int y = 0; y < f->height; ++y)
-            filter(f->data[0] + y * stride, f->width, f->width, f->width,
+            filter(f->data[0] + y * stride, f->width, f->width, 1, f->width, param,
                    dst + (size_t)y * f->width, f->width);
     } else {
         size_t span = (size_t)(f->height - 1) * stride + f->width;
-        filter(f->data[0], span, f->width, stride, dst, length);
+        filter(f->data[0], span, f->width, f->height, stride, param, dst, length);
     }
     return 0;
 }

@@ -1,0 +1,581 @@
+namespace veins
+
+/// Pairs a kernel `K` with a target pixel format `F` so each `(K, F)` pair
+/// resolves to a distinct compile-time `Supports<F>` specialization.
+@derive(Copy, Eq)
+pub struct Spec<K, F> {
+    pub kernel: K
+    pub fmt: F
+}
+
+pub fn Spec.new<K: Copy, F: Copy>(kernel: K, fmt: F) -> Spec<K, F> {
+    Spec<K, F> { kernel, fmt }
+}
+
+/// Compile-time capability trait: `Self` (a `Spec<K, F>`) natively transforms
+/// pixel format `F` with a monomorphized Blood SIMD loop and zero runtime
+/// format dispatch.
+pub trait Supports<F> {
+    fn apply(
+        spec: Self,
+        src: [u8],
+        width: u64,
+        height: u64,
+        src_stride: u64,
+        mut dst: [u8],
+        dst_stride: u64,
+    )
+}
+
+/// Bitwise negative (255 - x). Preserves alpha on RGBA; inverts Y and UV on NV12.
+@derive(Copy, Eq)
+pub struct Invert {}
+
+/// Saturating brightness lift (+delta). Preserves alpha on RGBA and chroma on NV12.
+@derive(Copy, Eq)
+pub struct Brighten {
+    pub delta: u8
+}
+
+/// Saturating brightness reduction (-delta). Preserves alpha on RGBA and chroma on NV12.
+@derive(Copy, Eq)
+pub struct Darken {
+    pub delta: u8
+}
+
+/// Branchless binary threshold (255 if pixel >= cutoff else 0). Neutralizes UV on NV12.
+@derive(Copy, Eq)
+pub struct Threshold {
+    pub cutoff: u8
+}
+
+/// Applies a specialized kernel `S: Supports<F>` to a typed host frame,
+/// recycling the output buffer from `pool`. Fails to compile if `S` does not
+/// support format `F`.
+pub fn transform_frame<F: Pix, S: Supports<F>>(
+    spec: S,
+    src: Video<F>,
+    mut pool: FramePool<F>,
+) -> Video<F> {
+    let out = FramePool.take(mut pool, src.width, src.height, src.pts_us)
+    spec.apply(src.data, src.width, src.height, src.stride, mut out.data, out.stride)
+    out
+}
+
+// --- SIMD row primitives (32 bytes / loop via u8x32) ---
+
+priv fn simd_invert_bytes(src: [u8], mut dst: [u8]) {
+    assert src.len() == dst.len()
+    let white = std.simd.u8x32.splat(255)
+    let i = 0u64
+    while dst.len() - i >= 32 {
+        let block = std.simd.u8x32.load_slice(src, i)
+        std.simd.u8x32.store_slice(white ^ block, mut dst, i)
+        i += 32
+    }
+    while i < dst.len() {
+        dst[i] = 255 - src[i]
+        i += 1
+    }
+}
+
+priv fn simd_invert_rgba_bytes(src: [u8], mut dst: [u8]) {
+    assert src.len() == dst.len()
+    let mask = std.simd.u8x32.from_array([
+        255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0,
+        255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0,
+    ])
+    let i = 0u64
+    while dst.len() - i >= 32 {
+        let block = std.simd.u8x32.load_slice(src, i)
+        std.simd.u8x32.store_slice(mask ^ block, mut dst, i)
+        i += 32
+    }
+    while dst.len() - i >= 4 {
+        dst[i] = 255 - src[i]
+        dst[i + 1] = 255 - src[i + 1]
+        dst[i + 2] = 255 - src[i + 2]
+        dst[i + 3] = src[i + 3]
+        i += 4
+    }
+}
+
+priv fn simd_brighten_bytes(src: [u8], delta: u8, mut dst: [u8]) {
+    assert src.len() == dst.len()
+    let add = std.simd.u8x32.splat(delta)
+    let i = 0u64
+    while dst.len() - i >= 32 {
+        let block = std.simd.u8x32.load_slice(src, i)
+        std.simd.u8x32.store_slice(std.simd.u8x32.sat_add(block, add), mut dst, i)
+        i += 32
+    }
+    let limit = 255 - delta
+    while i < dst.len() {
+        let s = src[i]
+        dst[i] = if s > limit { 255 } else { s + delta }
+        i += 1
+    }
+}
+
+priv fn simd_brighten_rgba_bytes(src: [u8], delta: u8, mut dst: [u8]) {
+    assert src.len() == dst.len()
+    let d = delta
+    let add = std.simd.u8x32.from_array([
+        d, d, d, 0, d, d, d, 0, d, d, d, 0, d, d, d, 0,
+        d, d, d, 0, d, d, d, 0, d, d, d, 0, d, d, d, 0,
+    ])
+    let i = 0u64
+    while dst.len() - i >= 32 {
+        let block = std.simd.u8x32.load_slice(src, i)
+        std.simd.u8x32.store_slice(std.simd.u8x32.sat_add(block, add), mut dst, i)
+        i += 32
+    }
+    let limit = 255 - delta
+    while dst.len() - i >= 4 {
+        let r = src[i]
+        let g = src[i + 1]
+        let b = src[i + 2]
+        dst[i] = if r > limit { 255 } else { r + delta }
+        dst[i + 1] = if g > limit { 255 } else { g + delta }
+        dst[i + 2] = if b > limit { 255 } else { b + delta }
+        dst[i + 3] = src[i + 3]
+        i += 4
+    }
+}
+
+priv fn simd_darken_bytes(src: [u8], delta: u8, mut dst: [u8]) {
+    assert src.len() == dst.len()
+    let sub = std.simd.u8x32.splat(delta)
+    let i = 0u64
+    while dst.len() - i >= 32 {
+        let block = std.simd.u8x32.load_slice(src, i)
+        std.simd.u8x32.store_slice(std.simd.u8x32.sat_sub(block, sub), mut dst, i)
+        i += 32
+    }
+    while i < dst.len() {
+        let s = src[i]
+        dst[i] = if s < delta { 0 } else { s - delta }
+        i += 1
+    }
+}
+
+priv fn simd_darken_rgba_bytes(src: [u8], delta: u8, mut dst: [u8]) {
+    assert src.len() == dst.len()
+    let d = delta
+    let sub = std.simd.u8x32.from_array([
+        d, d, d, 0, d, d, d, 0, d, d, d, 0, d, d, d, 0,
+        d, d, d, 0, d, d, d, 0, d, d, d, 0, d, d, d, 0,
+    ])
+    let i = 0u64
+    while dst.len() - i >= 32 {
+        let block = std.simd.u8x32.load_slice(src, i)
+        std.simd.u8x32.store_slice(std.simd.u8x32.sat_sub(block, sub), mut dst, i)
+        i += 32
+    }
+    while dst.len() - i >= 4 {
+        let r = src[i]
+        let g = src[i + 1]
+        let b = src[i + 2]
+        dst[i] = if r < delta { 0 } else { r - delta }
+        dst[i + 1] = if g < delta { 0 } else { g - delta }
+        dst[i + 2] = if b < delta { 0 } else { b - delta }
+        dst[i + 3] = src[i + 3]
+        i += 4
+    }
+}
+
+priv fn simd_threshold_bytes(src: [u8], cutoff: u8, mut dst: [u8]) {
+    assert src.len() == dst.len()
+    let white = std.simd.u8x32.splat(255)
+    let zero = std.simd.u8x32.splat(0)
+    let i = 0u64
+    while dst.len() - i >= 32 {
+        let block = std.simd.u8x32.load_slice(src, i)
+        let mask = std.simd.u8x32.in_range(block, cutoff, 255)
+        std.simd.u8x32.store_slice(std.simd.u8x32.select(mask, white, zero), mut dst, i)
+        i += 32
+    }
+    while i < dst.len() {
+        dst[i] = if src[i] >= cutoff { 255 } else { 0 }
+        i += 1
+    }
+}
+
+priv fn copy_bytes(src: [u8], mut dst: [u8]) {
+    assert src.len() == dst.len()
+    let i = 0u64
+    while dst.len() - i >= 32 {
+        let block = std.simd.u8x32.load_slice(src, i)
+        std.simd.u8x32.store_slice(block, mut dst, i)
+        i += 32
+    }
+    while i < dst.len() {
+        dst[i] = src[i]
+        i += 1
+    }
+}
+
+priv fn fill_bytes(value: u8, mut dst: [u8]) {
+    let vec = std.simd.u8x32.splat(value)
+    let i = 0u64
+    while dst.len() - i >= 32 {
+        std.simd.u8x32.store_slice(vec, mut dst, i)
+        i += 32
+    }
+    while i < dst.len() {
+        dst[i] = value
+        i += 1
+    }
+}
+
+// --- Plane-level strided helpers ---
+
+priv fn apply_invert_plane(src: [u8], row_bytes: u64, rows: u64, src_stride: u64, mut dst: [u8], dst_stride: u64) {
+    if src_stride == row_bytes && dst_stride == row_bytes {
+        let total = row_bytes * rows
+        simd_invert_bytes(src[0..total], mut dst[0..total])
+        return
+    }
+    let s_off = 0u64
+    let d_off = 0u64
+    for _ in 0u64..rows {
+        simd_invert_bytes(src[s_off..s_off + row_bytes], mut dst[d_off..d_off + row_bytes])
+        s_off += src_stride
+        d_off += dst_stride
+    }
+}
+
+priv fn apply_brighten_plane(src: [u8], delta: u8, row_bytes: u64, rows: u64, src_stride: u64, mut dst: [u8], dst_stride: u64) {
+    if src_stride == row_bytes && dst_stride == row_bytes {
+        let total = row_bytes * rows
+        simd_brighten_bytes(src[0..total], delta, mut dst[0..total])
+        return
+    }
+    let s_off = 0u64
+    let d_off = 0u64
+    for _ in 0u64..rows {
+        simd_brighten_bytes(src[s_off..s_off + row_bytes], delta, mut dst[d_off..d_off + row_bytes])
+        s_off += src_stride
+        d_off += dst_stride
+    }
+}
+
+priv fn apply_darken_plane(src: [u8], delta: u8, row_bytes: u64, rows: u64, src_stride: u64, mut dst: [u8], dst_stride: u64) {
+    if src_stride == row_bytes && dst_stride == row_bytes {
+        let total = row_bytes * rows
+        simd_darken_bytes(src[0..total], delta, mut dst[0..total])
+        return
+    }
+    let s_off = 0u64
+    let d_off = 0u64
+    for _ in 0u64..rows {
+        simd_darken_bytes(src[s_off..s_off + row_bytes], delta, mut dst[d_off..d_off + row_bytes])
+        s_off += src_stride
+        d_off += dst_stride
+    }
+}
+
+priv fn apply_threshold_plane(src: [u8], cutoff: u8, row_bytes: u64, rows: u64, src_stride: u64, mut dst: [u8], dst_stride: u64) {
+    if src_stride == row_bytes && dst_stride == row_bytes {
+        let total = row_bytes * rows
+        simd_threshold_bytes(src[0..total], cutoff, mut dst[0..total])
+        return
+    }
+    let s_off = 0u64
+    let d_off = 0u64
+    for _ in 0u64..rows {
+        simd_threshold_bytes(src[s_off..s_off + row_bytes], cutoff, mut dst[d_off..d_off + row_bytes])
+        s_off += src_stride
+        d_off += dst_stride
+    }
+}
+
+priv fn copy_plane(src: [u8], row_bytes: u64, rows: u64, src_stride: u64, mut dst: [u8], dst_stride: u64) {
+    if src_stride == row_bytes && dst_stride == row_bytes {
+        let total = row_bytes * rows
+        copy_bytes(src[0..total], mut dst[0..total])
+        return
+    }
+    let s_off = 0u64
+    let d_off = 0u64
+    for _ in 0u64..rows {
+        copy_bytes(src[s_off..s_off + row_bytes], mut dst[d_off..d_off + row_bytes])
+        s_off += src_stride
+        d_off += dst_stride
+    }
+}
+
+priv fn fill_plane(value: u8, row_bytes: u64, rows: u64, mut dst: [u8], dst_stride: u64) {
+    if dst_stride == row_bytes {
+        fill_bytes(value, mut dst[0..row_bytes * rows])
+        return
+    }
+    let d_off = 0u64
+    for _ in 0u64..rows {
+        fill_bytes(value, mut dst[d_off..d_off + row_bytes])
+        d_off += dst_stride
+    }
+}
+
+// --- Format specializations ---
+
+impl Supports<Gray8> for Spec<Invert, Gray8> {
+    fn apply(spec: Spec<Invert, Gray8>, src: [u8], width: u64, height: u64, src_stride: u64, mut dst: [u8], dst_stride: u64) {
+        let _ = spec
+        apply_invert_plane(src, width, height, src_stride, mut dst, dst_stride)
+    }
+}
+
+impl Supports<Gray8> for Spec<Brighten, Gray8> {
+    fn apply(spec: Spec<Brighten, Gray8>, src: [u8], width: u64, height: u64, src_stride: u64, mut dst: [u8], dst_stride: u64) {
+        apply_brighten_plane(src, spec.kernel.delta, width, height, src_stride, mut dst, dst_stride)
+    }
+}
+
+impl Supports<Gray8> for Spec<Darken, Gray8> {
+    fn apply(spec: Spec<Darken, Gray8>, src: [u8], width: u64, height: u64, src_stride: u64, mut dst: [u8], dst_stride: u64) {
+        apply_darken_plane(src, spec.kernel.delta, width, height, src_stride, mut dst, dst_stride)
+    }
+}
+
+impl Supports<Gray8> for Spec<Threshold, Gray8> {
+    fn apply(spec: Spec<Threshold, Gray8>, src: [u8], width: u64, height: u64, src_stride: u64, mut dst: [u8], dst_stride: u64) {
+        apply_threshold_plane(src, spec.kernel.cutoff, width, height, src_stride, mut dst, dst_stride)
+    }
+}
+
+impl Supports<NV12> for Spec<Invert, NV12> {
+    fn apply(spec: Spec<Invert, NV12>, src: [u8], width: u64, height: u64, src_stride: u64, mut dst: [u8], dst_stride: u64) {
+        let _ = spec
+        let y_src_end = src_stride * height
+        let y_dst_end = dst_stride * height
+        apply_invert_plane(src[0..y_src_end], width, height, src_stride, mut dst[0..y_dst_end], dst_stride)
+        let uv_rows = (height + 1) / 2
+        let uv_bytes = ((width + 1) / 2) * 2
+        let uv_src_stride = if src_stride < uv_bytes { uv_bytes } else { src_stride }
+        let uv_dst_stride = if dst_stride < uv_bytes { uv_bytes } else { dst_stride }
+        apply_invert_plane(src[y_src_end..], uv_bytes, uv_rows, uv_src_stride, mut dst[y_dst_end..], uv_dst_stride)
+    }
+}
+
+impl Supports<NV12> for Spec<Brighten, NV12> {
+    fn apply(spec: Spec<Brighten, NV12>, src: [u8], width: u64, height: u64, src_stride: u64, mut dst: [u8], dst_stride: u64) {
+        let y_src_end = src_stride * height
+        let y_dst_end = dst_stride * height
+        apply_brighten_plane(src[0..y_src_end], spec.kernel.delta, width, height, src_stride, mut dst[0..y_dst_end], dst_stride)
+        let uv_rows = (height + 1) / 2
+        let uv_bytes = ((width + 1) / 2) * 2
+        let uv_src_stride = if src_stride < uv_bytes { uv_bytes } else { src_stride }
+        let uv_dst_stride = if dst_stride < uv_bytes { uv_bytes } else { dst_stride }
+        copy_plane(src[y_src_end..], uv_bytes, uv_rows, uv_src_stride, mut dst[y_dst_end..], uv_dst_stride)
+    }
+}
+
+impl Supports<NV12> for Spec<Darken, NV12> {
+    fn apply(spec: Spec<Darken, NV12>, src: [u8], width: u64, height: u64, src_stride: u64, mut dst: [u8], dst_stride: u64) {
+        let y_src_end = src_stride * height
+        let y_dst_end = dst_stride * height
+        apply_darken_plane(src[0..y_src_end], spec.kernel.delta, width, height, src_stride, mut dst[0..y_dst_end], dst_stride)
+        let uv_rows = (height + 1) / 2
+        let uv_bytes = ((width + 1) / 2) * 2
+        let uv_src_stride = if src_stride < uv_bytes { uv_bytes } else { src_stride }
+        let uv_dst_stride = if dst_stride < uv_bytes { uv_bytes } else { dst_stride }
+        copy_plane(src[y_src_end..], uv_bytes, uv_rows, uv_src_stride, mut dst[y_dst_end..], uv_dst_stride)
+    }
+}
+
+impl Supports<NV12> for Spec<Threshold, NV12> {
+    fn apply(spec: Spec<Threshold, NV12>, src: [u8], width: u64, height: u64, src_stride: u64, mut dst: [u8], dst_stride: u64) {
+        let y_src_end = src_stride * height
+        let y_dst_end = dst_stride * height
+        apply_threshold_plane(src[0..y_src_end], spec.kernel.cutoff, width, height, src_stride, mut dst[0..y_dst_end], dst_stride)
+        let uv_rows = (height + 1) / 2
+        let uv_bytes = ((width + 1) / 2) * 2
+        let uv_dst_stride = if dst_stride < uv_bytes { uv_bytes } else { dst_stride }
+        fill_plane(128, uv_bytes, uv_rows, mut dst[y_dst_end..], uv_dst_stride)
+    }
+}
+
+impl Supports<RGBA> for Spec<Invert, RGBA> {
+    fn apply(spec: Spec<Invert, RGBA>, src: [u8], width: u64, height: u64, src_stride: u64, mut dst: [u8], dst_stride: u64) {
+        let _ = spec
+        let row_bytes = width * 4
+        if src_stride == row_bytes && dst_stride == row_bytes {
+            let total = row_bytes * height
+            simd_invert_rgba_bytes(src[0..total], mut dst[0..total])
+            return
+        }
+        let s_off = 0u64
+        let d_off = 0u64
+        for _ in 0u64..height {
+            simd_invert_rgba_bytes(src[s_off..s_off + row_bytes], mut dst[d_off..d_off + row_bytes])
+            s_off += src_stride
+            d_off += dst_stride
+        }
+    }
+}
+
+impl Supports<RGBA> for Spec<Brighten, RGBA> {
+    fn apply(spec: Spec<Brighten, RGBA>, src: [u8], width: u64, height: u64, src_stride: u64, mut dst: [u8], dst_stride: u64) {
+        let row_bytes = width * 4
+        if src_stride == row_bytes && dst_stride == row_bytes {
+            let total = row_bytes * height
+            simd_brighten_rgba_bytes(src[0..total], spec.kernel.delta, mut dst[0..total])
+            return
+        }
+        let s_off = 0u64
+        let d_off = 0u64
+        for _ in 0u64..height {
+            simd_brighten_rgba_bytes(src[s_off..s_off + row_bytes], spec.kernel.delta, mut dst[d_off..d_off + row_bytes])
+            s_off += src_stride
+            d_off += dst_stride
+        }
+    }
+}
+
+impl Supports<RGBA> for Spec<Darken, RGBA> {
+    fn apply(spec: Spec<Darken, RGBA>, src: [u8], width: u64, height: u64, src_stride: u64, mut dst: [u8], dst_stride: u64) {
+        let row_bytes = width * 4
+        if src_stride == row_bytes && dst_stride == row_bytes {
+            let total = row_bytes * height
+            simd_darken_rgba_bytes(src[0..total], spec.kernel.delta, mut dst[0..total])
+            return
+        }
+        let s_off = 0u64
+        let d_off = 0u64
+        for _ in 0u64..height {
+            simd_darken_rgba_bytes(src[s_off..s_off + row_bytes], spec.kernel.delta, mut dst[d_off..d_off + row_bytes])
+            s_off += src_stride
+            d_off += dst_stride
+        }
+    }
+}
+
+// --- Zero-copy C-ABI callback bridges for borrowed decoder luma planes ---
+
+@c_fn("veins_invert")
+pub fn veins_invert(src: [u8], width: u64, height: u64, stride: u64, param: u64, mut dst: [u8]) {
+    let _ = param
+    Spec.new(Invert {}, Gray8 {}).apply(src, width, height, stride, mut dst, width)
+}
+
+@c_fn("veins_brighten")
+pub fn veins_brighten(src: [u8], width: u64, height: u64, stride: u64, param: u64, mut dst: [u8]) {
+    Spec.new(Brighten { delta: param.to_u8() }, Gray8 {}).apply(src, width, height, stride, mut dst, width)
+}
+
+@c_fn("veins_darken")
+pub fn veins_darken(src: [u8], width: u64, height: u64, stride: u64, param: u64, mut dst: [u8]) {
+    Spec.new(Darken { delta: param.to_u8() }, Gray8 {}).apply(src, width, height, stride, mut dst, width)
+}
+
+@c_fn("veins_threshold")
+pub fn veins_threshold(src: [u8], width: u64, height: u64, stride: u64, param: u64, mut dst: [u8]) {
+    Spec.new(Threshold { cutoff: param.to_u8() }, Gray8 {}).apply(src, width, height, stride, mut dst, width)
+}
+
+// --- Tests ---
+
+test "gray8 invert covers SIMD blocks, scalar tails, and padded strides" {
+    for n in [0u64, 1, 31, 32, 33, 65] {
+        let data = [16u8; 66]
+        let dst = [0u8; 66]
+        Spec.new(Invert {}, Gray8 {}).apply(data[0..n], n, 1, n, mut dst[0..n], n)
+        for i in 0u64..66 {
+            assert dst[i] == if i < n { 239u8 } else { 0u8 }
+        }
+    }
+    let src = [0u8, 255, 80, 99, 3, 4, 5]
+    let dst = [0u8; 6]
+    Spec.new(Invert {}, Gray8 {}).apply(src, 3, 2, 4, mut dst, 3)
+    assert dst == [255u8, 0, 175, 252, 251, 250]
+}
+
+test "gray8 brighten, darken, and threshold saturate cleanly across SIMD and tails" {
+    let src = [0u8; 37]
+    for i in 0u64..37 { src[i] = (i * 7).to_u8() }
+    let bright = [0u8; 37]
+    let dark = [0u8; 37]
+    let thresh = [0u8; 37]
+    Spec.new(Brighten { delta: 40 }, Gray8 {}).apply(src, 37, 1, 37, mut bright, 37)
+    Spec.new(Darken { delta: 40 }, Gray8 {}).apply(src, 37, 1, 37, mut dark, 37)
+    Spec.new(Threshold { cutoff: 120 }, Gray8 {}).apply(src, 37, 1, 37, mut thresh, 37)
+    for i in 0u64..37 {
+        let v = i * 7
+        assert bright[i] == (if v + 40 > 255 { 255 } else { v + 40 }).to_u8()
+        assert dark[i] == (if v < 40 { 0 } else { v - 40 }).to_u8()
+        assert thresh[i] == if v >= 120 { 255u8 } else { 0u8 }
+    }
+}
+
+test "rgba kernels preserve alpha across SIMD blocks and scalar tails" {
+    let pool = FramePool.new(RGBA {})
+    let frame = FramePool.take(mut pool, 11, 1, 5)
+    for px in 0u64..11 {
+        let base = px * 4
+        frame.data[base] = (px * 20).to_u8()
+        frame.data[base + 1] = (px * 10).to_u8()
+        frame.data[base + 2] = 240u8
+        frame.data[base + 3] = (100 + px).to_u8()
+    }
+    let inv = transform_frame(Spec.new(Invert {}, RGBA {}), frame, mut pool)
+    let lit = transform_frame(Spec.new(Brighten { delta: 30 }, RGBA {}), frame, mut pool)
+    let dim = transform_frame(Spec.new(Darken { delta: 30 }, RGBA {}), frame, mut pool)
+    for px in 0u64..11 {
+        let base = px * 4
+        let r = px * 20
+        let g = px * 10
+        let a = (100 + px).to_u8()
+        assert inv.data[base] == (255 - r).to_u8() && inv.data[base + 1] == (255 - g).to_u8()
+        assert inv.data[base + 2] == 15u8 && inv.data[base + 3] == a
+        assert lit.data[base] == (if r + 30 > 255 { 255 } else { r + 30 }).to_u8()
+        assert lit.data[base + 2] == 255u8 && lit.data[base + 3] == a
+        assert dim.data[base] == (if r < 30 { 0 } else { r - 30 }).to_u8()
+        assert dim.data[base + 2] == 210u8 && dim.data[base + 3] == a
+    }
+}
+
+test "nv12 kernels handle luma and chroma planes accurately" {
+    let pool = FramePool.new(NV12 {})
+    let frame = FramePool.take(mut pool, 8, 4, 99)
+    // Y plane: 32 bytes (0..32), UV plane: 16 bytes (32..48)
+    for i in 0u64..32 { frame.data[i] = (i * 8).to_u8() }
+    for i in 32u64..48 { frame.data[i] = 200u8 }
+
+    let lit = transform_frame(Spec.new(Brighten { delta: 20 }, NV12 {}), frame, mut pool)
+    assert lit.data[0] == 20u8 && lit.data[31] == 255u8
+    // UV chroma must stay untouched by Brighten.
+    for i in 32u64..48 { assert lit.data[i] == 200u8 }
+
+    let bin = transform_frame(Spec.new(Threshold { cutoff: 128 }, NV12 {}), frame, mut pool)
+    assert bin.data[0] == 0u8 && bin.data[16] == 255u8
+    // UV chroma must be neutralized to 128 by Threshold.
+    for i in 32u64..48 { assert bin.data[i] == 128u8 }
+
+    let inv = transform_frame(Spec.new(Invert {}, NV12 {}), frame, mut pool)
+    assert inv.data[0] == 255u8 && inv.data[32] == 55u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_pooled_chain(mut pool: FramePool<Gray8>, src: Video<Gray8>) -> Video<Gray8> {
+    let mid = transform_frame(Spec.new(Brighten { delta: 10 }, Gray8 {}), src, mut pool)
+    let out = transform_frame(Spec.new(Invert {}, Gray8 {}), mid, mut pool)
+    FramePool.give(mut pool, move mid)
+    out
+}
+
+test "pooled multi-stage transform_frame allocates zero heap in steady state" {
+    let pool = FramePool.new(Gray8 {})
+    // Allocate src plus two pooled buffers so steady-state 2-stage chaining does zero allocs.
+    let src = FramePool.take(mut pool, 64, 4, 7)
+    let w1 = FramePool.take(mut pool, 64, 4, 0)
+    let w2 = FramePool.take(mut pool, 64, 4, 0)
+    FramePool.give(mut pool, move w1)
+    FramePool.give(mut pool, move w2)
+    for i in 0u64..256 { src.data[i] = 100u8 }
+    let out = run_pooled_chain(mut pool, src)
+    assert out.pts_us == 7 && out.data[0] == 145u8 && out.data[255] == 145u8
+    FramePool.give(mut pool, move out)
+    FramePool.give(mut pool, move src)
+    assert pool_available(pool) == 3
+}
