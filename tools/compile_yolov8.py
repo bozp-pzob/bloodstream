@@ -37,6 +37,7 @@ MAGIC_F16 = b"VNY80003"
 MAGIC_TURBO = b"VNY80004"
 MAGIC_VPMADD = b"VNY80005"
 MAGIC_TURBO_RGB = b"VNY80006"
+MAGIC_VPMADD_RGB = b"VNY80007"
 
 # Detect head box branch 3x3 layers evaluated sparsely on surviving anchors.
 SPARSE_BOX_LAYERS = {45, 46, 51, 52, 57, 58}
@@ -474,14 +475,19 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Compile stock YOLOv8n ONNX into pure-Blood .veinsy")
     ap.add_argument("src", nargs="?", default=".deps/models/yolov8n.onnx")
     ap.add_argument("dst", nargs="?", default=".deps/models/yolov8n.veinsy")
-    ap.add_argument("--dtype", choices=["fp32", "w8", "f16", "turbo", "vpmadd", "turbo-rgb"], default="fp32")
+    ap.add_argument(
+        "--dtype",
+        choices=["fp32", "w8", "f16", "turbo", "vpmadd", "turbo-rgb", "vpmadd-rgb"],
+        default="fp32",
+    )
     args = ap.parse_args()
 
     src = Path(args.src)
     dst = Path(args.dst)
     tensors = load_initializers(src)
 
-    if args.dtype == "vpmadd":
+    if args.dtype in ("vpmadd", "vpmadd-rgb"):
+        is_rgb = args.dtype == "vpmadd-rgb"
         all_f32: list[float] = []
         all_i16: list[int] = []
         all_neg_s: list[float] = []
@@ -520,7 +526,10 @@ def main() -> None:
                 w_offsets.append(len(all_f32))
                 s_offsets.append(0)
                 if idx == 0:
-                    all_f32.extend(pack_conv0_gray8(w_vals))
+                    if is_rgb:
+                        all_f32.extend(pack_conv_nhwc(w_vals, oc, ic, 3))
+                    else:
+                        all_f32.extend(pack_conv0_gray8(w_vals))
                 elif idx in SPARSE_BOX_LAYERS:
                     all_f32.extend(pack_conv_nhwc(w_vals, oc, ic, 3))
                 elif k == 3 and stride == 1:
@@ -532,7 +541,7 @@ def main() -> None:
             b_offsets.append(len(all_f32))
             all_f32.extend(b_vals)
 
-        header = bytearray(MAGIC_VPMADD)
+        header = bytearray(MAGIC_VPMADD_RGB if is_rgb else MAGIC_VPMADD)
         header += struct.pack("<IIII", len(LAYERS), len(all_f32), len(all_i16), len(all_neg_s))
         for kd, wo, so, bo in zip(kinds, w_offsets, s_offsets, b_offsets):
             header += struct.pack("<IIII", kd, wo, so, bo)
@@ -541,7 +550,8 @@ def main() -> None:
         s_bytes = struct.pack(f"<{len(all_neg_s)}f", *all_neg_s)
         total_b = len(header) + len(f32_bytes) + len(i16_bytes) + len(s_bytes)
         dst.write_bytes(bytes(header) + f32_bytes + i16_bytes + s_bytes)
-        print(f"packed {len(LAYERS)} YOLOv8n layers [vpmadd] (41 vpmaddwd: 18 Wino4 + 19 1x1 + 4 s=2, 22 FP32), "
+        stem_desc = "RGB24-3ch-stem" if is_rgb else "Gray8-stem"
+        print(f"packed {len(LAYERS)} YOLOv8n layers [{args.dtype}] ({stem_desc} + 41 vpmaddwd: 18 Wino4 + 19 1x1 + 4 s=2, 22 FP32), "
               f"{len(all_f32)} f32 + {len(all_i16)} i16 + {len(all_neg_s)} neg_scales -> {dst} ({total_b:,} bytes)")
         return
 

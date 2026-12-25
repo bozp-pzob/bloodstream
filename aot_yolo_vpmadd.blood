@@ -23,7 +23,7 @@ namespace veins
 //     `concat2 + 1x1`, zero-copy separable SPPF, zero-`cls_out` L1-tiled `cv3.2`
 //     + parallel AVX2 scan, and 100% bit-exact sparse Detect Box head.
 
-/// Immutable compiled weights for Pure-Blood `vpmaddwd` YOLOv8n (`VNY80005`).
+/// Immutable compiled weights for Pure-Blood `vpmaddwd` YOLOv8n (`VNY80005` Gray8 or `VNY80007` RGB24).
 pub struct YoloVpmaddWeights {
     pub data_f32: Vec<f32>
     pub data_i16: Vec<i16>
@@ -32,9 +32,10 @@ pub struct YoloVpmaddWeights {
     pub w_off: [u64; 63]
     pub s_off: [u64; 63]
     pub b_off: [u64; 63]
+    pub is_rgb: bool = false
 }
 
-/// Parses a `VNY80005` `vpmaddwd` `.veinsy` payload from already-read bytes.
+/// Parses a `VNY80005` (Gray8) or `VNY80007` (Full-Color RGB24) `vpmaddwd` `.veinsy` payload.
 pub fn YoloVpmaddWeights.from_bytes(bytes: [u8])
     -> YoloVpmaddWeights needs { std.sys.Stdio } fails { StreamError } {
     // Header: 8 magic + 4*u32 + 63*4*u32 = 1032 bytes.
@@ -43,10 +44,12 @@ pub fn YoloVpmaddWeights.from_bytes(bytes: [u8])
         fail StreamError {}
     }
     if bytes[0] != 86u8 || bytes[1] != 78u8 || bytes[2] != 89u8 || bytes[3] != 56u8
-        || bytes[4] != 48u8 || bytes[5] != 48u8 || bytes[6] != 48u8 || bytes[7] != 53u8 {
-        std.sys.Stdio.eprintln("aot-yolo-vpmadd: invalid magic (expected VNY80005)")
+        || bytes[4] != 48u8 || bytes[5] != 48u8 || bytes[6] != 48u8
+        || (bytes[7] != 53u8 && bytes[7] != 55u8) {
+        std.sys.Stdio.eprintln("aot-yolo-vpmadd: invalid magic (expected VNY80005 or VNY80007)")
         fail StreamError {}
     }
+    let is_rgb = bytes[7] == 55u8
     let layers = std.bytes.load_u32_le(bytes, 8).to_u64()
     let num_f32 = std.bytes.load_u32_le(bytes, 12).to_u64()
     let num_i16 = std.bytes.load_u32_le(bytes, 16).to_u64()
@@ -93,7 +96,7 @@ pub fn YoloVpmaddWeights.from_bytes(bytes: [u8])
     if kinds[20] == 0u32 { repack_layer_16_to_24(mut data_f32.slice_mut(0, num_f32), w_off[20], 256, 9 * 128) }
     if kinds[35] == 0u32 { repack_layer_16_to_24(mut data_f32.slice_mut(0, num_f32), w_off[35], 64, 9 * 64) }
     if kinds[40] == 0u32 { repack_layer_16_to_24(mut data_f32.slice_mut(0, num_f32), w_off[40], 128, 9 * 128) }
-    YoloVpmaddWeights { data_f32, data_i16, neg_scales, kinds, w_off, s_off, b_off }
+    YoloVpmaddWeights { data_f32, data_i16, neg_scales, kinds, w_off, s_off, b_off, is_rgb }
 }
 
 // ============================================================================
@@ -2524,4 +2527,50 @@ test "aot_yolo_vpmadd conv3x3_s2_direct_vpmadd_par matches scalar reference" {
             }
         }
     }
+}
+
+priv fn build_min_vpmadd_blob(magic_last_byte: u8) -> Vec<u8> {
+    // 1032-byte header + 0 f32 + 0 i16 + 0 scales, all kinds=1 so repack_layer_16_to_24 is skipped.
+    let buf = Vec.with_capacity_u8(1032)
+    // "VNY8000" + magic_last_byte
+    buf.push_byte(86u8); buf.push_byte(78u8); buf.push_byte(89u8); buf.push_byte(56u8)
+    buf.push_byte(48u8); buf.push_byte(48u8); buf.push_byte(48u8); buf.push_byte(magic_last_byte)
+    // layers = 63, num_f32 = 0, num_i16 = 0, num_s = 0
+    buf.push_byte(63u8); buf.push_byte(0u8); buf.push_byte(0u8); buf.push_byte(0u8)
+    for _ in 0u64..12 { buf.push_byte(0u8) }
+    // 63 entries: kind=1, w_off=0, s_off=0, b_off=0
+    for _ in 0u64..63 {
+        buf.push_byte(1u8); buf.push_byte(0u8); buf.push_byte(0u8); buf.push_byte(0u8)
+        for _ in 0u64..12 { buf.push_byte(0u8) }
+    }
+    buf
+}
+
+test "aot_yolo_vpmadd YoloVpmaddWeights.from_bytes accepts both VNY80005 and VNY80007" {
+    let b5 = build_min_vpmadd_blob(53u8)
+    let b7 = build_min_vpmadd_blob(55u8)
+    let b_bad = build_min_vpmadd_blob(54u8)
+    let ok5 = false
+    let ok7 = false
+    let rejected_bad = false
+    provide { std.sys.Stdio.Null } {
+        try {
+            let w5 = YoloVpmaddWeights.from_bytes(b5.view_of())?
+            ok5 = !w5.is_rgb
+        } catch {
+            StreamError {} => { ok5 = false }
+        }
+        try {
+            let w7 = YoloVpmaddWeights.from_bytes(b7.view_of())?
+            ok7 = w7.is_rgb
+        } catch {
+            StreamError {} => { ok7 = false }
+        }
+        try {
+            let _ = YoloVpmaddWeights.from_bytes(b_bad.view_of())?
+        } catch {
+            StreamError {} => { rejected_bad = true }
+        }
+    }
+    assert ok5 && ok7 && rejected_bad
 }

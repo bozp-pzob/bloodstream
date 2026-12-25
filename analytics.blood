@@ -1,0 +1,1668 @@
+namespace veins
+
+// Pure-Blood Spatial Analytics Engine (`nvdsanalytics` equivalent).
+//
+// Provides real-time zone occupancy / unique-ID / dwell-frame tracking for
+// axis-aligned rectangles and general polygons (exact integer ray-casting)
+// plus directed virtual tripwire IN/OUT crossing counters (exact 2D integer
+// cross-product segment intersection with per-(track_id, line_idx) debounce).
+//
+// Both `AnalyticsEngine.update` and `AnalyticsEngine.draw_gray8` / `draw_rgba`
+// execute with ZERO steady-state heap allocations (`@budget(max_heap_allocs: 0)`).
+
+const ANALYTICS_ZONE_SEEN_CAP: u64 = 1024
+const ANALYTICS_TRACK_SLOTS: u64 = 256
+const ANALYTICS_DEFAULT_COOLDOWN: u64 = 5
+
+/// Spatial zone definition: axis-aligned rectangle or general polygon,
+/// with optional COCO class filter (`cls_filter == -1` matches any class).
+pub struct ZoneRule {
+    pub name: str
+    pub is_rect: bool
+    pub min_x: i64
+    pub min_y: i64
+    pub max_x: i64
+    pub max_y: i64
+    pub points: Vec<(i64, i64)>
+    pub cls_filter: i64
+}
+
+pub fn ZoneRule.clone_rule(r: ZoneRule) -> ZoneRule {
+    let pts = Vec.with_capacity<(i64, i64)>(r.points.len())
+    for i in 0u64..r.points.len() {
+        pts.push(r.points[i])
+    }
+    ZoneRule {
+        name: r.name.clone(),
+        is_rect: r.is_rect,
+        min_x: r.min_x,
+        min_y: r.min_y,
+        max_x: r.max_x,
+        max_y: r.max_y,
+        points: pts,
+        cls_filter: r.cls_filter,
+    }
+}
+
+/// Directed virtual tripwire `(x1, y1) -> (x2, y2)` with optional class filter
+/// (`cls_filter == -1` matches any class).
+pub struct LineRule {
+    pub name: str
+    pub x1: i64
+    pub y1: i64
+    pub x2: i64
+    pub y2: i64
+    pub cls_filter: i64
+}
+
+pub fn LineRule.clone_rule(r: LineRule) -> LineRule {
+    LineRule {
+        name: r.name.clone(),
+        x1: r.x1,
+        y1: r.y1,
+        x2: r.x2,
+        y2: r.y2,
+        cls_filter: r.cls_filter,
+    }
+}
+
+/// Live counters maintained for one `ZoneRule`.
+@derive(Copy, Eq)
+pub struct ZoneStats {
+    pub occupancy: u64
+    pub total_unique: u64
+    pub dwell_frames: u64
+}
+
+/// Live directional crossing counters maintained for one `LineRule`.
+@derive(Copy, Eq)
+pub struct LineStats {
+    pub in_count: u64
+    pub out_count: u64
+}
+
+/// Aggregated analytics counters across all zones and tripwires.
+@derive(Copy, Eq)
+pub struct AnalyticsSummary {
+    pub total_in: u64
+    pub total_out: u64
+    pub zone_hits: u64
+    pub zone_unique: u64
+    pub zone_occupancy: u64
+}
+
+@derive(Copy, Eq)
+priv struct TrackPrevSlot {
+    track_id: u64
+    prev_cx: i64
+    prev_cy: i64
+    last_frame: u64
+}
+
+/// Stateful pure-Blood spatial analytics engine with pre-allocated fixed-size
+/// per-zone unique-ID hash sets, per-track centroid history, and per-(track, line)
+/// debounce cooldown tables (zero steady-state heap allocations).
+pub struct AnalyticsEngine {
+    pub zones: Vec<ZoneRule>
+    pub lines: Vec<LineRule>
+    pub zone_stats: Vec<ZoneStats>
+    pub line_stats: Vec<LineStats>
+    pub frame_count: u64
+    pub cooldown_frames: u64
+    priv zone_seen_ids: Vec<u64>
+    priv track_slots: Vec<TrackPrevSlot>
+    priv line_cooldown: Vec<u64>
+}
+
+// ============================================================================
+// Spec Parsers (`--zone` and `--line`)
+// ============================================================================
+
+priv fn parse_i64_coord(text: str) -> i64 fails { StreamError } {
+    if text.is_empty() { fail StreamError {} }
+    if text.starts_with("-") {
+        let rest = text[1..]
+        if rest.is_empty() { fail StreamError {} }
+        let mag = std.num.parse_u64(rest) ?? 1_000_000_000u64
+        if mag >= 1_000_000_000u64 { fail StreamError {} }
+        return 0i64 - mag.to_i64()
+    }
+    let val = std.num.parse_u64(text) ?? 1_000_000_000u64
+    if val >= 1_000_000_000u64 { fail StreamError {} }
+    val.to_i64()
+}
+
+priv fn split_optional_cls_filter(rhs: str) -> (str, i64) fails { StreamError } {
+    if rhs.is_empty() { fail StreamError {} }
+    let has_colon = try {
+        let _ = rhs.find(":")?
+        true
+    } catch {
+        NotFound { .. } => false,
+    }
+    if !has_colon {
+        return (rhs.clone(), -1i64)
+    }
+    let idx = try { rhs.find(":")? } catch {
+        NotFound { .. } => fail StreamError {},
+    }
+    let coords = rhs[0..idx].clone()
+    let cls_str = rhs[idx + 1..]
+    if coords.is_empty() || cls_str.is_empty() { fail StreamError {} }
+    let cls_u = std.num.parse_u64(cls_str) ?? 100_000u64
+    if cls_u >= 100_000u64 { fail StreamError {} }
+    (coords, cls_u.to_i64())
+}
+
+/// Parses `--zone NAME=x1,y1,x2,y2[:cls]` (axis-aligned rectangle) OR
+/// `--zone NAME=x1,y1;x2,y2;x3,y3[;...][:cls]` (general polygon).
+pub fn parse_zone_spec(spec: str) -> ZoneRule fails { StreamError } {
+    let eq = try { spec.find("=")? } catch {
+        NotFound { .. } => fail StreamError {},
+    }
+    let name = spec[0..eq].clone()
+    let rhs = spec[eq + 1..].clone()
+    if name.is_empty() || name.len() > 32 || rhs.is_empty() {
+        fail StreamError {}
+    }
+    let (coords, cls_filter) = split_optional_cls_filter(rhs)?
+    let is_poly = try {
+        let _ = coords.find(";")?
+        true
+    } catch {
+        NotFound { .. } => false,
+    }
+    if is_poly {
+        let points: Vec<(i64, i64)> = []
+        let min_x = 0i64
+        let min_y = 0i64
+        let max_x = 0i64
+        let max_y = 0i64
+        for pair in coords.split(";") {
+            if pair.is_empty() { fail StreamError {} }
+            let comma = try { pair.find(",")? } catch {
+                NotFound { .. } => fail StreamError {},
+            }
+            let x_str = pair[0..comma]
+            let y_str = pair[comma + 1..]
+            // Reject extra commas inside a vertex pair.
+            let extra = try {
+                let _ = y_str.find(",")?
+                true
+            } catch {
+                NotFound { .. } => false,
+            }
+            if extra { fail StreamError {} }
+            let px = parse_i64_coord(x_str)?
+            let py = parse_i64_coord(y_str)?
+            if points.is_empty() {
+                min_x = px
+                max_x = px
+                min_y = py
+                max_y = py
+            } else {
+                if px < min_x { min_x = px }
+                if px > max_x { max_x = px }
+                if py < min_y { min_y = py }
+                if py > max_y { max_y = py }
+            }
+            points.push((px, py))
+        }
+        if points.len() < 3 { fail StreamError {} }
+        if max_x <= min_x && max_y <= min_y { fail StreamError {} }
+        return ZoneRule {
+            name,
+            is_rect: false,
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+            points,
+            cls_filter,
+        }
+    }
+
+    let vals: Vec<i64> = []
+    for part in coords.split(",") {
+        vals.push(parse_i64_coord(part)?)
+    }
+    if vals.len() != 4 { fail StreamError {} }
+    let x1 = vals[0]
+    let y1 = vals[1]
+    let x2 = vals[2]
+    let y2 = vals[3]
+    if x2 <= x1 || y2 <= y1 { fail StreamError {} }
+    let points: Vec<(i64, i64)> = [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
+    ZoneRule {
+        name,
+        is_rect: true,
+        min_x: x1,
+        min_y: y1,
+        max_x: x2,
+        max_y: y2,
+        points,
+        cls_filter,
+    }
+}
+
+/// Parses `--line NAME=x1,y1,x2,y2[:cls]` (directed tripwire segment).
+pub fn parse_line_spec(spec: str) -> LineRule fails { StreamError } {
+    let eq = try { spec.find("=")? } catch {
+        NotFound { .. } => fail StreamError {},
+    }
+    let name = spec[0..eq].clone()
+    let rhs = spec[eq + 1..].clone()
+    if name.is_empty() || name.len() > 32 || rhs.is_empty() {
+        fail StreamError {}
+    }
+    let (coords, cls_filter) = split_optional_cls_filter(rhs)?
+    let vals: Vec<i64> = []
+    for part in coords.split(",") {
+        vals.push(parse_i64_coord(part)?)
+    }
+    if vals.len() != 4 { fail StreamError {} }
+    let x1 = vals[0]
+    let y1 = vals[1]
+    let x2 = vals[2]
+    let y2 = vals[3]
+    if x1 == x2 && y1 == y2 { fail StreamError {} }
+    LineRule {
+        name,
+        x1,
+        y1,
+        x2,
+        y2,
+        cls_filter,
+    }
+}
+
+// ============================================================================
+// Exact Integer 2D Geometry (Ray-Casting PIP & Cross-Product Intersection)
+// ============================================================================
+
+priv fn point_on_segment(px: i64, py: i64, ax: i64, ay: i64, bx: i64, by: i64) -> bool {
+    let cross = (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+    if cross != 0 { return false }
+    let min_x = if ax < bx { ax } else { bx }
+    let max_x = if ax > bx { ax } else { bx }
+    let min_y = if ay < by { ay } else { by }
+    let max_y = if ay > by { ay } else { by }
+    px >= min_x && px <= max_x && py >= min_y && py <= max_y
+}
+
+/// Exact integer ray-casting point-in-polygon test (inclusive of boundary edges).
+pub fn point_in_polygon(px: i64, py: i64, pts: [(i64, i64)]) -> bool {
+    let n = pts.len()
+    if n < 3 { return false }
+    let inside = false
+    let j = n - 1
+    for i in 0u64..n {
+        let (xi, yi) = pts[i]
+        let (xj, yj) = pts[j]
+        if point_on_segment(px, py, xi, yi, xj, yj) {
+            return true
+        }
+        let above_i = yi > py
+        let above_j = yj > py
+        if above_i != above_j {
+            let dy = yj - yi
+            let lhs = (px - xi) * dy
+            let rhs = (py - yi) * (xj - xi)
+            let crosses = if dy > 0 { lhs < rhs } else { lhs > rhs }
+            if crosses {
+                inside = !inside
+            }
+        }
+        j = i
+    }
+    inside
+}
+
+/// Tests whether `(px, py)` falls inside `z` (fast AABB check + exact ray-casting).
+pub fn point_in_zone(px: i64, py: i64, z: ZoneRule) -> bool {
+    if px < z.min_x || px > z.max_x || py < z.min_y || py > z.max_y {
+        return false
+    }
+    if z.is_rect {
+        return true
+    }
+    point_in_polygon(px, py, z.points.view_of())
+}
+
+/// 2D signed cross product `(b - a) x (c - a)`.
+priv fn orient2d(ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) -> i64 {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+/// Tests directed segment crossing of motion `P(px,py) -> Q(qx,qy)` across
+/// directed tripwire `A(lx1,ly1) -> B(lx2,ly2)` using exact 2D integer cross products.
+///
+/// Returns:
+/// - `+1` for an `IN` (left-to-right: `orient(A,B,P) > 0` to `orient(A,B,Q) <= 0`) crossing
+/// - `-1` for an `OUT` (right-to-left: `orient(A,B,P) <= 0` to `orient(A,B,Q) > 0`) crossing
+/// - `0` if the two segments do not intersect or do not cross sides
+pub fn segment_cross_dir(
+    lx1: i64,
+    ly1: i64,
+    lx2: i64,
+    ly2: i64,
+    px: i64,
+    py: i64,
+    qx: i64,
+    qy: i64,
+) -> i32 {
+    if px == qx && py == qy { return 0i32 }
+    // Quick AABB rejection.
+    let lmin_x = if lx1 < lx2 { lx1 } else { lx2 }
+    let lmax_x = if lx1 > lx2 { lx1 } else { lx2 }
+    let lmin_y = if ly1 < ly2 { ly1 } else { ly2 }
+    let lmax_y = if ly1 > ly2 { ly1 } else { ly2 }
+    let pmin_x = if px < qx { px } else { qx }
+    let pmax_x = if px > qx { px } else { qx }
+    let pmin_y = if py < qy { py } else { qy }
+    let pmax_y = if py > qy { py } else { qy }
+    if pmax_x < lmin_x || pmin_x > lmax_x || pmax_y < lmin_y || pmin_y > lmax_y {
+        return 0i32
+    }
+
+    let d1 = orient2d(lx1, ly1, lx2, ly2, px, py)
+    let d2 = orient2d(lx1, ly1, lx2, ly2, qx, qy)
+    let dir = if d1 > 0 && d2 <= 0 {
+        1i32
+    } else if d1 <= 0 && d2 > 0 {
+        -1i32
+    } else {
+        return 0i32
+    }
+
+    let d3 = orient2d(px, py, qx, qy, lx1, ly1)
+    let d4 = orient2d(px, py, qx, qy, lx2, ly2)
+    let straddles = (d3 <= 0 && d4 >= 0) || (d3 >= 0 && d4 <= 0)
+    if !straddles { return 0i32 }
+    dir
+}
+
+// ============================================================================
+// Engine Construction & Zero-Alloc Steady-State Update
+// ============================================================================
+
+pub fn AnalyticsEngine.with_cooldown(
+    zones: [ZoneRule],
+    lines: [LineRule],
+    cooldown_frames: u64,
+) -> AnalyticsEngine {
+    let nz = zones.len()
+    let nl = lines.len()
+    let z_copy = Vec.with_capacity<ZoneRule>(nz)
+    let z_stats = Vec.with_capacity<ZoneStats>(nz)
+    for i in 0u64..nz {
+        z_copy.push(ZoneRule.clone_rule(zones[i]))
+        z_stats.push(ZoneStats { occupancy: 0, total_unique: 0, dwell_frames: 0 })
+    }
+    let l_copy = Vec.with_capacity<LineRule>(nl)
+    let l_stats = Vec.with_capacity<LineStats>(nl)
+    for i in 0u64..nl {
+        l_copy.push(LineRule.clone_rule(lines[i]))
+        l_stats.push(LineStats { in_count: 0, out_count: 0 })
+    }
+
+    let seen_len = nz * ANALYTICS_ZONE_SEEN_CAP
+    let zone_seen_ids = Vec.with_capacity<u64>(seen_len)
+    for _ in 0u64..seen_len {
+        zone_seen_ids.push(0u64)
+    }
+
+    let track_slots = Vec.with_capacity<TrackPrevSlot>(ANALYTICS_TRACK_SLOTS)
+    for _ in 0u64..ANALYTICS_TRACK_SLOTS {
+        track_slots.push(TrackPrevSlot { track_id: 0, prev_cx: 0, prev_cy: 0, last_frame: 0 })
+    }
+
+    let cd_len = ANALYTICS_TRACK_SLOTS * nl
+    let line_cooldown = Vec.with_capacity<u64>(cd_len)
+    for _ in 0u64..cd_len {
+        line_cooldown.push(0u64)
+    }
+
+    let eff_cd = if cooldown_frames == 0 { 1u64 } else { cooldown_frames }
+    AnalyticsEngine {
+        zones: z_copy,
+        lines: l_copy,
+        zone_stats: z_stats,
+        line_stats: l_stats,
+        frame_count: 0,
+        cooldown_frames: eff_cd,
+        zone_seen_ids,
+        track_slots,
+        line_cooldown,
+    }
+}
+
+pub fn AnalyticsEngine.new(zones: [ZoneRule], lines: [LineRule]) -> AnalyticsEngine {
+    AnalyticsEngine.with_cooldown(zones, lines, ANALYTICS_DEFAULT_COOLDOWN)
+}
+
+pub fn AnalyticsEngine.is_active(eng: AnalyticsEngine) -> bool {
+    eng.zones.len() > 0 || eng.lines.len() > 0
+}
+
+priv fn record_zone_unique(mut eng: AnalyticsEngine, zi: u64, track_id: u64) {
+    if track_id == 0 { return }
+    let base = zi * ANALYTICS_ZONE_SEEN_CAP
+    let mask = ANALYTICS_ZONE_SEEN_CAP - 1
+    // Overflow-safe multiplicative hash (max product ~2.78e15 << u64::MAX).
+    let start = ((track_id % 1_048_576u64) * 2_654_435_761u64) & mask
+    for step in 0u64..ANALYTICS_ZONE_SEEN_CAP {
+        let idx = base + ((start + step) & mask)
+        let cur = eng.zone_seen_ids[idx]
+        if cur == track_id {
+            return
+        }
+        if cur == 0 {
+            eng.zone_seen_ids[idx] = track_id
+            eng.zone_stats[zi].total_unique += 1
+            return
+        }
+    }
+}
+
+/// Finds or allocates a fixed slot in `eng.track_slots` for `track_id` with
+/// zero heap allocations. Returns `(slot_idx, had_prev, prev_cx, prev_cy)`.
+priv fn upsert_track_slot(
+    mut eng: AnalyticsEngine,
+    track_id: u64,
+    cx: i64,
+    cy: i64,
+    frame_idx: u64,
+) -> (u64, bool, i64, i64) {
+    let nslots = eng.track_slots.len()
+    let empty_idx = nslots
+    let oldest_idx = 0u64
+    let oldest_frame = eng.track_slots[0].last_frame
+
+    for i in 0u64..nslots {
+        let sl = eng.track_slots[i]
+        if sl.track_id == track_id {
+            let pcx = sl.prev_cx
+            let pcy = sl.prev_cy
+            eng.track_slots[i] = TrackPrevSlot {
+                track_id,
+                prev_cx: cx,
+                prev_cy: cy,
+                last_frame: frame_idx,
+            }
+            return (i, true, pcx, pcy)
+        }
+        if sl.track_id == 0 && empty_idx == nslots {
+            empty_idx = i
+        }
+        if sl.last_frame < oldest_frame {
+            oldest_frame = sl.last_frame
+            oldest_idx = i
+        }
+    }
+
+    let chosen = if empty_idx < nslots { empty_idx } else { oldest_idx }
+    eng.track_slots[chosen] = TrackPrevSlot {
+        track_id,
+        prev_cx: cx,
+        prev_cy: cy,
+        last_frame: frame_idx,
+    }
+    let nl = eng.lines.len()
+    let cd_base = chosen * nl
+    for li in 0u64..nl {
+        eng.line_cooldown[cd_base + li] = 0u64
+    }
+    (chosen, false, cx, cy)
+}
+
+/// Updates all configured zone occupancy/unique/dwell counters and virtual
+/// tripwire IN/OUT counters from the current frame's tracked boxes.
+/// Executes with ZERO steady-state heap allocations.
+pub fn AnalyticsEngine.update(mut eng: AnalyticsEngine, tracks: [TrackedBox]) {
+    let nz = eng.zones.len()
+    let nl = eng.lines.len()
+    if nz == 0 && nl == 0 { return }
+
+    eng.frame_count += 1
+    let frame_idx = eng.frame_count
+
+    for zi in 0u64..nz {
+        eng.zone_stats[zi].occupancy = 0
+    }
+
+    for ti in 0u64..tracks.len() {
+        let b = tracks[ti]
+        if b.x2 <= b.x1 || b.y2 <= b.y1 { continue }
+        let cx = (b.x1 + b.x2) / 2
+        let cy = (b.y1 + b.y2) / 2
+        let b_cls = b.cls.to_i64()
+
+        // 1. Evaluate all spatial zones.
+        for zi in 0u64..nz {
+            let cf = eng.zones[zi].cls_filter
+            if cf >= 0 && cf != b_cls { continue }
+            if point_in_zone(cx, cy, eng.zones[zi]) {
+                eng.zone_stats[zi].occupancy += 1
+                eng.zone_stats[zi].dwell_frames += 1
+                if b.track_id > 0 {
+                    record_zone_unique(mut eng, zi, b.track_id)
+                }
+            }
+        }
+
+        // 2. Evaluate all directed virtual tripwires for tracked objects.
+        if nl > 0 && b.track_id > 0 {
+            let (slot_idx, has_prev, pcx, pcy) = upsert_track_slot(mut eng, b.track_id, cx, cy, frame_idx)
+            if has_prev {
+                let cd_base = slot_idx * nl
+                for li in 0u64..nl {
+                    let cf = eng.lines[li].cls_filter
+                    if cf >= 0 && cf != b_cls { continue }
+                    let dir = segment_cross_dir(
+                        eng.lines[li].x1, eng.lines[li].y1,
+                        eng.lines[li].x2, eng.lines[li].y2,
+                        pcx, pcy, cx, cy,
+                    )
+                    if dir != 0 {
+                        let last = eng.line_cooldown[cd_base + li]
+                        if last == 0 || frame_idx >= last + eng.cooldown_frames {
+                            if dir > 0 {
+                                eng.line_stats[li].in_count += 1
+                            } else {
+                                eng.line_stats[li].out_count += 1
+                            }
+                            eng.line_cooldown[cd_base + li] = frame_idx
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn AnalyticsEngine.summary(eng: AnalyticsEngine) -> AnalyticsSummary {
+    let total_in = 0u64
+    let total_out = 0u64
+    for i in 0u64..eng.line_stats.len() {
+        total_in += eng.line_stats[i].in_count
+        total_out += eng.line_stats[i].out_count
+    }
+    let zone_hits = 0u64
+    let zone_unique = 0u64
+    let zone_occupancy = 0u64
+    for i in 0u64..eng.zone_stats.len() {
+        zone_hits += eng.zone_stats[i].dwell_frames
+        zone_unique += eng.zone_stats[i].total_unique
+        zone_occupancy += eng.zone_stats[i].occupancy
+    }
+    AnalyticsSummary {
+        total_in,
+        total_out,
+        zone_hits,
+        zone_unique,
+        zone_occupancy,
+    }
+}
+
+/// Formats compact CLI summary (`zones=... lines=...`) for exit output.
+pub fn AnalyticsEngine.format_summary(eng: AnalyticsEngine) -> str {
+    let out = ""
+    if eng.zones.len() > 0 {
+        out.push("zones=")
+        for i in 0u64..eng.zones.len() {
+            if i > 0 { out.push(",") }
+            let st = eng.zone_stats[i]
+            out.push("${eng.zones[i].name}:${st.occupancy}(u=${st.total_unique},d=${st.dwell_frames})")
+        }
+    }
+    if eng.lines.len() > 0 {
+        if !out.is_empty() { out.push(" ") }
+        out.push("lines=")
+        for i in 0u64..eng.lines.len() {
+            if i > 0 { out.push(",") }
+            let st = eng.line_stats[i]
+            out.push("${eng.lines[i].name}:+${st.in_count}/-${st.out_count}")
+        }
+    }
+    out
+}
+
+/// Formats JSON object payload for `"analytics":{...}` JSONL enrichment.
+pub fn AnalyticsEngine.format_json(eng: AnalyticsEngine) -> str {
+    let out = "{\"zones\":["
+    for i in 0u64..eng.zones.len() {
+        if i > 0 { out.push(",") }
+        let st = eng.zone_stats[i]
+        out.push("{\"name\":\"${eng.zones[i].name}\",\"occupancy\":${st.occupancy},\"unique\":${st.total_unique},\"dwell_frames\":${st.dwell_frames}}")
+    }
+    out.push("],\"lines\":[")
+    for i in 0u64..eng.lines.len() {
+        if i > 0 { out.push(",") }
+        let st = eng.line_stats[i]
+        out.push("{\"name\":\"${eng.lines[i].name}\",\"in\":${st.in_count},\"out\":${st.out_count}}")
+    }
+    out.push("]}")
+    out
+}
+
+/// Injects `,"analytics":{...}` into an existing JSONL row ending in `}\n`.
+pub fn inject_analytics_json(line: str, analytics_json: str) -> str {
+    if analytics_json.is_empty() || !line.ends_with("}\n") {
+        return line.clone()
+    }
+    let prefix = line[0..line.len() - 2]
+    "${prefix},\"analytics\":${analytics_json}}\n"
+}
+
+// ============================================================================
+// Pure-Blood Zero-Alloc Drawing Primitives (Zones, Tripwires, Ticks, Pills)
+// ============================================================================
+
+priv fn analytics_glyph_5x7(raw_ch: u8) -> u64 {
+    if raw_ch == 43u8 {
+        // '+'
+        return pack5x7(0, 4, 4, 31, 4, 4, 0)
+    }
+    glyph_5x7(raw_ch)
+}
+
+priv fn analytics_gray8_text(mut frame: Video<Gray8>, x0: u64, y0: u64, text: [u8], val: u8) {
+    for ci in 0u64..text.len() {
+        let gx = x0 + ci * 6
+        if gx >= frame.width { break }
+        let bits = analytics_glyph_5x7(text[ci])
+        if bits == 0 { continue }
+        for r in 0u64..7 {
+            let py = y0 + r
+            if py >= frame.height { break }
+            let row_bits = (bits >> (r * 5)) & 31u64
+            if row_bits == 0 { continue }
+            let row_off = py * frame.stride
+            for c in 0u64..5 {
+                let px = gx + c
+                if px >= frame.width { break }
+                if ((row_bits >> (4 - c)) & 1u64) != 0 {
+                    frame.data[row_off + px] = val
+                }
+            }
+        }
+    }
+}
+
+priv fn analytics_rgba_text(mut frame: Video<RGBA>, x0: u64, y0: u64, text: [u8], c: Rgb) {
+    for ci in 0u64..text.len() {
+        let gx = x0 + ci * 6
+        if gx >= frame.width { break }
+        let bits = analytics_glyph_5x7(text[ci])
+        if bits == 0 { continue }
+        for r in 0u64..7 {
+            let py = y0 + r
+            if py >= frame.height { break }
+            let row_bits = (bits >> (r * 5)) & 31u64
+            if row_bits == 0 { continue }
+            let row_off = py * frame.stride
+            for col in 0u64..5 {
+                let px = gx + col
+                if px >= frame.width { break }
+                if ((row_bits >> (4 - col)) & 1u64) != 0 {
+                    let p = row_off + px * 4
+                    frame.data[p] = c.r
+                    frame.data[p + 1] = c.g
+                    frame.data[p + 2] = c.b
+                    frame.data[p + 3] = 255u8
+                }
+            }
+        }
+    }
+}
+
+priv fn analytics_rgb24_text(mut frame: Video<Rgb24>, x0: u64, y0: u64, text: [u8], c: Rgb) {
+    for ci in 0u64..text.len() {
+        let gx = x0 + ci * 6
+        if gx >= frame.width { break }
+        let bits = analytics_glyph_5x7(text[ci])
+        if bits == 0 { continue }
+        for r in 0u64..7 {
+            let py = y0 + r
+            if py >= frame.height { break }
+            let row_bits = (bits >> (r * 5)) & 31u64
+            if row_bits == 0 { continue }
+            let row_off = py * frame.stride
+            for col in 0u64..5 {
+                let px = gx + col
+                if px >= frame.width { break }
+                if ((row_bits >> (4 - col)) & 1u64) != 0 {
+                    let p = row_off + px * 3
+                    frame.data[p] = c.r
+                    frame.data[p + 1] = c.g
+                    frame.data[p + 2] = c.b
+                }
+            }
+        }
+    }
+}
+
+priv fn isqrt_u64(n: u64) -> u64 {
+    if n <= 1 { return n }
+    let x = n
+    let y = (x + 1) / 2
+    while y < x {
+        x = y
+        y = (x + n / x) / 2
+    }
+    x
+}
+
+priv fn i64_abs(v: i64) -> i64 {
+    if v < 0 { 0i64 - v } else { v }
+}
+
+priv fn plot_gray8_dot(mut frame: Video<Gray8>, x: i64, y: i64, r: i64, val: u8) {
+    let w = frame.width.to_i64()
+    let h = frame.height.to_i64()
+    let dy = 0i64 - r
+    while dy <= r {
+        let py = y + dy
+        if py >= 0 && py < h {
+            let row_off = py.to_u64() * frame.stride
+            let dx = 0i64 - r
+            while dx <= r {
+                let px = x + dx
+                if px >= 0 && px < w {
+                    frame.data[row_off + px.to_u64()] = val
+                }
+                dx += 1
+            }
+        }
+        dy += 1
+    }
+}
+
+priv fn plot_rgba_dot(mut frame: Video<RGBA>, x: i64, y: i64, r: i64, c: Rgb) {
+    let w = frame.width.to_i64()
+    let h = frame.height.to_i64()
+    let dy = 0i64 - r
+    while dy <= r {
+        let py = y + dy
+        if py >= 0 && py < h {
+            let row_off = py.to_u64() * frame.stride
+            let dx = 0i64 - r
+            while dx <= r {
+                let px = x + dx
+                if px >= 0 && px < w {
+                    let p = row_off + px.to_u64() * 4
+                    frame.data[p] = c.r
+                    frame.data[p + 1] = c.g
+                    frame.data[p + 2] = c.b
+                    frame.data[p + 3] = 255u8
+                }
+                dx += 1
+            }
+        }
+        dy += 1
+    }
+}
+
+priv fn plot_rgb24_dot(mut frame: Video<Rgb24>, x: i64, y: i64, r: i64, c: Rgb) {
+    let w = frame.width.to_i64()
+    let h = frame.height.to_i64()
+    let dy = 0i64 - r
+    while dy <= r {
+        let py = y + dy
+        if py >= 0 && py < h {
+            let row_off = py.to_u64() * frame.stride
+            let dx = 0i64 - r
+            while dx <= r {
+                let px = x + dx
+                if px >= 0 && px < w {
+                    let p = row_off + px.to_u64() * 3
+                    frame.data[p] = c.r
+                    frame.data[p + 1] = c.g
+                    frame.data[p + 2] = c.b
+                }
+                dx += 1
+            }
+        }
+        dy += 1
+    }
+}
+
+priv fn gray8_draw_segment_pass(
+    mut frame: Video<Gray8>,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    dashed: bool,
+    outline: bool,
+    val: u8,
+) {
+    let w = frame.width.to_i64()
+    let h = frame.height.to_i64()
+    let dx = i64_abs(x1 - x0)
+    let sx = if x0 < x1 { 1i64 } else { -1i64 }
+    let dy = 0i64 - i64_abs(y1 - y0)
+    let sy = if y0 < y1 { 1i64 } else { -1i64 }
+    let err = dx + dy
+    let cx = x0
+    let cy = y0
+    let step = 0u64
+    let max_steps = (dx - dy).to_u64() + 2
+    while step <= max_steps {
+        if !dashed || (step % 12) < 7 {
+            if outline {
+                plot_gray8_dot(mut frame, cx, cy, 1, val)
+                plot_gray8_dot(mut frame, cx + 1, cy + 1, 1, val)
+            } else {
+                for oy in 0i64..2 {
+                    let py = cy + oy
+                    if py >= 0 && py < h {
+                        let row_off = py.to_u64() * frame.stride
+                        for ox in 0i64..2 {
+                            let px = cx + ox
+                            if px >= 0 && px < w {
+                                frame.data[row_off + px.to_u64()] = val
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if cx == x1 && cy == y1 { break }
+        let e2 = err * 2
+        if e2 >= dy {
+            err += dy
+            cx += sx
+        }
+        if e2 <= dx {
+            err += dx
+            cy += sy
+        }
+        step += 1
+    }
+}
+
+priv fn gray8_draw_segment(
+    mut frame: Video<Gray8>,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    dashed: bool,
+    val: u8,
+) {
+    gray8_draw_segment_pass(mut frame, x0, y0, x1, y1, dashed, true, 16u8)
+    gray8_draw_segment_pass(mut frame, x0, y0, x1, y1, dashed, false, val)
+}
+
+priv fn rgba_draw_segment_pass(
+    mut frame: Video<RGBA>,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    dashed: bool,
+    outline: bool,
+    c: Rgb,
+) {
+    let w = frame.width.to_i64()
+    let h = frame.height.to_i64()
+    let dx = i64_abs(x1 - x0)
+    let sx = if x0 < x1 { 1i64 } else { -1i64 }
+    let dy = 0i64 - i64_abs(y1 - y0)
+    let sy = if y0 < y1 { 1i64 } else { -1i64 }
+    let err = dx + dy
+    let cx = x0
+    let cy = y0
+    let step = 0u64
+    let max_steps = (dx - dy).to_u64() + 2
+    while step <= max_steps {
+        if !dashed || (step % 12) < 7 {
+            if outline {
+                plot_rgba_dot(mut frame, cx, cy, 1, c)
+                plot_rgba_dot(mut frame, cx + 1, cy + 1, 1, c)
+            } else {
+                for oy in 0i64..2 {
+                    let py = cy + oy
+                    if py >= 0 && py < h {
+                        let row_off = py.to_u64() * frame.stride
+                        for ox in 0i64..2 {
+                            let px = cx + ox
+                            if px >= 0 && px < w {
+                                let p = row_off + px.to_u64() * 4
+                                frame.data[p] = c.r
+                                frame.data[p + 1] = c.g
+                                frame.data[p + 2] = c.b
+                                frame.data[p + 3] = 255u8
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if cx == x1 && cy == y1 { break }
+        let e2 = err * 2
+        if e2 >= dy {
+            err += dy
+            cx += sx
+        }
+        if e2 <= dx {
+            err += dx
+            cy += sy
+        }
+        step += 1
+    }
+}
+
+priv fn rgba_draw_segment(
+    mut frame: Video<RGBA>,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    dashed: bool,
+    c: Rgb,
+) {
+    let dark = Rgb { r: 16, g: 16, b: 20 }
+    rgba_draw_segment_pass(mut frame, x0, y0, x1, y1, dashed, true, dark)
+    rgba_draw_segment_pass(mut frame, x0, y0, x1, y1, dashed, false, c)
+}
+
+priv fn rgb24_draw_segment_pass(
+    mut frame: Video<Rgb24>,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    dashed: bool,
+    outline: bool,
+    c: Rgb,
+) {
+    let w = frame.width.to_i64()
+    let h = frame.height.to_i64()
+    let dx = i64_abs(x1 - x0)
+    let sx = if x0 < x1 { 1i64 } else { -1i64 }
+    let dy = 0i64 - i64_abs(y1 - y0)
+    let sy = if y0 < y1 { 1i64 } else { -1i64 }
+    let err = dx + dy
+    let cx = x0
+    let cy = y0
+    let step = 0u64
+    let max_steps = (dx - dy).to_u64() + 2
+    while step <= max_steps {
+        if !dashed || (step % 12) < 7 {
+            if outline {
+                plot_rgb24_dot(mut frame, cx, cy, 1, c)
+                plot_rgb24_dot(mut frame, cx + 1, cy + 1, 1, c)
+            } else {
+                for oy in 0i64..2 {
+                    let py = cy + oy
+                    if py >= 0 && py < h {
+                        let row_off = py.to_u64() * frame.stride
+                        for ox in 0i64..2 {
+                            let px = cx + ox
+                            if px >= 0 && px < w {
+                                let p = row_off + px.to_u64() * 3
+                                frame.data[p] = c.r
+                                frame.data[p + 1] = c.g
+                                frame.data[p + 2] = c.b
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if cx == x1 && cy == y1 { break }
+        let e2 = err * 2
+        if e2 >= dy {
+            err += dy
+            cx += sx
+        }
+        if e2 <= dx {
+            err += dx
+            cy += sy
+        }
+        step += 1
+    }
+}
+
+priv fn rgb24_draw_segment(
+    mut frame: Video<Rgb24>,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    dashed: bool,
+    c: Rgb,
+) {
+    let dark = Rgb { r: 16, g: 16, b: 20 }
+    rgb24_draw_segment_pass(mut frame, x0, y0, x1, y1, dashed, true, dark)
+    rgb24_draw_segment_pass(mut frame, x0, y0, x1, y1, dashed, false, c)
+}
+
+priv fn format_zone_pill(name: str, occupancy: u64, mut buf: [u8; 64]) -> u64 {
+    let len = 0u64
+    buf_push_str(mut buf, mut len, name)
+    buf_push_byte(mut buf, mut len, 58u8) // ':'
+    buf_push_u64(mut buf, mut len, occupancy)
+    len
+}
+
+priv fn format_line_pill(name: str, in_count: u64, out_count: u64, mut buf: [u8; 64]) -> u64 {
+    let len = 0u64
+    buf_push_str(mut buf, mut len, name)
+    buf_push_byte(mut buf, mut len, 58u8) // ':'
+    buf_push_byte(mut buf, mut len, 43u8) // '+'
+    buf_push_u64(mut buf, mut len, in_count)
+    buf_push_byte(mut buf, mut len, 47u8) // '/'
+    buf_push_byte(mut buf, mut len, 45u8) // '-'
+    buf_push_u64(mut buf, mut len, out_count)
+    len
+}
+
+priv fn compute_dir_tick(
+    x1: i64,
+    y1: i64,
+    x2: i64,
+    y2: i64,
+    tick_len: i64,
+) -> (i64, i64, i64, i64) {
+    let mx = (x1 + x2) / 2
+    let my = (y1 + y2) / 2
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let len_sq = (dx * dx + dy * dy).to_u64()
+    let dist = isqrt_u64(len_sq).to_i64()
+    if dist <= 0 {
+        return (mx, my, mx + tick_len, my)
+    }
+    // IN normal points along (dy, -dx), matching `orient2d > 0 -> orient2d <= 0`.
+    let nx = (dy * tick_len) / dist
+    let ny = ((0i64 - dx) * tick_len) / dist
+    (mx, my, mx + nx, my + ny)
+}
+
+priv fn clamp_pill_origin(raw_x: i64, raw_y: i64, pill_w: u64, pill_h: u64, x_min: u64, y_min: u64, x_max: u64, y_max: u64) -> (u64, u64) {
+    let px = if raw_x < x_min.to_i64() { x_min } else { raw_x.to_u64() }
+    let py = if raw_y < y_min.to_i64() { y_min } else { raw_y.to_u64() }
+    let fx = if px + pill_w <= x_max {
+        px
+    } else if x_max >= x_min + pill_w {
+        x_max - pill_w
+    } else {
+        x_min
+    }
+    let fy = if py + pill_h <= y_max {
+        py
+    } else if y_max >= y_min + pill_h {
+        y_max - pill_h
+    } else {
+        y_min
+    }
+    (fx, fy)
+}
+
+/// Draws crisp dashed zone outlines, bright tripwire lines with direction ticks,
+/// and compact live `ZONE:N` / `LINE:+IN/-OUT` counter overlays onto `Video<Gray8>`
+/// with ZERO heap allocations.
+pub fn AnalyticsEngine.draw_gray8(eng: AnalyticsEngine, mut frame: Video<Gray8>) {
+    let w = frame.width
+    let h = frame.height
+    if w == 0 || h == 0 || frame.data.len() < h * frame.stride { return }
+    let buf = [0u8; 64]
+
+    // 1. Zones (dashed outlines + compact `ZONE:N` pill)
+    for zi in 0u64..eng.zones.len() {
+        let z = eng.zones[zi]
+        let npts = z.points.len()
+        if npts < 3 { continue }
+        let line_val = if eng.zone_stats[zi].occupancy > 0 { 255u8 } else { 225u8 }
+        for pi in 0u64..npts {
+            let next_i = if pi + 1 < npts { pi + 1 } else { 0u64 }
+            let (ax, ay) = z.points[pi]
+            let (bx, by) = z.points[next_i]
+            gray8_draw_segment(mut frame, ax, ay, bx, by, true, line_val)
+        }
+        let plen = format_zone_pill(z.name, eng.zone_stats[zi].occupancy, mut buf)
+        let pw = plen * 6 + 6
+        let ph = 11u64
+        let (px, py) = clamp_pill_origin(z.min_x + 4, z.min_y + 4, pw, ph, 0, 0, w, h)
+        let px2 = if px + pw <= w { px + pw } else { w }
+        let py2 = if py + ph <= h { py + ph } else { h }
+        gray8_fill_rect(mut frame, px, py, px2, py2, 18u8)
+        gray8_draw_rect_outline(mut frame, px, py, px2, py2, 1, line_val)
+        analytics_gray8_text(mut frame, px + 3, py + 2, buf[0..plen], 255u8)
+    }
+
+    // 2. Tripwires (solid bright line + direction tick + `LINE:+IN/-OUT` pill)
+    for li in 0u64..eng.lines.len() {
+        let l = eng.lines[li]
+        gray8_draw_segment(mut frame, l.x1, l.y1, l.x2, l.y2, false, 255u8)
+        let (mx, my, tx, ty) = compute_dir_tick(l.x1, l.y1, l.x2, l.y2, 14)
+        gray8_draw_segment(mut frame, mx, my, tx, ty, false, 255u8)
+        plot_gray8_dot(mut frame, tx, ty, 2, 255u8)
+
+        let st = eng.line_stats[li]
+        let plen = format_line_pill(l.name, st.in_count, st.out_count, mut buf)
+        let pw = plen * 6 + 6
+        let ph = 11u64
+        let (px, py) = clamp_pill_origin(tx + 4, ty - 5, pw, ph, 0, 0, w, h)
+        let px2 = if px + pw <= w { px + pw } else { w }
+        let py2 = if py + ph <= h { py + ph } else { h }
+        gray8_fill_rect(mut frame, px, py, px2, py2, 18u8)
+        gray8_draw_rect_outline(mut frame, px, py, px2, py2, 1, 255u8)
+        analytics_gray8_text(mut frame, px + 3, py + 2, buf[0..plen], 255u8)
+    }
+}
+
+/// Draws crisp color dashed zone outlines, vivid tripwire lines with direction
+/// ticks, and compact live `ZONE:N` / `LINE:+IN/-OUT` counter overlays onto
+/// `Video<RGBA>` with ZERO heap allocations.
+pub fn AnalyticsEngine.draw_rgba(eng: AnalyticsEngine, mut frame: Video<RGBA>) {
+    let w = frame.width
+    let h = frame.height
+    if w == 0 || h == 0 || frame.data.len() < h * frame.stride { return }
+    let buf = [0u8; 64]
+    let dark = Rgb { r: 16, g: 18, b: 24 }
+    let white = Rgb { r: 250, g: 252, b: 255 }
+    let zone_idle = Rgb { r: 30, g: 215, b: 250 }
+    let zone_hot = Rgb { r: 50, g: 245, b: 120 }
+    let wire_color = Rgb { r: 255, g: 225, b: 30 }
+    let tick_color = Rgb { r: 255, g: 95, b: 60 }
+
+    for zi in 0u64..eng.zones.len() {
+        let z = eng.zones[zi]
+        let npts = z.points.len()
+        if npts < 3 { continue }
+        let zc = if eng.zone_stats[zi].occupancy > 0 { zone_hot } else { zone_idle }
+        for pi in 0u64..npts {
+            let next_i = if pi + 1 < npts { pi + 1 } else { 0u64 }
+            let (ax, ay) = z.points[pi]
+            let (bx, by) = z.points[next_i]
+            rgba_draw_segment(mut frame, ax, ay, bx, by, true, zc)
+        }
+        let plen = format_zone_pill(z.name, eng.zone_stats[zi].occupancy, mut buf)
+        let pw = plen * 6 + 6
+        let ph = 11u64
+        let (px, py) = clamp_pill_origin(z.min_x + 4, z.min_y + 4, pw, ph, 0, 0, w, h)
+        let px2 = if px + pw <= w { px + pw } else { w }
+        let py2 = if py + ph <= h { py + ph } else { h }
+        rgba_fill_rect(mut frame, px, py, px2, py2, dark)
+        rgba_draw_rect_outline(mut frame, px, py, px2, py2, 1, zc)
+        analytics_rgba_text(mut frame, px + 3, py + 2, buf[0..plen], white)
+    }
+
+    for li in 0u64..eng.lines.len() {
+        let l = eng.lines[li]
+        rgba_draw_segment(mut frame, l.x1, l.y1, l.x2, l.y2, false, wire_color)
+        let (mx, my, tx, ty) = compute_dir_tick(l.x1, l.y1, l.x2, l.y2, 14)
+        rgba_draw_segment(mut frame, mx, my, tx, ty, false, tick_color)
+        plot_rgba_dot(mut frame, tx, ty, 2, tick_color)
+
+        let st = eng.line_stats[li]
+        let plen = format_line_pill(l.name, st.in_count, st.out_count, mut buf)
+        let pw = plen * 6 + 6
+        let ph = 11u64
+        let (px, py) = clamp_pill_origin(tx + 4, ty - 5, pw, ph, 0, 0, w, h)
+        let px2 = if px + pw <= w { px + pw } else { w }
+        let py2 = if py + ph <= h { py + ph } else { h }
+        rgba_fill_rect(mut frame, px, py, px2, py2, dark)
+        rgba_draw_rect_outline(mut frame, px, py, px2, py2, 1, wire_color)
+        analytics_rgba_text(mut frame, px + 3, py + 2, buf[0..plen], wire_color)
+    }
+}
+
+/// Draws crisp color analytics overlays directly onto native `Video<Rgb24>`
+/// frames (`--color` pipeline) with ZERO heap allocations.
+pub fn AnalyticsEngine.draw_rgb24(eng: AnalyticsEngine, mut frame: Video<Rgb24>) {
+    let w = frame.width
+    let h = frame.height
+    if w == 0 || h == 0 || frame.data.len() < h * frame.stride { return }
+    let buf = [0u8; 64]
+    let dark = Rgb { r: 16, g: 18, b: 24 }
+    let white = Rgb { r: 250, g: 252, b: 255 }
+    let zone_idle = Rgb { r: 30, g: 215, b: 250 }
+    let zone_hot = Rgb { r: 50, g: 245, b: 120 }
+    let wire_color = Rgb { r: 255, g: 225, b: 30 }
+    let tick_color = Rgb { r: 255, g: 95, b: 60 }
+
+    for zi in 0u64..eng.zones.len() {
+        let z = eng.zones[zi]
+        let npts = z.points.len()
+        if npts < 3 { continue }
+        let zc = if eng.zone_stats[zi].occupancy > 0 { zone_hot } else { zone_idle }
+        for pi in 0u64..npts {
+            let next_i = if pi + 1 < npts { pi + 1 } else { 0u64 }
+            let (ax, ay) = z.points[pi]
+            let (bx, by) = z.points[next_i]
+            rgb24_draw_segment(mut frame, ax, ay, bx, by, true, zc)
+        }
+        let plen = format_zone_pill(z.name, eng.zone_stats[zi].occupancy, mut buf)
+        let pw = plen * 6 + 6
+        let ph = 11u64
+        let (px, py) = clamp_pill_origin(z.min_x + 4, z.min_y + 4, pw, ph, 0, 0, w, h)
+        let px2 = if px + pw <= w { px + pw } else { w }
+        let py2 = if py + ph <= h { py + ph } else { h }
+        rgb24_fill_rect(mut frame, px, py, px2, py2, dark)
+        rgb24_draw_rect_outline(mut frame, px, py, px2, py2, 1, zc)
+        analytics_rgb24_text(mut frame, px + 3, py + 2, buf[0..plen], white)
+    }
+
+    for li in 0u64..eng.lines.len() {
+        let l = eng.lines[li]
+        rgb24_draw_segment(mut frame, l.x1, l.y1, l.x2, l.y2, false, wire_color)
+        let (mx, my, tx, ty) = compute_dir_tick(l.x1, l.y1, l.x2, l.y2, 14)
+        rgb24_draw_segment(mut frame, mx, my, tx, ty, false, tick_color)
+        plot_rgb24_dot(mut frame, tx, ty, 2, tick_color)
+
+        let st = eng.line_stats[li]
+        let plen = format_line_pill(l.name, st.in_count, st.out_count, mut buf)
+        let pw = plen * 6 + 6
+        let ph = 11u64
+        let (px, py) = clamp_pill_origin(tx + 4, ty - 5, pw, ph, 0, 0, w, h)
+        let px2 = if px + pw <= w { px + pw } else { w }
+        let py2 = if py + ph <= h { py + ph } else { h }
+        rgb24_fill_rect(mut frame, px, py, px2, py2, dark)
+        rgb24_draw_rect_outline(mut frame, px, py, px2, py2, 1, wire_color)
+        analytics_rgb24_text(mut frame, px + 3, py + 2, buf[0..plen], wire_color)
+    }
+}
+
+priv fn map_cell_coord(v: i64, origin: u64, cell_dim: u64, src_dim: u64) -> i64 {
+    let clamped = if v < 0 { 0i64 } else if v.to_u64() > src_dim { src_dim.to_i64() } else { v }
+    origin.to_i64() + (clamped * cell_dim.to_i64()) / src_dim.to_i64()
+}
+
+/// Draws scaled analytics overlays inside a multi-stream tiler cell on `Video<Gray8>`.
+pub fn AnalyticsEngine.draw_cell_gray8(
+    eng: AnalyticsEngine,
+    mut frame: Video<Gray8>,
+    x0: u64,
+    y0: u64,
+    cw: u64,
+    ch: u64,
+    src_w: u64,
+    src_h: u64,
+) {
+    if cw == 0 || ch == 0 || src_w == 0 || src_h == 0 { return }
+    let x_end = x0 + cw
+    let y_end = y0 + ch
+    if x_end > frame.width || y_end > frame.height { return }
+    let buf = [0u8; 64]
+
+    for zi in 0u64..eng.zones.len() {
+        let z = eng.zones[zi]
+        let npts = z.points.len()
+        if npts < 3 { continue }
+        let line_val = if eng.zone_stats[zi].occupancy > 0 { 255u8 } else { 225u8 }
+        for pi in 0u64..npts {
+            let next_i = if pi + 1 < npts { pi + 1 } else { 0u64 }
+            let (ax, ay) = z.points[pi]
+            let (bx, by) = z.points[next_i]
+            let sax = map_cell_coord(ax, x0, cw, src_w)
+            let say = map_cell_coord(ay, y0, ch, src_h)
+            let sbx = map_cell_coord(bx, x0, cw, src_w)
+            let sby = map_cell_coord(by, y0, ch, src_h)
+            gray8_draw_segment(mut frame, sax, say, sbx, sby, true, line_val)
+        }
+        let plen = format_zone_pill(z.name, eng.zone_stats[zi].occupancy, mut buf)
+        let pw = plen * 6 + 6
+        let ph = 11u64
+        if cw >= pw && ch >= ph {
+            let rx = map_cell_coord(z.min_x, x0, cw, src_w) + 2
+            let ry = map_cell_coord(z.min_y, y0, ch, src_h) + 2
+            let (px, py) = clamp_pill_origin(rx, ry, pw, ph, x0, y0, x_end, y_end)
+            gray8_fill_rect(mut frame, px, py, px + pw, py + ph, 18u8)
+            gray8_draw_rect_outline(mut frame, px, py, px + pw, py + ph, 1, line_val)
+            analytics_gray8_text(mut frame, px + 3, py + 2, buf[0..plen], 255u8)
+        }
+    }
+
+    for li in 0u64..eng.lines.len() {
+        let l = eng.lines[li]
+        let sx1 = map_cell_coord(l.x1, x0, cw, src_w)
+        let sy1 = map_cell_coord(l.y1, y0, ch, src_h)
+        let sx2 = map_cell_coord(l.x2, x0, cw, src_w)
+        let sy2 = map_cell_coord(l.y2, y0, ch, src_h)
+        gray8_draw_segment(mut frame, sx1, sy1, sx2, sy2, false, 255u8)
+        let (mx, my, tx, ty) = compute_dir_tick(sx1, sy1, sx2, sy2, 10)
+        gray8_draw_segment(mut frame, mx, my, tx, ty, false, 255u8)
+        let st = eng.line_stats[li]
+        let plen = format_line_pill(l.name, st.in_count, st.out_count, mut buf)
+        let pw = plen * 6 + 6
+        let ph = 11u64
+        if cw >= pw && ch >= ph {
+            let (px, py) = clamp_pill_origin(tx + 2, ty - 5, pw, ph, x0, y0, x_end, y_end)
+            gray8_fill_rect(mut frame, px, py, px + pw, py + ph, 18u8)
+            gray8_draw_rect_outline(mut frame, px, py, px + pw, py + ph, 1, 255u8)
+            analytics_gray8_text(mut frame, px + 3, py + 2, buf[0..plen], 255u8)
+        }
+    }
+}
+
+/// Draws scaled color analytics overlays inside a multi-stream tiler cell on `Video<RGBA>`.
+pub fn AnalyticsEngine.draw_cell_rgba(
+    eng: AnalyticsEngine,
+    mut frame: Video<RGBA>,
+    x0: u64,
+    y0: u64,
+    cw: u64,
+    ch: u64,
+    src_w: u64,
+    src_h: u64,
+) {
+    if cw == 0 || ch == 0 || src_w == 0 || src_h == 0 { return }
+    let x_end = x0 + cw
+    let y_end = y0 + ch
+    if x_end > frame.width || y_end > frame.height { return }
+    let buf = [0u8; 64]
+    let dark = Rgb { r: 16, g: 18, b: 24 }
+    let white = Rgb { r: 250, g: 252, b: 255 }
+    let zone_idle = Rgb { r: 30, g: 215, b: 250 }
+    let zone_hot = Rgb { r: 50, g: 245, b: 120 }
+    let wire_color = Rgb { r: 255, g: 225, b: 30 }
+    let tick_color = Rgb { r: 255, g: 95, b: 60 }
+
+    for zi in 0u64..eng.zones.len() {
+        let z = eng.zones[zi]
+        let npts = z.points.len()
+        if npts < 3 { continue }
+        let zc = if eng.zone_stats[zi].occupancy > 0 { zone_hot } else { zone_idle }
+        for pi in 0u64..npts {
+            let next_i = if pi + 1 < npts { pi + 1 } else { 0u64 }
+            let (ax, ay) = z.points[pi]
+            let (bx, by) = z.points[next_i]
+            let sax = map_cell_coord(ax, x0, cw, src_w)
+            let say = map_cell_coord(ay, y0, ch, src_h)
+            let sbx = map_cell_coord(bx, x0, cw, src_w)
+            let sby = map_cell_coord(by, y0, ch, src_h)
+            rgba_draw_segment(mut frame, sax, say, sbx, sby, true, zc)
+        }
+        let plen = format_zone_pill(z.name, eng.zone_stats[zi].occupancy, mut buf)
+        let pw = plen * 6 + 6
+        let ph = 11u64
+        if cw >= pw && ch >= ph {
+            let rx = map_cell_coord(z.min_x, x0, cw, src_w) + 2
+            let ry = map_cell_coord(z.min_y, y0, ch, src_h) + 2
+            let (px, py) = clamp_pill_origin(rx, ry, pw, ph, x0, y0, x_end, y_end)
+            rgba_fill_rect(mut frame, px, py, px + pw, py + ph, dark)
+            rgba_draw_rect_outline(mut frame, px, py, px + pw, py + ph, 1, zc)
+            analytics_rgba_text(mut frame, px + 3, py + 2, buf[0..plen], white)
+        }
+    }
+
+    for li in 0u64..eng.lines.len() {
+        let l = eng.lines[li]
+        let sx1 = map_cell_coord(l.x1, x0, cw, src_w)
+        let sy1 = map_cell_coord(l.y1, y0, ch, src_h)
+        let sx2 = map_cell_coord(l.x2, x0, cw, src_w)
+        let sy2 = map_cell_coord(l.y2, y0, ch, src_h)
+        rgba_draw_segment(mut frame, sx1, sy1, sx2, sy2, false, wire_color)
+        let (mx, my, tx, ty) = compute_dir_tick(sx1, sy1, sx2, sy2, 10)
+        rgba_draw_segment(mut frame, mx, my, tx, ty, false, tick_color)
+        let st = eng.line_stats[li]
+        let plen = format_line_pill(l.name, st.in_count, st.out_count, mut buf)
+        let pw = plen * 6 + 6
+        let ph = 11u64
+        if cw >= pw && ch >= ph {
+            let (px, py) = clamp_pill_origin(tx + 2, ty - 5, pw, ph, x0, y0, x_end, y_end)
+            rgba_fill_rect(mut frame, px, py, px + pw, py + ph, dark)
+            rgba_draw_rect_outline(mut frame, px, py, px + pw, py + ph, 1, wire_color)
+            analytics_rgba_text(mut frame, px + 3, py + 2, buf[0..plen], wire_color)
+        }
+    }
+}
+
+/// Draws scaled color analytics overlays inside a multi-stream tiler cell on `Video<Rgb24>`.
+pub fn AnalyticsEngine.draw_cell_rgb24(
+    eng: AnalyticsEngine,
+    mut frame: Video<Rgb24>,
+    x0: u64,
+    y0: u64,
+    cw: u64,
+    ch: u64,
+    src_w: u64,
+    src_h: u64,
+) {
+    if cw == 0 || ch == 0 || src_w == 0 || src_h == 0 { return }
+    let x_end = x0 + cw
+    let y_end = y0 + ch
+    if x_end > frame.width || y_end > frame.height { return }
+    let buf = [0u8; 64]
+    let dark = Rgb { r: 16, g: 18, b: 24 }
+    let white = Rgb { r: 250, g: 252, b: 255 }
+    let zone_idle = Rgb { r: 30, g: 215, b: 250 }
+    let zone_hot = Rgb { r: 50, g: 245, b: 120 }
+    let wire_color = Rgb { r: 255, g: 225, b: 30 }
+    let tick_color = Rgb { r: 255, g: 95, b: 60 }
+
+    for zi in 0u64..eng.zones.len() {
+        let z = eng.zones[zi]
+        let npts = z.points.len()
+        if npts < 3 { continue }
+        let zc = if eng.zone_stats[zi].occupancy > 0 { zone_hot } else { zone_idle }
+        for pi in 0u64..npts {
+            let next_i = if pi + 1 < npts { pi + 1 } else { 0u64 }
+            let (ax, ay) = z.points[pi]
+            let (bx, by) = z.points[next_i]
+            let sax = map_cell_coord(ax, x0, cw, src_w)
+            let say = map_cell_coord(ay, y0, ch, src_h)
+            let sbx = map_cell_coord(bx, x0, cw, src_w)
+            let sby = map_cell_coord(by, y0, ch, src_h)
+            rgb24_draw_segment(mut frame, sax, say, sbx, sby, true, zc)
+        }
+        let plen = format_zone_pill(z.name, eng.zone_stats[zi].occupancy, mut buf)
+        let pw = plen * 6 + 6
+        let ph = 11u64
+        if cw >= pw && ch >= ph {
+            let rx = map_cell_coord(z.min_x, x0, cw, src_w) + 2
+            let ry = map_cell_coord(z.min_y, y0, ch, src_h) + 2
+            let (px, py) = clamp_pill_origin(rx, ry, pw, ph, x0, y0, x_end, y_end)
+            rgb24_fill_rect(mut frame, px, py, px + pw, py + ph, dark)
+            rgb24_draw_rect_outline(mut frame, px, py, px + pw, py + ph, 1, zc)
+            analytics_rgb24_text(mut frame, px + 3, py + 2, buf[0..plen], white)
+        }
+    }
+
+    for li in 0u64..eng.lines.len() {
+        let l = eng.lines[li]
+        let sx1 = map_cell_coord(l.x1, x0, cw, src_w)
+        let sy1 = map_cell_coord(l.y1, y0, ch, src_h)
+        let sx2 = map_cell_coord(l.x2, x0, cw, src_w)
+        let sy2 = map_cell_coord(l.y2, y0, ch, src_h)
+        rgb24_draw_segment(mut frame, sx1, sy1, sx2, sy2, false, wire_color)
+        let (mx, my, tx, ty) = compute_dir_tick(sx1, sy1, sx2, sy2, 10)
+        rgb24_draw_segment(mut frame, mx, my, tx, ty, false, tick_color)
+        let st = eng.line_stats[li]
+        let plen = format_line_pill(l.name, st.in_count, st.out_count, mut buf)
+        let pw = plen * 6 + 6
+        let ph = 11u64
+        if cw >= pw && ch >= ph {
+            let (px, py) = clamp_pill_origin(tx + 2, ty - 5, pw, ph, x0, y0, x_end, y_end)
+            rgb24_fill_rect(mut frame, px, py, px + pw, py + ph, dark)
+            rgb24_draw_rect_outline(mut frame, px, py, px + pw, py + ph, 1, wire_color)
+            analytics_rgb24_text(mut frame, px + 3, py + 2, buf[0..plen], wire_color)
+        }
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+priv fn make_test_track(id: u64, cls: u64, cx: i64, cy: i64) -> TrackedBox {
+    TrackedBox {
+        track_id: id,
+        cls,
+        score_milli: 900,
+        x1: cx - 10,
+        y1: cy - 10,
+        x2: cx + 10,
+        y2: cy + 10,
+        age: 1,
+        hits: 1,
+        time_since_update: 0,
+        trail_len: 0,
+        trail_head: 0,
+        trail_x: [0i32; 16],
+        trail_y: [0i32; 16],
+    }
+}
+
+test "analytics parsers validate rect zones, polygon zones, tripwires, and class filters" {
+    let zr = parse_zone_spec("lot=100,50,400,300")?
+    assert zr.name == "lot" && zr.is_rect && zr.cls_filter == -1
+    assert zr.min_x == 100 && zr.min_y == 50 && zr.max_x == 400 && zr.max_y == 300
+    assert zr.points.len() == 4
+
+    let zc = parse_zone_spec("cars=10,20,300,250:2")?
+    assert zc.name == "cars" && zc.is_rect && zc.cls_filter == 2
+
+    let zp = parse_zone_spec("lshape=0,0;200,0;200,100;100,100;100,200;0,200:0")?
+    assert zp.name == "lshape" && !zp.is_rect && zp.cls_filter == 0 && zp.points.len() == 6
+
+    let lr = parse_line_spec("gate=500,100,500,400")?
+    assert lr.name == "gate" && lr.x1 == 500 && lr.y1 == 100 && lr.x2 == 500 && lr.y2 == 400 && lr.cls_filter == -1
+
+    let lc = parse_line_spec("peds=10,20,300,20:0")?
+    assert lc.name == "peds" && lc.cls_filter == 0
+
+    // Invalid specs must fail cleanly.
+    assert (try { parse_zone_spec("noequals")? }).is_err()
+    assert (try { parse_zone_spec("=0,0,10,10")? }).is_err()
+    assert (try { parse_zone_spec("bad=100,100,50,200")? }).is_err()
+    assert (try { parse_zone_spec("bad=10,20,30")? }).is_err()
+    assert (try { parse_zone_spec("poly=0,0;10,10")? }).is_err()
+    assert (try { parse_zone_spec("badcls=0,0,10,10:abc")? }).is_err()
+    assert (try { parse_line_spec("zero=10,10,10,10")? }).is_err()
+    assert (try { parse_line_spec("short=10,20,30")? }).is_err()
+}
+
+test "analytics rect and concave polygon occupancy, unique ids, dwell frames, and class filter" {
+    let z_rect = parse_zone_spec("driveway=100,100,300,300")?
+    // Concave L-shaped polygon: (0,0)-(200,0)-(200,100)-(100,100)-(100,200)-(0,200), class 0 only
+    let z_poly = parse_zone_spec("entry=0,0;200,0;200,100;100,100;100,200;0,200:0")?
+    let zones: Vec<ZoneRule> = [z_rect, z_poly]
+    let lines: Vec<LineRule> = []
+    let eng = AnalyticsEngine.new(zones.view_of(), lines.view_of())
+
+    // Verify concave notch point (150, 150) is OUTSIDE L-shape, while (50, 150) and (150, 50) are INSIDE.
+    assert !point_in_zone(150, 150, eng.zones[1])
+    assert point_in_zone(50, 150, eng.zones[1])
+    assert point_in_zone(150, 50, eng.zones[1])
+
+    // Frame 1: track 1 (person, cls=0) in both rect & poly? (150, 150) is in rect only;
+    //          track 2 (person, cls=0) at (50, 150) is in poly only;
+    //          track 3 (car, cls=2) at (150, 50) is filtered out of poly (cls=0) and outside rect.
+    let f1: [TrackedBox; 3] = [
+        make_test_track(1, 0, 150, 150),
+        make_test_track(2, 0, 50, 150),
+        make_test_track(3, 2, 150, 50),
+    ]
+    eng.update(f1)
+    assert eng.zone_stats[0].occupancy == 1 && eng.zone_stats[0].total_unique == 1 && eng.zone_stats[0].dwell_frames == 1
+    assert eng.zone_stats[1].occupancy == 1 && eng.zone_stats[1].total_unique == 1 && eng.zone_stats[1].dwell_frames == 1
+
+    // Frame 2: track 1 stays in rect (dwell += 1, unique unchanged), track 4 enters rect.
+    let f2: [TrackedBox; 2] = [
+        make_test_track(1, 0, 160, 160),
+        make_test_track(4, 2, 250, 250),
+    ]
+    eng.update(f2)
+    assert eng.zone_stats[0].occupancy == 2 && eng.zone_stats[0].total_unique == 2 && eng.zone_stats[0].dwell_frames == 3
+    assert eng.zone_stats[1].occupancy == 0 && eng.zone_stats[1].total_unique == 1 && eng.zone_stats[1].dwell_frames == 1
+}
+
+test "analytics tripwire detects oriented IN vs OUT crossings and debounces jitter" {
+    // Vertical gate from (500, 100) -> (500, 400):
+    // Left-to-right (x: 480 -> 520) is IN (+1), right-to-left (x: 520 -> 480) is OUT (-1).
+    let l_gate = parse_line_spec("gate=500,100,500,400")?
+    let l_car = parse_line_spec("cars=500,100,500,400:2")?
+    let zones: Vec<ZoneRule> = []
+    let lines: Vec<LineRule> = [l_gate, l_car]
+    let eng = AnalyticsEngine.with_cooldown(zones.view_of(), lines.view_of(), 4)
+
+    // Frame 1: track 1 (person) starts left of gate; track 2 (car) starts right of gate;
+    //          track 3 starts above gate y=50 (miss segment endpoints!).
+    let f1: [TrackedBox; 3] = [
+        make_test_track(1, 0, 480, 250),
+        make_test_track(2, 2, 520, 250),
+        make_test_track(3, 0, 480, 50),
+    ]
+    eng.update(f1)
+    assert eng.line_stats[0].in_count == 0 && eng.line_stats[0].out_count == 0
+
+    // Frame 2: track 1 crosses L->R (IN), track 2 crosses R->L (OUT), track 3 passes above segment (no hit).
+    let f2: [TrackedBox; 3] = [
+        make_test_track(1, 0, 520, 250),
+        make_test_track(2, 2, 480, 250),
+        make_test_track(3, 0, 520, 50),
+    ]
+    eng.update(f2)
+    assert eng.line_stats[0].in_count == 1 && eng.line_stats[0].out_count == 1
+    // Class-filtered line `cars` only sees track 2 (cls=2, OUT).
+    assert eng.line_stats[1].in_count == 0 && eng.line_stats[1].out_count == 1
+
+    // Frames 3 & 4: track 1 jitters back and forth across x=500 inside cooldown=4 -> MUST NOT double-count!
+    let f3: [TrackedBox; 1] = [make_test_track(1, 0, 495, 250)]
+    let f4: [TrackedBox; 1] = [make_test_track(1, 0, 505, 250)]
+    eng.update(f3)
+    eng.update(f4)
+    assert eng.line_stats[0].in_count == 1 && eng.line_stats[0].out_count == 1
+
+    // Frame 5 (still within cooldown: 2 + 4 = 6 > 5): stay right, then Frame 6 cross R->L (OUT) -> counts!
+    let f5: [TrackedBox; 1] = [make_test_track(1, 0, 515, 250)]
+    let f6: [TrackedBox; 1] = [make_test_track(1, 0, 485, 250)]
+    eng.update(f5)
+    eng.update(f6)
+    assert eng.line_stats[0].in_count == 1 && eng.line_stats[0].out_count == 2
+
+    let sum = eng.format_summary()
+    let js = eng.format_json()
+    assert sum == "lines=gate:+1/-2,cars:+0/-1"
+    assert js.contains("\"name\":\"gate\"") && js.contains("\"in\":1") && js.contains("\"out\":2")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn analytics_steady_state_step(
+    mut eng: AnalyticsEngine,
+    tracks: [TrackedBox],
+    mut gray: Video<Gray8>,
+    mut rgba: Video<RGBA>,
+) {
+    for _ in 0u64..16 {
+        eng.update(tracks)
+    }
+    eng.draw_gray8(mut gray)
+    eng.draw_rgba(mut rgba)
+}
+
+test "analytics update and gray8/rgba drawing allocate zero heap in steady state" {
+    let z = parse_zone_spec("lot=40,40,200,140")?
+    let l = parse_line_spec("cross=120,30,120,150")?
+    let zones: Vec<ZoneRule> = [z]
+    let lines: Vec<LineRule> = [l]
+    let eng = AnalyticsEngine.new(zones.view_of(), lines.view_of())
+
+    let gray_pool = FramePool.new(Gray8 {})
+    let rgba_pool = FramePool.new(RGBA {})
+    let gray = FramePool.take(mut gray_pool, 320, 240, 0)
+    let rgba = FramePool.take(mut rgba_pool, 320, 240, 0)
+    let tracks: [TrackedBox; 2] = [
+        make_test_track(1, 0, 100, 90),
+        make_test_track(2, 2, 150, 100),
+    ]
+
+    analytics_steady_state_step(mut eng, tracks, mut gray, mut rgba)
+
+    assert eng.zone_stats[0].occupancy == 2
+    assert eng.zone_stats[0].total_unique == 2
+    assert eng.zone_stats[0].dwell_frames == 32
+    // Verify tripwire and direction tick pixels were painted on both Gray8 and RGBA canvases.
+    assert gray.data[60 * gray.stride + 120] == 255u8
+    let p_wire = 60 * rgba.stride + 120 * 4
+    assert rgba.data[p_wire] == 255u8 && rgba.data[p_wire + 1] == 225u8 && rgba.data[p_wire + 2] == 30u8
+    let p_tick = 90 * rgba.stride + 120 * 4
+    assert rgba.data[p_tick] == 255u8 && rgba.data[p_tick + 1] == 95u8 && rgba.data[p_tick + 2] == 60u8
+}

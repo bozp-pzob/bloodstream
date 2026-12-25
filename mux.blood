@@ -67,6 +67,16 @@ pub fn StreamMuxConfig.new(max_batch: u64, batch_timeout_us: u64) -> StreamMuxCo
     }
 }
 
+/// Per-stream fault-isolation and reconnect summary produced by
+/// `run_multi_stream_decoders`.
+@derive(Copy, Eq)
+pub struct StreamHealth {
+    pub stream_id: u32
+    pub frames: u64
+    pub reconnects: u64
+    pub failed: bool
+}
+
 /// Summary counters produced by `run_stream_mux`.
 @derive(Copy, Eq)
 pub struct StreamMuxStats {
@@ -273,17 +283,20 @@ pub fn run_stream_mux<F: Pix + std.Portable>(
     stats
 }
 
-/// Decodes a single stream (`url`, `stream_id`) up to `limit` frames into
-/// recycled `Video<Gray8>` buffers and publishes `MuxItem<Gray8>` to `in_ready`.
-priv fn decode_one_stream_into_mux(
+/// Runs one opened decoder session for `stream_id` until `limit`, EOF, read
+/// error, or downstream close. Returns:
+/// - `0`: reached `limit` or downstream closed
+/// - `1`: clean EOF (`rc == 0`) before `limit`
+/// - `-1`: read or render error
+priv fn decode_session_into_mux(
+    ctx: std.ffi.MutPtr<u8>,
     stream_id: u32,
-    url: str,
+    mut seq: u64,
     limit: u64,
     filters: [FilterOp],
     in_ready: std.sync.Channel<MuxItem<Gray8>>,
     in_free: std.sync.Channel<Video<Gray8>>,
-) -> u64 needs { Decoder } fails { StreamError } {
-    let .Some(ctx) = Decoder.open(url, 0u32) else { fail StreamError {} }
+) -> i32 needs { Decoder } {
     defer Decoder.close(ctx)
     let width = Decoder.width(ctx)
     let height = Decoder.height(ctx)
@@ -291,17 +304,16 @@ priv fn decode_one_stream_into_mux(
     let first_op = if filters.len() > 0 { filters[0] } else { FilterOp.Brighten { delta: 0 } }
     let (first_kernel, first_param) = resolve_first_kernel(first_op)
     let local_pool = FramePool.new(Gray8 {})
-    let seq = 0u64
 
     while seq < limit {
         let rc = Decoder.next(ctx, 0u32)
-        if rc == 0 { break }
-        if rc < 0 { fail StreamError {} }
+        if rc == 0 { return 1i32 }
+        if rc < 0 { return -1i32 }
         let stamp = Decoder.pts(ctx, 0u32)
         let target = acquire_pooled_gray8(in_free, width, height, stamp)
         if Decoder.render(ctx, 0u32, first_kernel, first_param, mut target.data.slice_mut(0, pixels)) < 0 {
             let _ = in_free.try_send(move target)
-            fail StreamError {}
+            return -1i32
         }
         for i in 1u64..filters.len() {
             target = apply_chained_op(filters[i], move target, mut local_pool)
@@ -314,57 +326,119 @@ priv fn decode_one_stream_into_mux(
         }
         match move in_ready.send(move item) {
             .Ok(_) => {}
-            .Err(_) => break,
+            .Err(_) => return 0i32,
         }
     }
-    seq
+    0i32
+}
+
+/// Fault-isolated per-stream decoder task: independently handles `Decoder.open`
+/// failures, early RTSP EOF, and read errors with exponential backoff
+/// (`250ms -> 500ms -> 1s -> 2s -> 4s`, up to `retries` attempts) WITHOUT
+/// cancelling or blocking sibling camera tasks.
+priv fn decode_one_stream_into_mux(
+    stream_id: u32,
+    url: str,
+    limit: u64,
+    retries: u64,
+    filters: [FilterOp],
+    in_ready: std.sync.Channel<MuxItem<Gray8>>,
+    in_free: std.sync.Channel<Video<Gray8>>,
+) -> StreamHealth needs { Decoder, std.sys.Clock, std.sys.Stdio } {
+    let is_rtsp = url.starts_with("rtsp://") || url.starts_with("rtsps://")
+    let seq = 0u64
+    let reconnects = 0u64
+    let delay_ms = 250i64
+    let failed = false
+
+    loop {
+        if Decoder.open(url, 0u32) is .Some(ctx) {
+            let before_seq = seq
+            let status = decode_session_into_mux(ctx, stream_id, mut seq, limit, filters, in_ready, in_free)
+            if status == 0 {
+                break
+            }
+            if status == 1 && !is_rtsp && seq > 0 {
+                // Normal local file EOF after decoding valid frames.
+                break
+            }
+            if seq > before_seq {
+                delay_ms = 250i64
+            }
+            if reconnects >= retries {
+                if status < 0 || seq == 0 {
+                    failed = true
+                    std.sys.Stdio.eprintln("stream=$stream_id failed=true reconnects=$reconnects frames=$seq")
+                }
+                break
+            }
+        } else {
+            if reconnects >= retries {
+                failed = true
+                std.sys.Stdio.eprintln("stream=$stream_id failed=true reconnects=$reconnects frames=$seq")
+                break
+            }
+        }
+        reconnects += 1
+        std.sys.Stdio.eprintln("stream=$stream_id reconnect=$reconnects delay_ms=$delay_ms frames=$seq")
+        std.sys.Clock.sleep(std.time.millis(delay_ms))
+        if delay_ms < 4000 {
+            delay_ms *= 2
+        }
+    }
+
+    StreamHealth {
+        stream_id,
+        frames: seq,
+        reconnects,
+        failed,
+    }
 }
 
 priv fn spawn_mux_decoders_from(
     urls: [str],
     idx: u64,
     limit: u64,
+    retries: u64,
     filters: [FilterOp],
     in_ready: std.sync.Channel<MuxItem<Gray8>>,
     in_free: std.sync.Channel<Video<Gray8>>,
-) -> u64 needs { Decoder, std.tasks.Tasks } fails { StreamError } {
+) -> Vec<StreamHealth> needs { Decoder, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     if idx >= urls.len() {
-        return 0u64
+        return []
     }
     let url = urls[idx].clone()
     let sid = idx.to_u32()
     if idx + 1 == urls.len() {
-        return decode_one_stream_into_mux(sid, url, limit, filters, in_ready, in_free)?
+        let h = decode_one_stream_into_mux(sid, url, limit, retries, filters, in_ready, in_free)
+        return [h]
     }
     scope {
-        let task = fork { decode_one_stream_into_mux(sid, url, limit, filters, in_ready, in_free)? }
-        let rest = try {
-            spawn_mux_decoders_from(urls, idx + 1, limit, filters, in_ready, in_free)?
-        } catch {
-            StreamError { .. } => {
-                let _ = std.tasks.Task.join(move task)
-                fail StreamError {}
-            }
+        let task = fork { decode_one_stream_into_mux(sid, url, limit, retries, filters, in_ready, in_free) }
+        let rest = spawn_mux_decoders_from(urls, idx + 1, limit, retries, filters, in_ready, in_free)
+        let first = std.tasks.Task.join_ok(move task)
+        let out = Vec.with_capacity<StreamHealth>(rest.len() + 1)
+        out.push(first)
+        for item in rest.view_of() {
+            out.push(item)
         }
-        let first = match move std.tasks.Task.join(move task) {
-            .Ok(n) => n,
-            .Err(err) => fail err,
-        }
-        first + rest
+        out
     }
 }
 
-/// Runs `N` concurrent decoder tasks feeding `in_ready` and closes `in_ready`
-/// only after all `N` streams reach their frame limit or EOF (zero frame loss).
+/// Runs `N` fault-isolated concurrent decoder tasks feeding `in_ready` and
+/// closes `in_ready` only after all `N` streams finish or exhaust retries.
+/// Returns per-stream `StreamHealth` records in stream-ID order.
 pub fn run_multi_stream_decoders(
     urls: [str],
     limit_per_stream: u64,
+    retries: u64,
     filters: [FilterOp],
     in_ready: std.sync.Channel<MuxItem<Gray8>>,
     in_free: std.sync.Channel<Video<Gray8>>,
-) -> u64 needs { Decoder, std.tasks.Tasks } fails { StreamError } {
+) -> Vec<StreamHealth> needs { Decoder, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     defer std.sync.Channel.close(in_ready)
-    spawn_mux_decoders_from(urls, 0, limit_per_stream, filters, in_ready, in_free)?
+    spawn_mux_decoders_from(urls, 0, limit_per_stream, retries, filters, in_ready, in_free)
 }
 
 // ============================================================================
@@ -504,6 +578,159 @@ test "stream mux flushes partial batch promptly on batch_timeout_us" {
             let stats = std.tasks.Task.join_ok(move mux_task)
             assert stats.batches == 2 && stats.frames == 4
             assert stats.timeout_batches >= 1 && stats.eof_batches == 1
+        }
+    }
+}
+
+priv fn run_test_paced_stream(
+    sid: u32,
+    fill_val: u8,
+    count: u64,
+    pace_ms: i64,
+    initial_delay_ms: i64,
+    in_ready: std.sync.Channel<MuxItem<Gray8>>,
+    in_free: std.sync.Channel<Video<Gray8>>,
+) needs { std.sys.Clock } {
+    if initial_delay_ms > 0 {
+        std.sys.Clock.sleep(std.time.millis(initial_delay_ms))
+    }
+    for s in 1u64..=count {
+        let f = acquire_pooled_gray8(in_free, 16, 8, (s * 1000).to_i64())
+        f.data[0] = fill_val
+        let _ = in_ready.send(MuxItem<Gray8> { stream_id: sid, seq: s, frame: f })
+        if pace_ms > 0 && s < count {
+            std.sys.Clock.sleep(std.time.millis(pace_ms))
+        }
+    }
+}
+
+priv fn run_test_fault_isolated_producers(
+    in_ready: std.sync.Channel<MuxItem<Gray8>>,
+    in_free: std.sync.Channel<Video<Gray8>>,
+) -> Vec<StreamHealth> needs { std.sys.Clock, std.tasks.Tasks } {
+    defer std.sync.Channel.close(in_ready)
+    scope {
+        // Stream 0 and 1 are healthy; Stream 2 fails after simulated backoff and emits 0 frames.
+        let p0 = fork {
+            run_test_paced_stream(0u32, 11u8, 5, 16, 0, in_ready, in_free)
+            StreamHealth { stream_id: 0u32, frames: 5, reconnects: 0, failed: false }
+        }
+        let p1 = fork {
+            run_test_paced_stream(1u32, 22u8, 5, 16, 0, in_ready, in_free)
+            StreamHealth { stream_id: 1u32, frames: 5, reconnects: 0, failed: false }
+        }
+        let p2 = fork {
+            std.sys.Clock.sleep(std.time.millis(35))
+            StreamHealth { stream_id: 2u32, frames: 0, reconnects: 2, failed: true }
+        }
+        let h0 = std.tasks.Task.join_ok(move p0)
+        let h1 = std.tasks.Task.join_ok(move p1)
+        let h2 = std.tasks.Task.join_ok(move p2)
+        [h0, h1, h2]
+    }
+}
+
+priv fn run_test_reconnecting_producers(
+    in_ready: std.sync.Channel<MuxItem<Gray8>>,
+    in_free: std.sync.Channel<Video<Gray8>>,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    defer std.sync.Channel.close(in_ready)
+    scope {
+        // Stream 0 & 1 produce 6 frames paced every 18ms.
+        // Stream 2 is down for 42ms (reconnect backoff), then comes online and emits 3 frames!
+        let p0 = fork { run_test_paced_stream(0u32, 10u8, 6, 18, 0, in_ready, in_free) }
+        let p1 = fork { run_test_paced_stream(1u32, 20u8, 6, 18, 0, in_ready, in_free) }
+        let p2 = fork { run_test_paced_stream(2u32, 30u8, 3, 18, 42, in_ready, in_free) }
+        std.tasks.Task.join_ok(move p0)
+        std.tasks.Task.join_ok(move p1)
+        std.tasks.Task.join_ok(move p2)
+    }
+}
+
+test "stream mux fault-isolates failing stream while healthy streams flush cleanly on batch_timeout_us" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let in_ready = std.sync.Channel.new<MuxItem<Gray8>>(16)
+        let in_free = std.sync.Channel.new<Video<Gray8>>(16)
+        let out_ready = std.sync.Channel.new<FrameBatch<Gray8>>(8)
+        defer std.sync.Channel.release(move in_ready)
+        defer std.sync.Channel.release(move in_free)
+        defer std.sync.Channel.release(move out_ready)
+
+        // max_batch = 3, batch_timeout_us = 10_000 (10 ms)
+        let cfg = StreamMuxConfig.new(3, 10_000)
+        scope {
+            let mux_task = fork { run_stream_mux(cfg, in_ready, out_ready) }
+            let prod_task = fork { run_test_fault_isolated_producers(in_ready, in_free) }
+
+            let per_stream = [0u64; 3]
+            let total_rx = 0u64
+            loop {
+                let batch = match move (try out_ready.recv()) {
+                    .Ok(b) => b,
+                    .Err(_) => break,
+                }
+                assert batch.len() >= 1 && batch.len() <= 3
+                for item in batch.items.view_of() {
+                    let sid = item.stream_id.to_u64()
+                    assert sid < 2
+                    per_stream[sid] += 1
+                    total_rx += 1
+                }
+                FrameBatch.recycle(in_free, move batch)
+            }
+
+            let healths = std.tasks.Task.join_ok(move prod_task)
+            let stats = std.tasks.Task.join_ok(move mux_task)
+
+            assert healths.len() == 3
+            assert !healths[0].failed && healths[0].frames == 5
+            assert !healths[1].failed && healths[1].frames == 5
+            assert healths[2].failed && healths[2].frames == 0 && healths[2].reconnects == 2
+            assert total_rx == 10 && stats.frames == 10
+            assert per_stream[0] == 5 && per_stream[1] == 5 && per_stream[2] == 0
+            assert stats.timeout_batches >= 1
+        }
+    }
+}
+
+test "stream mux flushes partial batches during camera outage and resumes full B-batches after reconnect" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let in_ready = std.sync.Channel.new<MuxItem<Gray8>>(16)
+        let in_free = std.sync.Channel.new<Video<Gray8>>(16)
+        let out_ready = std.sync.Channel.new<FrameBatch<Gray8>>(8)
+        defer std.sync.Channel.release(move in_ready)
+        defer std.sync.Channel.release(move in_free)
+        defer std.sync.Channel.release(move out_ready)
+
+        // max_batch = 3, batch_timeout_us = 10_000 (10 ms)
+        let cfg = StreamMuxConfig.new(3, 10_000)
+        scope {
+            let mux_task = fork { run_stream_mux(cfg, in_ready, out_ready) }
+            let prod_task = fork { run_test_reconnecting_producers(in_ready, in_free) }
+
+            let per_stream = [0u64; 3]
+            let total_rx = 0u64
+            loop {
+                let batch = match move (try out_ready.recv()) {
+                    .Ok(b) => b,
+                    .Err(_) => break,
+                }
+                for item in batch.items.view_of() {
+                    let sid = item.stream_id.to_u64()
+                    assert sid < 3
+                    per_stream[sid] += 1
+                    total_rx += 1
+                }
+                FrameBatch.recycle(in_free, move batch)
+            }
+
+            std.tasks.Task.join_ok(move prod_task)
+            let stats = std.tasks.Task.join_ok(move mux_task)
+
+            assert total_rx == 15 && stats.frames == 15
+            assert per_stream[0] == 6 && per_stream[1] == 6 && per_stream[2] == 3
+            assert stats.timeout_batches >= 1
+            assert stats.full_batches >= 1
         }
     }
 }

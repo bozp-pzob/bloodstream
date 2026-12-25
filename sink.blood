@@ -8,6 +8,14 @@ shareable extern service RtspOut {
     fn close(ctx: std.ffi.MutPtr<u8>) -> i32 = "veins_rtsp_close";
 }
 
+// C-ABI bridge for native H.264/MP4 recording (rtsp_sink.c).
+shareable extern service Mp4Out {
+    fn open(path: [u8], width: u64, height: u64, fps: u32) -> Option<std.ffi.MutPtr<u8>> = "veins_mp4_open";
+    fn push_gray8(ctx: std.ffi.MutPtr<u8>, gray: [u8], pts_us: i64) -> i32 = "veins_mp4_push_gray8";
+    fn push_rgb24(ctx: std.ffi.MutPtr<u8>, rgb: [u8], pts_us: i64) -> i32 = "veins_mp4_push_rgb24";
+    fn close(ctx: std.ffi.MutPtr<u8>) -> i32 = "veins_mp4_close";
+}
+
 /// Sink selection parsed from `--sink SPEC` or JSON config `"sink": "..."`.
 @derive(Eq)
 pub enum SinkKind {
@@ -15,8 +23,10 @@ pub enum SinkKind {
     Default
     /// Discard every processed frame with zero disk or network I/O (like GStreamer `fakesink`).
     Fake
-    /// Save final frame to a `.pgm` (Gray8) or `.ppm` (RGBA) file.
+    /// Save final frame to a `.pgm` (Gray8) or `.ppm` (RGBA/Rgb24) file.
     File { path: str }
+    /// Encode all processed frames as H.264 yuv420p into a playable `.mp4` file (`+faststart`).
+    Mp4 { path: str }
     /// Encode processed frames as H.264 and publish live over RTSP/TCP (like `rtspclientsink`).
     Rtsp { url: str }
     /// Live ANSI truecolor half-block terminal preview (`cols` x `rows` character cells).
@@ -43,9 +53,17 @@ pub fn parse_sink_spec(spec: str) -> SinkKind fails { StreamError } {
     if spec.starts_with("rtsp://") || spec.starts_with("rtsps://") {
         return .Rtsp { url: spec.clone() }
     }
+    if spec.starts_with("mp4:") {
+        let path = spec[4..].clone()
+        if path.is_empty() { fail StreamError {} }
+        return .Mp4 { path }
+    }
     if spec.starts_with("file:") {
         let path = spec[5..].clone()
         if path.is_empty() { fail StreamError {} }
+        if path.ends_with(".mp4") {
+            return .Mp4 { path }
+        }
         return .File { path }
     }
     fail StreamError {}
@@ -56,6 +74,7 @@ pub fn sink_kind_name(kind: SinkKind) -> str {
         .Default => "default",
         .Fake => "fake",
         .File { .. } => "file",
+        .Mp4 { .. } => "mp4",
         .Rtsp { .. } => "rtsp",
         .Preview { .. } => "preview",
     }
@@ -317,18 +336,100 @@ pub fn run_preview_sink_rgb24(
     (SinkStats { frames, bytes }, metrics)
 }
 
-test "sink spec parses fake, preview, rtsp, and file sinks" {
+/// Concurrent native H.264/MP4 recording sink stage driven by a bounded
+/// `FrameEdge<Gray8>`. Encodes every incoming `Video<Gray8>` frame directly
+/// via `libx264` (`ultrafast`, `yuv420p`, `movflags=+faststart`) with zero
+/// subprocesses and recycles frame buffers upstream.
+pub fn run_mp4_sink_gray8(
+    path: str,
+    width: u64,
+    height: u64,
+    metrics_enabled: bool,
+    ready: std.sync.Channel<Video<Gray8>>,
+    free: std.sync.Channel<Video<Gray8>>,
+) -> (SinkStats, StageMetrics) needs { Mp4Out, std.sys.Clock } fails { StreamError } {
+    defer FrameEdge.close_all(ready, free)
+    let .Some(ctx) = Mp4Out.open(path, width, height, 30) else { fail StreamError {} }
+    let metrics = StageMetrics.new(metrics_enabled, 4096)
+    let frames = 0u64
+    let bytes = 0u64
+    let failed = false
+    loop {
+        let .Some(frame) = FrameEdge.recv(ready) else { break }
+        let before = if metrics_enabled { std.sys.Clock.now() } else { 0u64 }
+        let rc = Mp4Out.push_gray8(ctx, frame.data, frame.pts_us)
+        let flen = frame.data.len()
+        FrameEdge.recycle(free, move frame)
+        if rc < 0 {
+            failed = true
+            break
+        }
+        if metrics_enabled {
+            metrics.record(std.sys.Clock.now() - before)
+        }
+        frames += 1
+        bytes += flen
+    }
+    let close_rc = Mp4Out.close(ctx)
+    if failed || close_rc < 0 { fail StreamError {} }
+    (SinkStats { frames, bytes }, metrics)
+}
+
+/// Concurrent full-color native H.264/MP4 recording sink stage driven by a
+/// bounded `FrameEdge<Rgb24>`. Converts `RGB24 -> YUV420P` via cached
+/// `SwsContext` (zero per-frame mallocs) and encodes directly via `libx264`
+/// (`ultrafast`, `movflags=+faststart`) while recycling buffers upstream.
+pub fn run_mp4_sink_rgb24(
+    path: str,
+    width: u64,
+    height: u64,
+    metrics_enabled: bool,
+    ready: std.sync.Channel<Video<Rgb24>>,
+    free: std.sync.Channel<Video<Rgb24>>,
+) -> (SinkStats, StageMetrics) needs { Mp4Out, std.sys.Clock } fails { StreamError } {
+    defer FrameEdge.close_all(ready, free)
+    let .Some(ctx) = Mp4Out.open(path, width, height, 30) else { fail StreamError {} }
+    let metrics = StageMetrics.new(metrics_enabled, 4096)
+    let frames = 0u64
+    let bytes = 0u64
+    let failed = false
+    loop {
+        let .Some(frame) = FrameEdge.recv(ready) else { break }
+        let before = if metrics_enabled { std.sys.Clock.now() } else { 0u64 }
+        let rc = Mp4Out.push_rgb24(ctx, frame.data, frame.pts_us)
+        let flen = frame.data.len()
+        FrameEdge.recycle(free, move frame)
+        if rc < 0 {
+            failed = true
+            break
+        }
+        if metrics_enabled {
+            metrics.record(std.sys.Clock.now() - before)
+        }
+        frames += 1
+        bytes += flen
+    }
+    let close_rc = Mp4Out.close(ctx)
+    if failed || close_rc < 0 { fail StreamError {} }
+    (SinkStats { frames, bytes }, metrics)
+}
+
+test "sink spec parses fake, preview, rtsp, mp4, and file sinks" {
     assert parse_sink_spec("fake")? == .Fake
     assert parse_sink_spec("null")? == .Fake
     assert parse_sink_spec("preview")? == .Preview { cols: 64, rows: 18 }
     assert parse_sink_spec("preview:40x12")? == .Preview { cols: 40, rows: 12 }
     assert parse_sink_spec("rtsp://127.0.0.1:8554/out")? == .Rtsp { url: "rtsp://127.0.0.1:8554/out" }
     assert parse_sink_spec("file:out.ppm")? == .File { path: "out.ppm" }
+    assert parse_sink_spec("file:out.mp4")? == .Mp4 { path: "out.mp4" }
+    assert parse_sink_spec("mp4:clip.mp4")? == .Mp4 { path: "clip.mp4" }
+    assert sink_kind_name(.Mp4 { path: "out.mp4" }) == "mp4"
 
     assert (try { parse_sink_spec("")? }).is_err()
     assert (try { parse_sink_spec("http://bad")? }).is_err()
     assert (try { parse_sink_spec("preview:2x2")? }).is_err()
     assert (try { parse_sink_spec("file:")? }).is_err()
+    assert (try { parse_sink_spec("mp4:")? }).is_err()
 }
 
 test "fake sink consumes typed frames with zero disk io" {
@@ -390,4 +491,62 @@ test "preview sink rgb24 renders true 24-bit color half-blocks with zero steady-
     assert text.contains("\x1b[38;2;250;80;20;48;2;250;80;20m\u{2580}")
     assert text.contains("\x1b[38;2;10;190;240;48;2;10;190;240m\u{2580}")
     assert text.contains("veins rgb24 preview frame=5 size=8x8 pts_us=54321")
+}
+
+test "mp4 sink records playable gray8 and rgb24 h264 mp4 files with ftyp header" {
+    provide { std.sys.Host, Mp4Out, std.tasks.PoolTasks } {
+        let gray_path = "/tmp/veins_unit_test_gray8.mp4"
+        let (gr_ready, gr_free) = FrameEdge.open<Gray8>(2)
+        defer FrameEdge.release(move gr_ready, move gr_free)
+        let gr_stats = scope {
+            let sink_task = fork { run_mp4_sink_gray8(gray_path, 64, 48, false, gr_ready, gr_free)? }
+            let pool = FramePool.new(Gray8 {})
+            let f = FramePool.take(mut pool, 64, 48, 0)
+            for n in 0u64..4 {
+                f.pts_us = (n * 33_333).to_i64()
+                for i in 0u64..f.data.len() {
+                    f.data[i] = ((i + n * 25) % 256).to_u8()
+                }
+                assert FrameEdge.dispatch(gr_ready, gr_free, f)
+            }
+            FrameEdge.close_ready(gr_ready)
+            let (st, _) = match move std.tasks.Task.join(move sink_task) {
+                .Ok(r) => r,
+                .Err(err) => fail err,
+            }
+            st
+        }
+        assert gr_stats.frames == 4 && gr_stats.bytes == 4 * 64 * 48
+        let gr_bytes = std.sys.Fs.read(gray_path)?
+        assert gr_bytes.len() > 256
+        assert gr_bytes[4] == 102u8 && gr_bytes[5] == 116u8 && gr_bytes[6] == 121u8 && gr_bytes[7] == 112u8 // "ftyp"
+
+        let rgb_path = "/tmp/veins_unit_test_rgb24.mp4"
+        let (rg_ready, rg_free) = FrameEdge.open<Rgb24>(2)
+        defer FrameEdge.release(move rg_ready, move rg_free)
+        let rg_stats = scope {
+            let sink_task = fork { run_mp4_sink_rgb24(rgb_path, 64, 48, false, rg_ready, rg_free)? }
+            let pool = FramePool.new(Rgb24 {})
+            let f = FramePool.take(mut pool, 64, 48, 0)
+            for n in 0u64..4 {
+                f.pts_us = (n * 33_333).to_i64()
+                for px in 0u64..(64 * 48) {
+                    f.data[px * 3] = ((px + n * 20) % 256).to_u8()
+                    f.data[px * 3 + 1] = ((px * 3 + 40) % 256).to_u8()
+                    f.data[px * 3 + 2] = 180u8
+                }
+                assert FrameEdge.dispatch(rg_ready, rg_free, f)
+            }
+            FrameEdge.close_ready(rg_ready)
+            let (st, _) = match move std.tasks.Task.join(move sink_task) {
+                .Ok(r) => r,
+                .Err(err) => fail err,
+            }
+            st
+        }
+        assert rg_stats.frames == 4 && rg_stats.bytes == 4 * 64 * 48 * 3
+        let rg_bytes = std.sys.Fs.read(rgb_path)?
+        assert rg_bytes.len() > 256
+        assert rg_bytes[4] == 102u8 && rg_bytes[5] == 116u8 && rg_bytes[6] == 121u8 && rg_bytes[7] == 112u8 // "ftyp"
+    }
 }

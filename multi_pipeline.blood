@@ -72,6 +72,7 @@ priv fn format_multi_log_line(
     dets: [DetBox],
     has_sgie: bool,
     sgie: [SgieResult],
+    analytics_json: str,
 ) -> str {
     let out = "{\"stream_id\":${stream_id},\"seq\":${seq},\"pts_us\":${pts_us},\"w\":${src_w},\"h\":${src_h},\"infer_us\":${inf_us}"
     if use_tracks {
@@ -99,6 +100,9 @@ priv fn format_multi_log_line(
             out = "${out}${sep}{\"det_idx\":${s.det_idx},\"cls\":${s.cls},\"score_milli\":${s.score_milli}}"
         }
         out = "${out}]"
+    }
+    if !analytics_json.is_empty() {
+        out = "${out},\"analytics\":${analytics_json}"
     }
     "${out}}\n"
 }
@@ -359,6 +363,7 @@ priv struct MultiStageConfig {
     osd_ppm_clean: bool
     metrics_enabled: bool
     log_enabled: bool
+    has_analytics: bool
 }
 
 priv struct MultiStageOutcome {
@@ -368,6 +373,10 @@ priv struct MultiStageOutcome {
     sink_stats: SinkStats
     total_tracks: u64
     active_tracks_last: u64
+    analytics_in: u64
+    analytics_out: u64
+    zone_hits: u64
+    analytics_summary: str
     last_fps_tenths: u64
     last_canvas: Option<Video<Gray8>>
     clean_rgba: Option<Video<RGBA>>
@@ -436,6 +445,52 @@ priv fn infer_graph_batch(
     out
 }
 
+priv fn format_multi_analytics_summary(
+    engines: [AnalyticsEngine],
+    zones: [ZoneRule],
+    lines: [LineRule],
+) -> (u64, u64, u64, str) {
+    let total_in = 0u64
+    let total_out = 0u64
+    let zone_hits = 0u64
+    let out = ""
+    if zones.len() > 0 {
+        out.push("zones=")
+        for zi in 0u64..zones.len() {
+            let occ = 0u64
+            let uniq = 0u64
+            let dwell = 0u64
+            for si in 0u64..engines.len() {
+                let st = engines[si].zone_stats[zi]
+                occ += st.occupancy
+                uniq += st.total_unique
+                dwell += st.dwell_frames
+            }
+            zone_hits += dwell
+            if zi > 0 { out.push(",") }
+            out.push("${zones[zi].name}:${occ}(u=${uniq},d=${dwell})")
+        }
+    }
+    if lines.len() > 0 {
+        if !out.is_empty() { out.push(" ") }
+        out.push("lines=")
+        for li in 0u64..lines.len() {
+            let inc = 0u64
+            let outc = 0u64
+            for si in 0u64..engines.len() {
+                let st = engines[si].line_stats[li]
+                inc += st.in_count
+                outc += st.out_count
+            }
+            total_in += inc
+            total_out += outc
+            if li > 0 { out.push(",") }
+            out.push("${lines[li].name}:+${inc}/-${outc}")
+        }
+    }
+    (total_in, total_out, zone_hits, out)
+}
+
 priv fn run_multi_deepstream_stage(
     cfg: MultiStageConfig,
     pgie_kind: MultiPgieKind,
@@ -444,6 +499,8 @@ priv fn run_multi_deepstream_stage(
     graph_model: GraphModel,
     has_sgie: bool,
     sgie_model: GraphModel,
+    zones: [ZoneRule],
+    lines: [LineRule],
     mux_ready: std.sync.Channel<FrameBatch<Gray8>>,
     in_free: std.sync.Channel<Video<Gray8>>,
     sink_ready: std.sync.Channel<Video<Gray8>>,
@@ -509,6 +566,10 @@ priv fn run_multi_deepstream_stage(
     let clean_tiler = StreamTiler.new(cfg.num_streams, clean_w, clean_h)
 
     let st = MultiStreamState.new(cfg.num_streams, cfg.infer_interval, cfg.track_enabled)
+    let analytics_engines = Vec.with_capacity<AnalyticsEngine>(cfg.num_streams)
+    for _ in 0u64..cfg.num_streams {
+        analytics_engines.push(AnalyticsEngine.new(zones, lines))
+    }
     let tables = NormTables.imagenet()
     let cached_w = 0u64
     let cached_h = 0u64
@@ -681,21 +742,37 @@ priv fn run_multi_deepstream_stage(
                     last_score_milli = sgie_res[0].score_milli
                 }
                 st.step_with_dets(sid, dets)
+                if cfg.has_analytics && sid < st.num_streams {
+                    analytics_engines[sid].update(st.active_tracks[sid].view_of())
+                }
                 if cfg.log_enabled {
+                    let ajson = if cfg.has_analytics && sid < st.num_streams {
+                        analytics_engines[sid].format_json()
+                    } else {
+                        ""
+                    }
                     let line = format_multi_log_line(
                         item_sid, item_seq, fpts, fw, fh, per_frame_us,
                         cfg.track_enabled, st.active_tracks[sid].view_of(), dets,
-                        has_sgie, sgie_res.view_of(),
+                        has_sgie, sgie_res.view_of(), ajson,
                     )
                     log_rows.push(InferLogRow { pts_us: fpts, line })
                 }
             } else if has_pgie {
                 st.step_skip(sid)
+                if cfg.has_analytics && sid < st.num_streams {
+                    analytics_engines[sid].update(st.active_tracks[sid].view_of())
+                }
                 if cfg.log_enabled && cfg.track_enabled {
+                    let ajson = if cfg.has_analytics && sid < st.num_streams {
+                        analytics_engines[sid].format_json()
+                    } else {
+                        ""
+                    }
                     let line = format_multi_log_line(
                         item_sid, item_seq, fpts, fw, fh, 0,
                         true, st.active_tracks[sid].view_of(), empty_dets,
-                        false, empty_sgie,
+                        false, empty_sgie, ajson,
                     )
                     log_rows.push(InferLogRow { pts_us: fpts, line })
                 }
@@ -711,6 +788,10 @@ priv fn run_multi_deepstream_stage(
                 }
                 if cfg.osd_enabled && sid < st.num_streams {
                     tiler.draw_cell_osd_gray8(item_sid, fw, fh, st.active_tracks[sid].view_of())
+                    if cfg.has_analytics {
+                        let (cx0, cy0) = tiler.cell_origin(item_sid)
+                        analytics_engines[sid].draw_cell_gray8(mut tiler.canvas, cx0, cy0, tiler.cell_w, tiler.cell_h, fw, fh)
+                    }
                 }
             } else if cfg.sink_fake {
                 if was_inf { fake_sink.push(infer_items[sub].frame) } else { fake_sink.push(skip_items[sub].frame) }
@@ -754,6 +835,10 @@ priv fn run_multi_deepstream_stage(
         for s in 0u64..st.num_streams {
             if st.cell_src_w[s] > 0 && st.cell_src_h[s] > 0 {
                 tiler.draw_cell_osd_rgba(mut rgba, s.to_u32(), st.cell_src_w[s], st.cell_src_h[s], st.active_tracks[s].view_of())
+                if cfg.has_analytics {
+                    let (cx0, cy0) = tiler.cell_origin(s.to_u32())
+                    analytics_engines[s].draw_cell_rgba(mut rgba, cx0, cy0, tiler.cell_w, tiler.cell_h, st.cell_src_w[s], st.cell_src_h[s])
+                }
             }
         }
         tiler.draw_global_hud_rgba(mut rgba, cfg.num_streams, last_fps_tenths, st.total_active_objects())
@@ -763,6 +848,11 @@ priv fn run_multi_deepstream_stage(
     }
 
     let last_canvas: Option<Video<Gray8>> = if cfg.tile_enabled { .Some(tiler.canvas) } else { .None }
+    let (analytics_in, analytics_out, zone_hits, analytics_summary) = if cfg.has_analytics {
+        format_multi_analytics_summary(analytics_engines.view_of(), zones, lines)
+    } else {
+        (0u64, 0u64, 0u64, "")
+    }
 
     MultiStageOutcome {
         infer_stats: InferStats {
@@ -777,6 +867,10 @@ priv fn run_multi_deepstream_stage(
         sink_stats: fake_sink.stats(),
         total_tracks: st.total_tracked_ids(),
         active_tracks_last: st.total_active_objects(),
+        analytics_in,
+        analytics_out,
+        zone_hits,
+        analytics_summary,
         last_fps_tenths,
         last_canvas,
         clean_rgba,
@@ -808,6 +902,7 @@ priv fn dummy_turbo_weights() -> YoloTurboWeights {
 priv fn run_multi_stream_pipeline(
     multi_inputs: [str],
     count: u64,
+    retries: u64,
     has_output: bool,
     output: str,
     filter_set: bool,
@@ -830,14 +925,17 @@ priv fn run_multi_stream_pipeline(
     tile_enabled: bool,
     tile_w: u64,
     tile_h: u64,
+    zones: [ZoneRule],
+    lines: [LineRule],
 ) needs { Decoder, RtspOut, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
     fails { StreamError, std.sys.IoError } {
+    let has_analytics = zones.len() > 0 || lines.len() > 0
     if has_output && !tile_enabled {
         std.sys.Stdio.eprintln("multi-stream file output requires --tile WxH")
         fail StreamError {}
     }
-    if (track || osd) && !onnx_enabled {
-        std.sys.Stdio.eprintln("--track/--osd requires a detection model (--aot)")
+    if (track || osd || has_analytics) && !onnx_enabled {
+        std.sys.Stdio.eprintln("--track/--osd/--zone/--line requires a detection model (--aot)")
         fail StreamError {}
     }
     if !sgie_model_path.is_empty() && (!onnx_enabled || !onnx_aot) {
@@ -939,6 +1037,7 @@ priv fn run_multi_stream_pipeline(
         osd_ppm_clean,
         metrics_enabled,
         log_enabled: !infer_log.is_empty(),
+        has_analytics,
     }
 
     let rtsp_url = match sink {
@@ -949,8 +1048,8 @@ priv fn run_multi_stream_pipeline(
     let mux_cfg = StreamMuxConfig.new(max_b, batch_timeout_us)
     let fops = active_filters.view_of()
 
-    let (decoded_total, mux_stats, outcome, stream_sink_stats, sink_metrics) = scope {
-        let decoders_task = fork { run_multi_stream_decoders(multi_inputs, count, fops, in_ready, in_free)? }
+    let (healths, mux_stats, outcome, stream_sink_stats, sink_metrics) = scope {
+        let decoders_task = fork { run_multi_stream_decoders(multi_inputs, count, retries, fops, in_ready, in_free) }
         let mux_task = fork { run_stream_mux(mux_cfg, in_ready, mux_ready) }
 
         let (out_res, ss_res, sm_res) = try {
@@ -958,7 +1057,7 @@ priv fn run_multi_stream_pipeline(
                 let sink_task = fork { run_rtsp_sink(rtsp_url, tile_w, tile_h, metrics_enabled, sink_ready, sink_free)? }
                 let oc = run_multi_deepstream_stage(
                     stage_cfg, pgie_kind, vp_weights, tb_weights, graph_model, has_sgie, sgie_model,
-                    mux_ready, in_free, sink_ready, sink_free,
+                    zones, lines, mux_ready, in_free, sink_ready, sink_free,
                 )
                 let (ss0, sm0) = match move std.tasks.Task.join(move sink_task) {
                     .Ok(r) => r,
@@ -975,7 +1074,7 @@ priv fn run_multi_stream_pipeline(
                 }
                 let oc = run_multi_deepstream_stage(
                     stage_cfg, pgie_kind, vp_weights, tb_weights, graph_model, has_sgie, sgie_model,
-                    mux_ready, in_free, sink_ready, sink_free,
+                    zones, lines, mux_ready, in_free, sink_ready, sink_free,
                 )
                 let (ss0, sm0) = match move std.tasks.Task.join(move sink_task) {
                     .Ok(r) => r,
@@ -985,7 +1084,7 @@ priv fn run_multi_stream_pipeline(
             } else {
                 let oc = run_multi_deepstream_stage(
                     stage_cfg, pgie_kind, vp_weights, tb_weights, graph_model, has_sgie, sgie_model,
-                    mux_ready, in_free, sink_ready, sink_free,
+                    zones, lines, mux_ready, in_free, sink_ready, sink_free,
                 )
                 (oc, SinkStats { frames: 0, bytes: 0 }, StageMetrics.new(false, 0))
             }
@@ -995,17 +1094,29 @@ priv fn run_multi_stream_pipeline(
                 std.sync.Channel.close(mux_ready)
                 FrameEdge.close_all(sink_ready, sink_free)
                 let _ = std.tasks.Task.join_ok(move mux_task)
-                let _ = std.tasks.Task.join(move decoders_task)
+                let _ = std.tasks.Task.join_ok(move decoders_task)
                 fail StreamError {}
             }
         }
 
         let mstats = std.tasks.Task.join_ok(move mux_task)
-        let dec = match move std.tasks.Task.join(move decoders_task) {
-            .Ok(n) => n,
-            .Err(err) => fail err,
+        let hlths = std.tasks.Task.join_ok(move decoders_task)
+        (hlths, mstats, out_res, ss_res, sm_res)
+    }
+
+    let decoded_total = 0u64
+    let total_reconnects = 0u64
+    let failed_streams = 0u64
+    for h in healths.view_of() {
+        decoded_total += h.frames
+        total_reconnects += h.reconnects
+        if h.failed {
+            failed_streams += 1
         }
-        (dec, mstats, out_res, ss_res, sm_res)
+    }
+    if decoded_total == 0 && failed_streams == num_streams {
+        std.sys.Stdio.eprintln("multi-stream: all streams failed")
+        fail StreamError {}
     }
 
     if !infer_log.is_empty() {
@@ -1033,6 +1144,9 @@ priv fn run_multi_stream_pipeline(
     }
 
     let line = "streams=$num_streams frames=${mux_stats.frames} decoded=$decoded_total batches=${mux_stats.batches} full_batches=${mux_stats.full_batches} timeout_batches=${mux_stats.timeout_batches} eof_batches=${mux_stats.eof_batches} batch_size=$max_b wall_us=$wall_us"
+    if retries > 0 || failed_streams > 0 || total_reconnects > 0 {
+        line.push(" reconnects=$total_reconnects failed_streams=$failed_streams")
+    }
     if tile_enabled {
         line.push(" tile=${tile_w}x${tile_h}")
     }
@@ -1045,6 +1159,12 @@ priv fn run_multi_stream_pipeline(
         line.push(" infer_frames=${outcome.infer_stats.frames} infer_skipped=${outcome.infer_skipped} infer_top1=${outcome.infer_stats.last_class} infer_score_milli=${outcome.infer_stats.last_score_milli} infer_us=$run_us")
         if track {
             line.push(" tracked_ids=${outcome.total_tracks} active_tracks=${outcome.active_tracks_last}")
+        }
+        if has_analytics {
+            line.push(" analytics_in=${outcome.analytics_in} analytics_out=${outcome.analytics_out} zone_hits=${outcome.zone_hits}")
+            if !outcome.analytics_summary.is_empty() {
+                line.push(" ${outcome.analytics_summary}")
+            }
         }
     }
     line.push("\n")

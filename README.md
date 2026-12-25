@@ -25,9 +25,9 @@ make build
 ./veins --filter invert --sink rtsp://127.0.0.1:8554/out rtsp://127.0.0.1:8554/in 300
 ./veins --onnx .deps/models/mobilenetv2-12-int8.onnx --onnx-workers 4 --onnx-threads 1 --fakesink --metrics sample.mp4 120
 ./veins --aot .deps/models/squeezenet1.1.veinsw --onnx-workers 4 --motion-threshold 5 --fakesink --metrics sample.mp4 120
-./veins --color --aot .deps/models/yolov8n_turbo_rgb.veinsy --aot-size 640 --infer-interval 3 --track --osd --sink rtsp://127.0.0.1:8554/color sample.mp4 200
-./veins --multi-in cam1.mp4,cam2.mp4,cam3.mp4,cam4.mp4 --batch-size 4 --infer-interval 3 --track --osd --tile 1280x720 --aot .deps/models/yolov8n_vpmadd.veinsy --aot-size 640 --sink rtsp://127.0.0.1:8554/tiled 120
-./veins --aot .deps/models/yolov8n_640_vpmadd.veinsm --sgie .deps/models/mobilenetv2.veinsm --onnx-threads 4 --fakesink sample.mp4 60
+./veins --color --aot .deps/models/yolov8n_vpmadd_rgb.veinsy --aot-size 640 --infer-interval 3 --track --osd --zone lot=360,160,740,420 --line gate=480,100,480,420 --sink file:out.mp4 sample.mp4 200
+./veins --color --multi-in cam1.mp4,cam2.mp4,cam3.mp4,cam4.mp4 --batch-size 4 --infer-interval 3 --track --osd --zone lot=360,160,740,420 --line gate=480,100,480,420 --tile 1280x720 --aot .deps/models/yolov8n_vpmadd_rgb.veinsy --aot-size 640 --sink file:quad_color.mp4 120
+./veins --aot .deps/models/yolov8n_640_int8_vpmadd.veinsm --sgie .deps/models/mobilenetv2_qdq_vpmadd.veinsm --onnx-threads 4 --fakesink sample.mp4 60
 ./veins --config pipeline.json
 ./veins rtsp://127.0.0.1:8554/stream 150 preview.pgm
 ./veins --decode-only rtsp://127.0.0.1:8554/stream 150
@@ -74,7 +74,10 @@ avoid credentials in command-line arguments.
   - `preview` or `preview:WxH` (shortcut `--preview`): renders a live ANSI
     24-bit truecolor Unicode half-block (`▀`) preview with status bar over
     `FrameEdge<Gray8>` using a reusable zero-alloc frame buffer.
-  - `file:PATH`: saves the final frame to `PATH` (`.pgm` or `.ppm`).
+  - `file:PATH`: saves the final frame to `PATH` (`.pgm` or `.ppm`), OR when
+    `PATH` ends in `.mp4` encodes the entire live stream (Gray8 or full-color
+    `Rgb24`, single-camera or multi-camera tiled mosaic) directly to playable
+    H.264 `yuv420p` MP4 (`+faststart`) on a concurrent Blood task via `Mp4Out`.
 - `--onnx MODEL.onnx` attaches a concurrent ONNX Runtime inference stage over
   `FrameEdge<Gray8>` (`dlopen("libonnxruntime.so")`, so builds without ONNX
   Runtime stay independent). Blood preprocesses `Video<Gray8>` to NCHW `f32`
@@ -89,8 +92,11 @@ avoid credentials in command-line arguments.
   pure-Blood AOT inference engines with zero `libonnxruntime.so` and zero C
   inference code:
   - `.veinsm` (`aot_graph.blood`, compiled from **any** standard vision ONNX
-    graph via `tools/compile_onnx.py` — tested on MobileNetV2, SqueezeNet 1.1,
-    and YOLOv8n): general static-liveness DAG runtime with Conv+BN folding,
+    graph via `tools/compile_onnx.py` — tested on FP32/INT8/QDQ MobileNetV2,
+    SqueezeNet 1.1, YOLOv8n, and ViT/Attention blocks): general static-liveness
+    DAG runtime with Conv+BN folding, native INT8-QDQ / `ConvInteger` /
+    `QLinear*` lowering, Vision Transformer / YOLOv11 ops (`Transpose`,
+    `BatchedMatMul`, `Softmax`, `LayerNorm`, `Elemwise` + AVX2 `GELU`, `Pad`),
     `4×24` FP32 & `W11A12` `2×16_d2` `vpmaddwd`, direct zero-`im2col` `3×3 s=2`
     (FP32 & `W10A12` `vpmaddwd`), Winograd `F(4x4, 3x3)`, AVX2 depthwise `3×3`,
     separable `5×5` MaxPool, automatic factored `Resize2x+Concat+1×1` &
@@ -119,6 +125,9 @@ avoid credentials in command-line arguments.
     - `--dtype turbo-rgb` (`VNY80006`, 29.9 MB, **native full-color RGB24**):
       keeps the full 3-channel RGB `model.0` stem (`K=27`) for `--color`
       pipelines (`0`-px / `0`-milli exact match vs ONNX Runtime RGB).
+    - `--dtype vpmadd-rgb` (`VNY80007`, 16.5 MB, **full-color 41-layer `vpmaddwd`**):
+      combines the 3-channel RGB24 `model.0` stem with all 41 `vpmaddwd` heavy
+      layers (45% smaller weights and fastest 4-cam color throughput at `1088`).
     - `--dtype vpmadd` (`VNY80005`, 16.5 MB, **41-layer 256-bit `vpmaddwd`**, 0.998 IoU):
       compiles 41/63 heavy layers (18 Winograd `F(4x4)` + 19 `1×1` in `W11A12`,
       plus 4 direct zero-`im2col` `3×3 s=2` layers in `W10A12`) to overflow-proof
@@ -140,12 +149,20 @@ avoid credentials in command-line arguments.
     running full detection every `N`th frame and Kalman prediction in `< 50 us`
     on intermediate frames.
   - `--in URL` (repeatable) / `--multi-in URL1,URL2,...`, `--batch-size B`
-    (1–8), `--batch-timeout-us US`, and `--tile WxH`: Pure-Blood lockstep
-    `StreamMux` (`mux.blood`), AVX2 SIMD `StreamTiler` with native-resolution
-    per-cell OSD & `CAM 0..N` badges (`tiler.blood`), per-camera ByteTrack +
-    `--infer-interval` (`multi_pipeline.blood`), and true `B`-frame batched
-    YOLOv8n / `.veinsm` + `--sgie` feeding `RtspSink`, `PreviewSink`, `FakeSink`,
-    or PGM/PPM output (also configurable via JSON `--config`).
+    (1–8), `--batch-timeout-us US`, `--reconnect N`, and `--tile WxH`: Pure-Blood
+    lockstep `StreamMux` with per-stream fault-isolated reconnect (`mux.blood`),
+    AVX2 SIMD `StreamTiler` / `StreamTilerRgb24` with native-resolution per-cell
+    OSD & `CAM 0..N` badges (`tiler.blood`, `multi_color.blood`), per-camera
+    ByteTrack + `--infer-interval` (`multi_pipeline.blood`), and true `B`-frame
+    batched YOLOv8n (`VNY80004/5/6/7`) / `.veinsm` + `--sgie` feeding native
+    H.264 `.mp4`, `RtspSink`, `PreviewSink`, `FakeSink`, or PGM/PPM output
+    (also configurable via JSON `--config`).
+  - `--zone NAME=x1,y1,x2,y2[:cls]` (or polygon `NAME=x1,y1;x2,y2;x3,y3[:cls]`)
+    and `--line NAME=x1,y1,x2,y2[:cls]` (repeatable, or `"zones"`/`"lines"` in
+    `--config`): zero-alloc Pure-Blood spatial analytics (`analytics.blood`) with
+    live occupancy/unique/dwell tracking, oriented debounced IN/OUT tripwire
+    counters, OSD overlays (Gray8, RGBA, Rgb24, and tiled cells), and JSONL
+    `"analytics"` enrichment.
   - All engines support `--onnx-workers`, `--motion-threshold`, `--infer-log PATH`
     (lock-free `pts_us`-sorted JSONL), and JSON `--config`.
 

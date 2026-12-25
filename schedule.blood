@@ -244,6 +244,8 @@ pub struct PipelineConfig {
     pub tile_enabled: bool
     pub tile_w: u64
     pub tile_h: u64
+    pub zones: Vec<ZoneRule>
+    pub lines: Vec<LineRule>
 }
 
 pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamError } {
@@ -376,6 +378,22 @@ pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamE
             tile_w = tw
             tile_h = th
         }
+        let zones: Vec<ZoneRule> = []
+        if root.opt_field("zones")? is .Some(arr) {
+            if !(arr.kind()? is .Array) { fail StreamError {} }
+            while arr.next_elem()? is .Some(elem) {
+                let spec = elem.as_str()?
+                zones.push(parse_zone_spec(spec)?)
+            }
+        }
+        let lines: Vec<LineRule> = []
+        if root.opt_field("lines")? is .Some(arr) {
+            if !(arr.kind()? is .Array) { fail StreamError {} }
+            while arr.next_elem()? is .Some(elem) {
+                let spec = elem.as_str()?
+                lines.push(parse_line_spec(spec)?)
+            }
+        }
 
         PipelineConfig {
             has_input,
@@ -416,6 +434,8 @@ pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamE
             tile_enabled,
             tile_w,
             tile_h,
+            zones,
+            lines,
         }
     } catch {
         std.json.Bad { .. } => fail StreamError {},
@@ -543,4 +563,32 @@ test "pipeline json config parses multi_in, batch_size, batch_timeout_us, and ti
     assert (try { parse_pipeline_config("{\"batch_size\": 9}")? }).is_err()
     assert (try { parse_pipeline_config("{\"batch_timeout_us\": 5000001}")? }).is_err()
     assert (try { parse_pipeline_config("{\"tile\": \"bad\"}")? }).is_err()
+}
+
+test "pipeline json config parses analytics zones and tripwire lines arrays" {
+    let raw = """
+    {
+      "input": "clip.mp4",
+      "track": true,
+      "osd": true,
+      "zones": [
+        "driveway=400,200,760,430",
+        "entry=0,0;200,0;200,150;0,150:0"
+      ],
+      "lines": [
+        "gate=500,200,500,430",
+        "cars=100,300,600,300:2"
+      ]
+    }
+    """
+    let cfg = parse_pipeline_config(raw)?
+    assert cfg.zones.len() == 2
+    assert cfg.zones[0].name == "driveway" && cfg.zones[0].is_rect && cfg.zones[0].cls_filter == -1
+    assert cfg.zones[1].name == "entry" && !cfg.zones[1].is_rect && cfg.zones[1].cls_filter == 0
+    assert cfg.lines.len() == 2
+    assert cfg.lines[0].name == "gate" && cfg.lines[0].x1 == 500 && cfg.lines[0].cls_filter == -1
+    assert cfg.lines[1].name == "cars" && cfg.lines[1].cls_filter == 2
+
+    assert (try { parse_pipeline_config("{\"zones\": [\"invalid\"]}")? }).is_err()
+    assert (try { parse_pipeline_config("{\"lines\": [\"bad=10,10,10,10\"]}")? }).is_err()
 }

@@ -1,0 +1,2009 @@
+namespace veins
+
+// Pure-Blood Full-Color Multi-Camera DeepStream Pipeline (`--color --multi-in`).
+//
+// Executes the complete full-color multi-camera video & AI pipeline in Pure Blood:
+//   Decode x N (Rgb24) -> StreamMux (Rgb24) -> Batched PGIE (VNY80006 native RGB24
+//      / VNY80005 vpmaddwd / VNY80004 Turbo / .veinsm RGB)
+//   -> DeepStream --infer-interval N (Kalman predict on skipped frames)
+//   -> Per-Stream ByteTrack[0..N] -> Optional SGIE (.veinsm ROI cascade)
+//   -> StreamTilerRgb24 (1x2 / 2x2 / 3x3 / 4x4) + Native Per-Cell Color OSD + Global HUD
+//   -> Sink (mp4 / rtsp_rgb24 / preview_rgb24 / ppm|pgm / fake)
+//
+// Also hosts `run_multi_gray8_mp4_pipeline` so Gray8 multi-camera pipelines can
+// record playable H.264 `.mp4` output directly without touching `multi_pipeline.blood`.
+
+// ============================================================================
+// Multi-Stream RGB24 Pool Acquisition, Concurrent Decoders & StreamMux
+// ============================================================================
+
+/// Acquires a recycled `Video<Rgb24>` from `free` (resizing only if geometry
+/// changed), or allocates a fresh buffer if `free` is currently empty.
+pub fn acquire_pooled_rgb24(
+    free: std.sync.Channel<Video<Rgb24>>,
+    width: u64,
+    height: u64,
+    pts_us: i64,
+) -> Video<Rgb24> {
+    let needed = Rgb24.frame_bytes(width, height)
+    match move free.try_recv() {
+        .Ok(existing) => {
+            if existing.data.len() != needed {
+                std.Vec.resize_u8(mut existing.data, needed, 0)
+            }
+            existing.width = width
+            existing.height = height
+            existing.stride = Rgb24.row_stride(width)
+            existing.pts_us = pts_us
+            existing
+        }
+        .Err(_) => {
+            let buf = Vec.with_capacity_u8(needed)
+            std.Vec.resize_u8(mut buf, needed, 0)
+            Video<Rgb24> {
+                fmt: Rgb24 {},
+                width,
+                height,
+                stride: Rgb24.row_stride(width),
+                pts_us,
+                data: buf,
+            }
+        }
+    }
+}
+
+priv fn decode_session_rgb24_into_mux(
+    ctx: std.ffi.MutPtr<u8>,
+    stream_id: u32,
+    mut seq: u64,
+    limit: u64,
+    in_ready: std.sync.Channel<MuxItem<Rgb24>>,
+    in_free: std.sync.Channel<Video<Rgb24>>,
+) -> i32 needs { Decoder } {
+    defer Decoder.close(ctx)
+    let width = Decoder.width(ctx)
+    let height = Decoder.height(ctx)
+    let frame_bytes = Rgb24.frame_bytes(width, height)
+
+    while seq < limit {
+        let rc = Decoder.next(ctx, 0u32)
+        if rc == 0 { return 1i32 }
+        if rc < 0 { return -1i32 }
+        let stamp = Decoder.pts(ctx, 0u32)
+        let target = acquire_pooled_rgb24(in_free, width, height, stamp)
+        if Decoder.render_rgb24(ctx, 0u32, mut target.data.slice_mut(0, frame_bytes)) < 0 {
+            let _ = in_free.try_send(move target)
+            return -1i32
+        }
+        seq += 1
+        let item = MuxItem<Rgb24> {
+            stream_id,
+            seq,
+            frame: target,
+        }
+        match move in_ready.send(move item) {
+            .Ok(_) => {}
+            .Err(_) => return 0i32,
+        }
+    }
+    0i32
+}
+
+priv fn decode_one_stream_rgb24_into_mux(
+    stream_id: u32,
+    url: str,
+    limit: u64,
+    retries: u64,
+    in_ready: std.sync.Channel<MuxItem<Rgb24>>,
+    in_free: std.sync.Channel<Video<Rgb24>>,
+) -> StreamHealth needs { Decoder, std.sys.Clock, std.sys.Stdio } {
+    let is_rtsp = url.starts_with("rtsp://") || url.starts_with("rtsps://")
+    let seq = 0u64
+    let reconnects = 0u64
+    let delay_ms = 250i64
+    let failed = false
+
+    loop {
+        if Decoder.open(url, 0u32) is .Some(ctx) {
+            let before_seq = seq
+            let status = decode_session_rgb24_into_mux(ctx, stream_id, mut seq, limit, in_ready, in_free)
+            if status == 0 {
+                break
+            }
+            if status == 1 && !is_rtsp && seq > 0 {
+                break
+            }
+            if seq > before_seq {
+                delay_ms = 250i64
+            }
+            if reconnects >= retries {
+                if status < 0 || seq == 0 {
+                    failed = true
+                    std.sys.Stdio.eprintln("stream=$stream_id failed=true reconnects=$reconnects frames=$seq")
+                }
+                break
+            }
+        } else {
+            if reconnects >= retries {
+                failed = true
+                std.sys.Stdio.eprintln("stream=$stream_id failed=true reconnects=$reconnects frames=$seq")
+                break
+            }
+        }
+        reconnects += 1
+        std.sys.Stdio.eprintln("stream=$stream_id reconnect=$reconnects delay_ms=$delay_ms frames=$seq")
+        std.sys.Clock.sleep(std.time.millis(delay_ms))
+        if delay_ms < 4000 {
+            delay_ms *= 2
+        }
+    }
+
+    StreamHealth {
+        stream_id,
+        frames: seq,
+        reconnects,
+        failed,
+    }
+}
+
+priv fn spawn_mux_decoders_rgb24_from(
+    urls: [str],
+    idx: u64,
+    limit: u64,
+    retries: u64,
+    in_ready: std.sync.Channel<MuxItem<Rgb24>>,
+    in_free: std.sync.Channel<Video<Rgb24>>,
+) -> Vec<StreamHealth> needs { Decoder, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if idx >= urls.len() {
+        return []
+    }
+    let url = urls[idx].clone()
+    let sid = idx.to_u32()
+    if idx + 1 == urls.len() {
+        let h = decode_one_stream_rgb24_into_mux(sid, url, limit, retries, in_ready, in_free)
+        return [h]
+    }
+    scope {
+        let task = fork { decode_one_stream_rgb24_into_mux(sid, url, limit, retries, in_ready, in_free) }
+        let rest = spawn_mux_decoders_rgb24_from(urls, idx + 1, limit, retries, in_ready, in_free)
+        let first = std.tasks.Task.join_ok(move task)
+        let out = Vec.with_capacity<StreamHealth>(rest.len() + 1)
+        out.push(first)
+        for item in rest.view_of() {
+            out.push(item)
+        }
+        out
+    }
+}
+
+/// Decodes `N` concurrent RTSP or file streams directly into recycled
+/// `Video<Rgb24>` buffers (`Decoder.render_rgb24`) with per-stream fault
+/// isolation and exponential backoff reconnects, closing `in_ready` only
+/// after all `N` streams finish (zero frame loss).
+pub fn run_multi_stream_decoders_rgb24(
+    urls: [str],
+    limit_per_stream: u64,
+    retries: u64,
+    in_ready: std.sync.Channel<MuxItem<Rgb24>>,
+    in_free: std.sync.Channel<Video<Rgb24>>,
+) -> Vec<StreamHealth> needs { Decoder, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    defer std.sync.Channel.close(in_ready)
+    spawn_mux_decoders_rgb24_from(urls, 0, limit_per_stream, retries, in_ready, in_free)
+}
+
+/// Lockstep unique-`stream_id` micro-batching `StreamMux` for `Video<Rgb24>`
+/// streams with time-bounded flush and zero-loss EOF drain.
+pub fn run_stream_mux_rgb24(
+    cfg: StreamMuxConfig,
+    in_ready: std.sync.Channel<MuxItem<Rgb24>>,
+    out_ready: std.sync.Channel<FrameBatch<Rgb24>>,
+) -> StreamMuxStats needs { std.sys.Clock } {
+    run_stream_mux(cfg, in_ready, out_ready)
+}
+
+// ============================================================================
+// StreamTilerRgb24: Zero-Alloc AVX2 SIMD 24-bit RGB Grid Composer & Color OSD
+// ============================================================================
+
+priv fn build_resize_x3_lut(src_w: u64, dst_w: u64) -> Vec<u64> {
+    let lut = build_resize_lut(src_w, dst_w)
+    for elem in mut lut {
+        elem = elem * 3
+    }
+    lut
+}
+
+/// AVX2 `u8x32` nearest-neighbor row-LUT resize & blit of a `Video<Rgb24>`
+/// frame into cell `(dst_x0, dst_y0, cell_w, cell_h)` of `dst`.
+/// `x3_lut` holds pre-multiplied `src_x * 3` byte offsets. Zero heap allocs.
+pub fn blit_cell_rgb24_simd(
+    src: [u8],
+    src_stride: u64,
+    src_w: u64,
+    src_h: u64,
+    cell_w: u64,
+    cell_h: u64,
+    x3_lut: [u64],
+    y_lut: [u64],
+    mut dst: [u8],
+    dst_stride: u64,
+    dst_x0: u64,
+    dst_y0: u64,
+) {
+    assert x3_lut.len() == cell_w && y_lut.len() == cell_h
+    let dst_x3 = dst_x0 * 3
+    if src_w == cell_w && src_h == cell_h {
+        let row_bytes = cell_w * 3
+        for dy in 0u64..cell_h {
+            let s_row = dy * src_stride
+            let d_row = (dst_y0 + dy) * dst_stride + dst_x3
+            let off = 0u64
+            while row_bytes - off >= 32 {
+                let v = std.simd.u8x32.load_slice(src, s_row + off)
+                std.simd.u8x32.store_slice(v, mut dst, d_row + off)
+                off += 32
+            }
+            while off < row_bytes {
+                dst[d_row + off] = src[s_row + off]
+                off += 1
+            }
+        }
+        return
+    }
+
+    // General LUT resize/blit emitting 32 RGB24 pixels (= 96 bytes = 3 x u8x32 AVX2 stores).
+    let blk = [0u8; 96]
+    for dy in 0u64..cell_h {
+        let s_row = y_lut[dy] * src_stride
+        let d_row = (dst_y0 + dy) * dst_stride + dst_x3
+        let dx = 0u64
+        while cell_w - dx >= 32 {
+            let bp = 0u64
+            for k in 0u64..32 {
+                let sp = s_row + x3_lut[dx + k]
+                blk[bp] = src[sp]
+                blk[bp + 1] = src[sp + 1]
+                blk[bp + 2] = src[sp + 2]
+                bp += 3
+            }
+            let d_off = d_row + dx * 3
+            std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(blk, 0), mut dst, d_off)
+            std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(blk, 32), mut dst, d_off + 32)
+            std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(blk, 64), mut dst, d_off + 64)
+            dx += 32
+        }
+        while dx < cell_w {
+            let sp = s_row + x3_lut[dx]
+            let dp = d_row + dx * 3
+            dst[dp] = src[sp]
+            dst[dp + 1] = src[sp + 1]
+            dst[dp + 2] = src[sp + 2]
+            dx += 1
+        }
+    }
+}
+
+/// Stateful pure-Blood multi-stream `Rgb24` tiler with pre-allocated composite
+/// full-color canvas, crisp 2px borders, and cached per-slot resize LUTs
+/// (zero steady-state heap allocations).
+pub struct StreamTilerRgb24 {
+    pub rows: u64
+    pub cols: u64
+    pub canvas_w: u64
+    pub canvas_h: u64
+    pub border_px: u64
+    pub border_color: Rgb
+    pub cell_w: u64
+    pub cell_h: u64
+    pub canvas: Video<Rgb24>
+    priv slot_src_w: Vec<u64>
+    priv slot_src_h: Vec<u64>
+    priv slot_x3_luts: Vec<Vec<u64>>
+    priv slot_y_luts: Vec<Vec<u64>>
+}
+
+/// Creates a `StreamTilerRgb24` with an explicit `(rows, cols)` grid and border style.
+pub fn StreamTilerRgb24.with_grid(
+    rows: u64,
+    cols: u64,
+    canvas_w: u64,
+    canvas_h: u64,
+    border_px: u64,
+    border_color: Rgb,
+) -> StreamTilerRgb24 {
+    let eff_r = if rows == 0 { 1u64 } else { rows }
+    let eff_c = if cols == 0 { 1u64 } else { cols }
+    let total_bx = (eff_c + 1) * border_px
+    let total_by = (eff_r + 1) * border_px
+    assert canvas_w > total_bx && canvas_h > total_by
+    let cell_w = (canvas_w - total_bx) / eff_c
+    let cell_h = (canvas_h - total_by) / eff_r
+    assert cell_w > 0 && cell_h > 0
+
+    let stride = Rgb24.row_stride(canvas_w)
+    let total_bytes = Rgb24.frame_bytes(canvas_w, canvas_h)
+    let buf = Vec.with_capacity_u8(total_bytes)
+    std.Vec.resize_u8(mut buf, total_bytes, 0)
+    // Fill entire canvas with border color using AVX2 3x u8x32 stores, then clear cell interiors.
+    let black = Rgb { r: 0, g: 0, b: 0 }
+    for y in 0u64..canvas_h {
+        simd_fill_rgb24_span(mut buf.slice_mut(0, total_bytes), y * stride, canvas_w, border_color)
+    }
+    for r in 0u64..eff_r {
+        let y0 = border_px + r * (cell_h + border_px)
+        for c in 0u64..eff_c {
+            let x0 = border_px + c * (cell_w + border_px)
+            for dy in 0u64..cell_h {
+                let row_off = (y0 + dy) * stride + x0 * 3
+                simd_fill_rgb24_span(mut buf.slice_mut(0, total_bytes), row_off, cell_w, black)
+            }
+        }
+    }
+
+    let canvas = Video<Rgb24> {
+        fmt: Rgb24 {},
+        width: canvas_w,
+        height: canvas_h,
+        stride,
+        pts_us: 0,
+        data: buf,
+    }
+    let slots = eff_r * eff_c
+    let slot_src_w = Vec.with_capacity<u64>(slots)
+    let slot_src_h = Vec.with_capacity<u64>(slots)
+    let slot_x3_luts = Vec.with_capacity<Vec<u64>>(slots)
+    let slot_y_luts = Vec.with_capacity<Vec<u64>>(slots)
+    for _ in 0u64..slots {
+        slot_src_w.push(0u64)
+        slot_src_h.push(0u64)
+        slot_x3_luts.push(Vec.new<u64>())
+        slot_y_luts.push(Vec.new<u64>())
+    }
+    StreamTilerRgb24 {
+        rows: eff_r,
+        cols: eff_c,
+        canvas_w,
+        canvas_h,
+        border_px,
+        border_color,
+        cell_w,
+        cell_h,
+        canvas,
+        slot_src_w,
+        slot_src_h,
+        slot_x3_luts,
+        slot_y_luts,
+    }
+}
+
+/// Creates a `StreamTilerRgb24` with auto-grid from `num_streams` and crisp 2px borders.
+pub fn StreamTilerRgb24.new(num_streams: u64, canvas_w: u64, canvas_h: u64) -> StreamTilerRgb24 {
+    let (rows, cols) = auto_tile_grid(num_streams)
+    let border_c = Rgb { r: 180, g: 195, b: 215 }
+    StreamTilerRgb24.with_grid(rows, cols, canvas_w, canvas_h, 2u64, border_c)
+}
+
+/// Returns the `(x0, y0)` top-left pixel coordinates for `stream_id`'s cell.
+pub fn StreamTilerRgb24.cell_origin(tiler: StreamTilerRgb24, stream_id: u32) -> (u64, u64) {
+    let slot = stream_id.to_u64()
+    let r = slot / tiler.cols
+    let c = slot % tiler.cols
+    let x0 = tiler.border_px + c * (tiler.cell_w + tiler.border_px)
+    let y0 = tiler.border_px + r * (tiler.cell_h + tiler.border_px)
+    (x0, y0)
+}
+
+/// Pre-builds cached resize LUTs for `stream_id` at `(src_w, src_h)`.
+/// Calling again with the same dimensions is a zero-allocation no-op.
+pub fn StreamTilerRgb24.warm_slot(mut tiler: StreamTilerRgb24, stream_id: u32, src_w: u64, src_h: u64) {
+    let slot = stream_id.to_u64()
+    if slot >= tiler.rows * tiler.cols { return }
+    if tiler.slot_src_w[slot] == src_w && tiler.slot_src_h[slot] == src_h {
+        return
+    }
+    tiler.slot_x3_luts[slot] = build_resize_x3_lut(src_w, tiler.cell_w)
+    tiler.slot_y_luts[slot] = build_resize_lut(src_h, tiler.cell_h)
+    tiler.slot_src_w[slot] = src_w
+    tiler.slot_src_h[slot] = src_h
+}
+
+/// Blits one stream's `Video<Rgb24>` frame into its assigned grid cell.
+/// Zero heap allocations once the stream's geometry has been warmed.
+pub fn StreamTilerRgb24.blit_stream(mut tiler: StreamTilerRgb24, stream_id: u32, frame: Video<Rgb24>) {
+    let slot = stream_id.to_u64()
+    if slot >= tiler.rows * tiler.cols { return }
+    tiler.warm_slot(stream_id, frame.width, frame.height)
+    let (x0, y0) = tiler.cell_origin(stream_id)
+    let total = tiler.canvas.data.len()
+    blit_cell_rgb24_simd(
+        frame.data.view_of(),
+        frame.stride,
+        frame.width,
+        frame.height,
+        tiler.cell_w,
+        tiler.cell_h,
+        tiler.slot_x3_luts[slot].view_of(),
+        tiler.slot_y_luts[slot].view_of(),
+        mut tiler.canvas.data.slice_mut(0, total),
+        tiler.canvas.stride,
+        x0,
+        y0,
+    )
+    tiler.canvas.pts_us = frame.pts_us
+}
+
+/// Composes all `Video<Rgb24>` frames in `batch` into their respective cells
+/// on the composite canvas. Zero heap allocations once warmed.
+pub fn StreamTilerRgb24.compose_batch(mut tiler: StreamTilerRgb24, batch: FrameBatch<Rgb24>) {
+    for item in batch.items.view_of() {
+        tiler.blit_stream(item.stream_id, item.frame)
+    }
+}
+
+/// Draws crisp native-resolution full-color OSD annotations (per-class vivid
+/// 2px boxes + 1px dark outer hairline, 5x7 label pills with adaptive text
+/// contrast, curved dotted Kalman trajectory trails, and top-right `CAM N`
+/// corner badges) directly inside `stream_id`'s cell on `tiler.canvas` with
+/// zero heap allocations.
+pub fn StreamTilerRgb24.draw_cell_osd_rgb24(
+    mut tiler: StreamTilerRgb24,
+    stream_id: u32,
+    src_w: u64,
+    src_h: u64,
+    tracks: [TrackedBox],
+) {
+    let slot = stream_id.to_u64()
+    if slot >= tiler.rows * tiler.cols || src_w == 0 || src_h == 0 { return }
+    let (x0, y0) = tiler.cell_origin(stream_id)
+    let cw = tiler.cell_w
+    let ch = tiler.cell_h
+    let x_end = x0 + cw
+    let y_end = y0 + ch
+    if cw == 0 || ch == 0 || x_end > tiler.canvas.width || y_end > tiler.canvas.height { return }
+
+    let dark = Rgb { r: 16, g: 16, b: 18 }
+    let white = Rgb { r: 250, g: 250, b: 252 }
+    let border_c = Rgb { r: 180, g: 195, b: 215 }
+    let label_buf = [0u8; 64]
+    let max_chars = if cw > 4 { (cw - 4) / 6 } else { 0u64 }
+
+    for ti in 0u64..tracks.len() {
+        let b = tracks[ti]
+        if b.x2 <= b.x1 || b.y2 <= b.y1 { continue }
+        let sx1 = clamp_coord(b.x1, src_w)
+        let sy1 = clamp_coord(b.y1, src_h)
+        let sx2 = clamp_coord(b.x2, src_w)
+        let sy2 = clamp_coord(b.y2, src_h)
+        if sx2 <= sx1 || sy2 <= sy1 { continue }
+
+        let cx1 = x0 + (sx1 * cw) / src_w
+        let cy1 = y0 + (sy1 * ch) / src_h
+        let raw_x2 = x0 + (sx2 * cw) / src_w
+        let raw_y2 = y0 + (sy2 * ch) / src_h
+        let cx2 = if raw_x2 <= cx1 {
+            if cx1 + 1 <= x_end { cx1 + 1 } else { x_end }
+        } else if raw_x2 > x_end { x_end } else { raw_x2 }
+        let cy2 = if raw_y2 <= cy1 {
+            if cy1 + 1 <= y_end { cy1 + 1 } else { y_end }
+        } else if raw_y2 > y_end { y_end } else { raw_y2 }
+        if cx2 <= cx1 || cy2 <= cy1 { continue }
+
+        let color = osd_class_color(b.cls)
+
+        // 1. Curved dotted Kalman trajectory trail clamped cleanly inside cell.
+        if b.trail_len > 1 {
+            for pi in 0u64..b.trail_len {
+                let (px_i, py_i) = TrackedBox.trail_point(b, pi)
+                if px_i < 0 || py_i < 0 { continue }
+                let px_u = px_i.to_u64()
+                let py_u = py_i.to_u64()
+                if px_u >= src_w || py_u >= src_h { continue }
+                let tx = x0 + (px_u * cw) / src_w
+                let ty = y0 + (py_u * ch) / src_h
+                if tx >= x_end || ty >= y_end { continue }
+                let dx1 = if tx > x0 { tx - 1 } else { x0 }
+                let dy1 = if ty > y0 { ty - 1 } else { y0 }
+                let dx2 = if tx + 2 <= x_end { tx + 2 } else { x_end }
+                let dy2 = if ty + 2 <= y_end { ty + 2 } else { y_end }
+                rgb24_fill_rect(mut tiler.canvas, dx1, dy1, dx2, dy2, color)
+            }
+        }
+
+        // 2. High-contrast 1px dark outer hairline + crisp 2px class-colored box border.
+        let ox1 = if cx1 > x0 { cx1 - 1 } else { x0 }
+        let oy1 = if cy1 > y0 { cy1 - 1 } else { y0 }
+        let ox2 = if cx2 < x_end { cx2 + 1 } else { x_end }
+        let oy2 = if cy2 < y_end { cy2 + 1 } else { y_end }
+        rgb24_draw_rect_outline(mut tiler.canvas, ox1, oy1, ox2, oy2, 1, dark)
+        rgb24_draw_rect_outline(mut tiler.canvas, cx1, cy1, cx2, cy2, 2, color)
+
+        // 3. Native-resolution 5x7 colored label pill clamped inside the cell.
+        let full_len = format_track_label(b, mut label_buf)
+        let draw_len = if full_len <= max_chars { full_len } else { max_chars }
+        if draw_len > 0 && ch >= 11 {
+            let pill_w = draw_len * 6 + 4
+            let pill_h = 11u64
+            let pill_x = if cx1 + pill_w <= x_end { cx1 } else if pill_w <= cw { x_end - pill_w } else { x0 }
+            let pill_y = if cy1 >= y0 + pill_h { cy1 - pill_h } else if cy1 + pill_h <= y_end { cy1 } else { y0 }
+            let pill_x2 = if pill_x + pill_w <= x_end { pill_x + pill_w } else { x_end }
+            let pill_y2 = if pill_y + pill_h <= y_end { pill_y + pill_h } else { y_end }
+            rgb24_fill_rect(mut tiler.canvas, pill_x, pill_y, pill_x2, pill_y2, color)
+            let luma = color.r.to_u64() * 77 + color.g.to_u64() * 150 + color.b.to_u64() * 29
+            let fg = if luma > 34000 { dark } else { white }
+            rgb24_draw_text(mut tiler.canvas, pill_x + 2, pill_y + 2, label_buf[0..draw_len], fg)
+        }
+    }
+
+    // 4. Crisp `CAM N` badge in top-right corner of cell (never collides with top-left global HUD).
+    let tag_buf = [0u8; 64]
+    let tag_len = format_cam_tag(stream_id, mut tag_buf)
+    let tag_w = tag_len * 6 + 8
+    let tag_h = 13u64
+    if cw >= tag_w + 4 && ch >= tag_h + 4 {
+        let tag_x = x_end - tag_w - 2
+        let tag_y = y0 + 2
+        rgb24_fill_rect(mut tiler.canvas, tag_x, tag_y, tag_x + tag_w, tag_y + tag_h, dark)
+        rgb24_draw_rect_outline(mut tiler.canvas, tag_x, tag_y, tag_x + tag_w, tag_y + tag_h, 1, border_c)
+        rgb24_draw_text(mut tiler.canvas, tag_x + 4, tag_y + 3, tag_buf[0..tag_len], white)
+    }
+}
+
+/// Draws the global top-left full-color multi-camera status HUD
+/// (`VEINS N-CAM | XXX.X FPS | M OBJ`) onto `tiler.canvas` with zero heap allocs.
+pub fn StreamTilerRgb24.draw_global_hud_rgb24(
+    mut tiler: StreamTilerRgb24,
+    num_streams: u64,
+    fps_tenths: u64,
+    total_objs: u64,
+) {
+    let w = tiler.canvas.width
+    let h = tiler.canvas.height
+    if w == 0 || h == 0 { return }
+    let dark = Rgb { r: 16, g: 18, b: 22 }
+    let white = Rgb { r: 250, g: 250, b: 252 }
+    let accent = Rgb { r: 46, g: 230, b: 112 }
+    let hud_buf = [0u8; 64]
+    let hud_len = format_multi_hud_text(num_streams, fps_tenths, total_objs, mut hud_buf)
+    let hx0 = if tiler.border_px + 2 < w { tiler.border_px + 2 } else { 0u64 }
+    let hy0 = if tiler.border_px + 2 < h { tiler.border_px + 2 } else { 0u64 }
+    let avail_w = w - hx0
+    let avail_h = h - hy0
+    if avail_w < 12 || avail_h < 11 { return }
+
+    let text_w = hud_len * 6 + 12
+    let pad_target = if tiler.cell_w >= 290 { 228u64 } else { text_w }
+    let want_w = if text_w > pad_target { text_w } else { pad_target }
+    let hud_w = if want_w <= avail_w { want_w } else { avail_w }
+    let hud_h = if 15u64 <= avail_h { 15u64 } else { avail_h }
+    rgb24_fill_rect(mut tiler.canvas, hx0, hy0, hx0 + hud_w, hy0 + hud_h, dark)
+    rgb24_draw_rect_outline(mut tiler.canvas, hx0, hy0, hx0 + hud_w, hy0 + hud_h, 1, accent)
+    let max_chars = if hud_w > 12 { (hud_w - 12) / 6 } else { 0u64 }
+    let draw_len = if hud_len <= max_chars { hud_len } else { max_chars }
+    if draw_len > 0 && hud_h >= 11 {
+        rgb24_draw_text(mut tiler.canvas, hx0 + 6, hy0 + 4, hud_buf[0..draw_len], white)
+    }
+}
+
+// ============================================================================
+// Batched Full-Color PGIE Helpers (`VNY80006` RGB24, `VNY80005/4` Fallback, `.veinsm`)
+// ============================================================================
+
+@derive(Copy)
+priv enum MultiColorPgieKind {
+    None
+    RgbTurbo
+    VpmaddRgb
+    Vpmadd
+    Turbo
+    Graph
+}
+
+priv fn dummy_rgb_weights() -> YoloRgbWeights {
+    YoloRgbWeights {
+        data: [],
+        w_off: [0u64; 63],
+        b_off: [0u64; 63],
+    }
+}
+
+/// Fuses native 3-channel RGB24 letterbox stem (`m0+m1 -> p2`) + rolling
+/// row-band (`m2+m3 -> p3[b]`) across `bn` frames for true `B`-frame batched
+/// `VNY80006` inference. Parallelizes across all frames in one wave when
+/// `bn >= 2 && threads >= 2` with uniform camera geometry.
+priv fn fill_batch_p3_from_rgb24_frames(
+    items: [MuxItem<Rgb24>],
+    size: u64,
+    scale_lut: [f32; 256],
+    w24: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    mut sc: YoloBatchScratch,
+    bs_pool: std.sync.Channel<BatchThreadScratch>,
+    ts_pool: std.sync.Channel<TurboThreadScratch>,
+    stem_pool: std.sync.Channel<RgbStemScratch>,
+    threads: u32,
+    mut cached_w: u64,
+    mut cached_h: u64,
+    mut cached_meta: BatchFrameMeta,
+    mut x_lut: Vec<u64>,
+    mut y_lut: Vec<u64>,
+) -> Vec<BatchFrameMeta> needs { std.tasks.Tasks } {
+    let s4 = size / 4
+    let s8 = size / 8
+    let p2_len = sc.p2.len()
+    let p3_frame = s8 * s8 * 64
+    let bn = items.len()
+    let metas = Vec.with_capacity<BatchFrameMeta>(bn)
+
+    let uniform = bn >= 2
+    if uniform {
+        let fw0 = items[0].frame.width
+        let fh0 = items[0].frame.height
+        for b in 1u64..bn {
+            if items[b].frame.width != fw0 || items[b].frame.height != fh0 {
+                uniform = false
+                break
+            }
+        }
+    }
+
+    if uniform && threads >= 2 {
+        let fw = items[0].frame.width
+        let fh = items[0].frame.height
+        if fw != cached_w || fh != cached_h {
+            cached_meta = compute_letterbox_meta(fw, fh, size)
+            x_lut = build_resize_lut(fw, cached_meta.new_w)
+            y_lut = build_resize_lut(fh, cached_meta.new_h)
+            cached_w = fw
+            cached_h = fh
+        }
+        for _ in 0u64..bn { metas.push(cached_meta) }
+        let xl = x_lut.view_of()
+        let yl = y_lut.view_of()
+        let nw = cached_meta.new_w
+        let nh = cached_meta.new_h
+        let px = cached_meta.pad_x
+        let py = cached_meta.pad_y
+        std.tasks.par_for_chunks_mut(mut sc.p3.slice_mut(0, bn * p3_frame), p3_frame, |b_idx, mut p3_chunk| {
+            let bs = take_batch_scratch(bs_pool, size)
+            let p2_sz = bs.p2.len()
+            fused_stem_m0_m1_turbo_rgb24(
+                items[b_idx].frame.data.view_of(), items[b_idx].frame.stride, size,
+                nw, nh, px, py, xl, yl, scale_lut,
+                w24, w_off, b_off, mut bs.p2.slice_mut(0, p2_sz),
+                stem_pool, 1,
+            )
+            fused_m2_m3_turbo(
+                bs.p2.view_of(), s4, w24, w_off, b_off,
+                mut p3_chunk, ts_pool, size, 1,
+            )
+            return_batch_scratch(bs_pool, move bs)
+        })
+        return metas
+    }
+
+    for b in 0u64..bn {
+        let fw = items[b].frame.width
+        let fh = items[b].frame.height
+        if fw != cached_w || fh != cached_h {
+            cached_meta = compute_letterbox_meta(fw, fh, size)
+            x_lut = build_resize_lut(fw, cached_meta.new_w)
+            y_lut = build_resize_lut(fh, cached_meta.new_h)
+            cached_w = fw
+            cached_h = fh
+        }
+        metas.push(cached_meta)
+        fused_stem_m0_m1_turbo_rgb24(
+            items[b].frame.data.view_of(), items[b].frame.stride, size,
+            cached_meta.new_w, cached_meta.new_h, cached_meta.pad_x, cached_meta.pad_y,
+            x_lut.view_of(), y_lut.view_of(), scale_lut,
+            w24, w_off, b_off, mut sc.p2.slice_mut(0, p2_len),
+            stem_pool, threads,
+        )
+        fused_m2_m3_turbo(
+            sc.p2.view_of(), s4, w24, w_off, b_off,
+            mut sc.p3.slice_mut(b * p3_frame, (b + 1) * p3_frame),
+            ts_pool, size, threads,
+        )
+    }
+    metas
+}
+
+/// Converts a batch of `Video<Rgb24>` frames via AVX2 `vpmaddwd` `rgb24_to_gray8_into`
+/// into reusable scratch `Video<Gray8>` buffers, then populates `sc.p3` for
+/// `VNY80005` (`vpmadd`) or `VNY80004` (`turbo`) batched execution.
+priv fn fill_batch_p3_from_rgb24_gray_fallback(
+    items: [MuxItem<Rgb24>],
+    size: u64,
+    gray_lut: [f32; 256],
+    w_f32: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    mut gray_bufs: Vec<Video<Gray8>>,
+    mut sc: YoloBatchScratch,
+    bs_pool: std.sync.Channel<BatchThreadScratch>,
+    ts_pool: std.sync.Channel<TurboThreadScratch>,
+    threads: u32,
+    mut cached_w: u64,
+    mut cached_h: u64,
+    mut cached_meta: BatchFrameMeta,
+    mut x_lut: Vec<u64>,
+    mut y_lut: Vec<u64>,
+) -> Vec<BatchFrameMeta> needs { std.tasks.Tasks } {
+    let s4 = size / 4
+    let s8 = size / 8
+    let p2_len = sc.p2.len()
+    let p3_frame = s8 * s8 * 64
+    let bn = items.len()
+    let metas = Vec.with_capacity<BatchFrameMeta>(bn)
+
+    while gray_bufs.len() < bn {
+        let gpool = FramePool.new(Gray8 {})
+        gray_bufs.push(FramePool.take(mut gpool, 1, 1, 0))
+    }
+    for b in 0u64..bn {
+        let fw = items[b].frame.width
+        let fh = items[b].frame.height
+        let needed = Gray8.frame_bytes(fw, fh)
+        if gray_bufs[b].data.len() != needed {
+            std.Vec.resize_u8(mut gray_bufs[b].data, needed, 0)
+        }
+        gray_bufs[b].width = fw
+        gray_bufs[b].height = fh
+        gray_bufs[b].stride = Gray8.row_stride(fw)
+        rgb24_to_gray8_into(items[b].frame, mut gray_bufs[b])
+    }
+
+    let uniform = bn >= 2
+    if uniform {
+        let fw0 = items[0].frame.width
+        let fh0 = items[0].frame.height
+        for b in 1u64..bn {
+            if items[b].frame.width != fw0 || items[b].frame.height != fh0 {
+                uniform = false
+                break
+            }
+        }
+    }
+
+    if uniform && threads >= 2 {
+        let fw = items[0].frame.width
+        let fh = items[0].frame.height
+        if fw != cached_w || fh != cached_h {
+            cached_meta = compute_letterbox_meta(fw, fh, size)
+            x_lut = build_resize_lut(fw, cached_meta.new_w)
+            y_lut = build_resize_lut(fh, cached_meta.new_h)
+            cached_w = fw
+            cached_h = fh
+        }
+        for _ in 0u64..bn { metas.push(cached_meta) }
+        let xl = x_lut.view_of()
+        let yl = y_lut.view_of()
+        let nw = cached_meta.new_w
+        let nh = cached_meta.new_h
+        let px = cached_meta.pad_x
+        let py = cached_meta.pad_y
+        let gslice = gray_bufs.view_of()
+        std.tasks.par_for_chunks_mut(mut sc.p3.slice_mut(0, bn * p3_frame), p3_frame, |b_idx, mut p3_chunk| {
+            let bs = take_batch_scratch(bs_pool, size)
+            let p2_sz = bs.p2.len()
+            fused_stem_m0_m1_turbo_gray8(
+                gslice[b_idx].data.view_of(), gslice[b_idx].stride, size,
+                nw, nh, px, py, xl, yl, gray_lut,
+                w_f32, w_off, b_off, mut bs.p2.slice_mut(0, p2_sz),
+                ts_pool, 1,
+            )
+            fused_m2_m3_turbo(
+                bs.p2.view_of(), s4, w_f32, w_off, b_off,
+                mut p3_chunk, ts_pool, size, 1,
+            )
+            return_batch_scratch(bs_pool, move bs)
+        })
+        return metas
+    }
+
+    for b in 0u64..bn {
+        let fw = items[b].frame.width
+        let fh = items[b].frame.height
+        if fw != cached_w || fh != cached_h {
+            cached_meta = compute_letterbox_meta(fw, fh, size)
+            x_lut = build_resize_lut(fw, cached_meta.new_w)
+            y_lut = build_resize_lut(fh, cached_meta.new_h)
+            cached_w = fw
+            cached_h = fh
+        }
+        metas.push(cached_meta)
+        fused_stem_m0_m1_turbo_gray8(
+            gray_bufs[b].data.view_of(), gray_bufs[b].stride, size,
+            cached_meta.new_w, cached_meta.new_h, cached_meta.pad_x, cached_meta.pad_y,
+            x_lut.view_of(), y_lut.view_of(), gray_lut,
+            w_f32, w_off, b_off, mut sc.p2.slice_mut(0, p2_len),
+            ts_pool, threads,
+        )
+        fused_m2_m3_turbo(
+            sc.p2.view_of(), s4, w_f32, w_off, b_off,
+            mut sc.p3.slice_mut(b * p3_frame, (b + 1) * p3_frame),
+            ts_pool, size, threads,
+        )
+    }
+    metas
+}
+
+priv fn infer_graph_rgb24_batch(
+    model: GraphModel,
+    sc: GraphScratch,
+    ts_pool: std.sync.Channel<GraphThreadScratch>,
+    items: [MuxItem<Rgb24>],
+    threads: u32,
+    mut cached_w: u64,
+    mut cached_h: u64,
+    mut lb_new_w: u64,
+    mut lb_new_h: u64,
+    mut lb_pad_x: u64,
+    mut lb_pad_y: u64,
+    mut lb_scale: f64,
+    mut x_lut: Vec<u64>,
+    mut y_lut: Vec<u64>,
+) -> Vec<Vec<DetBox>> needs { std.tasks.Tasks } {
+    let bn = items.len()
+    let out = Vec.with_capacity<Vec<DetBox>>(bn)
+    for b in 0u64..bn {
+        let fw = items[b].frame.width
+        let fh = items[b].frame.height
+        if fw != cached_w || fh != cached_h {
+            if model.pre_mode == MP_GRAPH_PRE_LETTERBOX {
+                let sw = fw.to_f64()
+                let sh = fh.to_f64()
+                let sx = model.in_w.to_f64() / sw
+                let sy = model.in_h.to_f64() / sh
+                lb_scale = if sx < sy { sx } else { sy }
+                lb_new_w = (sw * lb_scale + 0.5).to_u64()
+                lb_new_h = (sh * lb_scale + 0.5).to_u64()
+                lb_pad_x = (model.in_w - lb_new_w) / 2
+                lb_pad_y = (model.in_h - lb_new_h) / 2
+                x_lut = build_resize_lut(fw, lb_new_w)
+                y_lut = build_resize_lut(fh, lb_new_h)
+            } else {
+                lb_scale = 1.0
+                lb_new_w = model.in_w
+                lb_new_h = model.in_h
+                lb_pad_x = 0
+                lb_pad_y = 0
+                x_lut = build_resize_lut(fw, model.in_w)
+                y_lut = build_resize_lut(fh, model.in_h)
+            }
+            cached_w = fw
+            cached_h = fh
+        }
+        let in_buf = mp_take_slot(sc, 0)
+        let in_n = in_buf.len()
+        preprocess_rgb24_nhwc(
+            items[b].frame, model, lb_new_w, lb_new_h, lb_pad_x, lb_pad_y,
+            x_lut.view_of(), y_lut.view_of(), mut in_buf.slice_mut(0, in_n),
+        )
+        mp_put_slot(sc, 0, move in_buf)
+        let dets = graph_forward_detect(
+            model, sc, ts_pool, fw, fh, lb_scale, lb_pad_x.to_f64(), lb_pad_y.to_f64(),
+            0.28f32, 0.45, threads,
+        )
+        out.push(move dets)
+    }
+    out
+}
+
+// ============================================================================
+// Multi-Camera Full-Color DeepStream Stage & Orchestrator
+// ============================================================================
+
+@derive(Copy)
+priv struct MultiColorStageConfig {
+    num_streams: u64
+    max_batch: u64
+    aot_size: u64
+    threads: u32
+    infer_interval: u64
+    track_enabled: bool
+    osd_enabled: bool
+    tile_enabled: bool
+    tile_w: u64
+    tile_h: u64
+    sink_fake: bool
+    sink_stream: bool
+    metrics_enabled: bool
+    log_enabled: bool
+    has_analytics: bool
+}
+
+priv struct MultiColorOutcome {
+    infer_stats: InferStats
+    infer_skipped: u64
+    infer_metrics: StageMetrics
+    sink_stats: SinkStats
+    total_tracks: u64
+    active_tracks_last: u64
+    analytics_in: u64
+    analytics_out: u64
+    zone_hits: u64
+    analytics_summary: str
+    last_canvas: Option<Video<Rgb24>>
+    log_rows: Vec<InferLogRow>
+}
+
+priv fn run_multi_color_deepstream_stage(
+    cfg: MultiColorStageConfig,
+    pgie_kind: MultiColorPgieKind,
+    rgb_weights: YoloRgbWeights,
+    vp_weights: YoloVpmaddWeights,
+    tb_weights: YoloTurboWeights,
+    graph_model: GraphModel,
+    has_sgie: bool,
+    sgie_model: GraphModel,
+    zones: [ZoneRule],
+    lines: [LineRule],
+    mux_ready: std.sync.Channel<FrameBatch<Rgb24>>,
+    in_free: std.sync.Channel<Video<Rgb24>>,
+    sink_ready: std.sync.Channel<Video<Rgb24>>,
+    sink_free: std.sync.Channel<Video<Rgb24>>,
+) -> MultiColorOutcome needs { std.sys.Clock, std.tasks.Tasks } {
+    defer FrameEdge.close_ready(sink_ready)
+
+    let eff_threads = if cfg.threads == 0 { 1u32 } else { cfg.threads }
+    let use_yolo_batch = (pgie_kind is .RgbTurbo) || (pgie_kind is .VpmaddRgb) || (pgie_kind is .Vpmadd) || (pgie_kind is .Turbo)
+    let use_rgb_stem = (pgie_kind is .RgbTurbo) || (pgie_kind is .VpmaddRgb)
+    let use_graph = pgie_kind is .Graph
+    let has_pgie = !(pgie_kind is .None)
+
+    let y_size = if use_yolo_batch { cfg.aot_size } else { 64u64 }
+    let y_max_b = if use_yolo_batch { cfg.max_batch } else { 1u64 }
+    let y_sc = YoloBatchScratch.new(y_size, y_max_b)
+
+    let raw_cap = if eff_threads <= 1 { 1u64 } else if eff_threads >= 4 { eff_threads.to_u64() * 2 } else { eff_threads.to_u64() }
+    let pool_cap = if raw_cap > 8 { 8u64 } else { raw_cap }
+    let bs_cap = if eff_threads <= 1 { 1u64 } else if eff_threads.to_u64() > 8 { 8u64 } else { eff_threads.to_u64() }
+
+    let ts_pool = std.sync.Channel.new<TurboThreadScratch>(pool_cap)
+    defer std.sync.Channel.release(move ts_pool)
+    let bs_pool = std.sync.Channel.new<BatchThreadScratch>(bs_cap)
+    defer std.sync.Channel.release(move bs_pool)
+    let stem_pool = std.sync.Channel.new<RgbStemScratch>(pool_cap)
+    defer std.sync.Channel.release(move stem_pool)
+    if use_yolo_batch {
+        for _ in 0u64..pool_cap {
+            let _ = ts_pool.try_send(TurboThreadScratch.new(cfg.aot_size))
+            if use_rgb_stem {
+                let _ = stem_pool.try_send(RgbStemScratch.new(cfg.aot_size))
+            }
+        }
+        for _ in 0u64..bs_cap {
+            let _ = bs_pool.try_send(BatchThreadScratch.new(cfg.aot_size))
+        }
+    }
+
+    let g_sc = if use_graph { GraphScratch.new(graph_model.slot_elems.view_of()) } else { GraphScratch.new([16u64]) }
+    defer GraphScratch.release(move g_sc)
+    let g_ts = std.sync.Channel.new<GraphThreadScratch>(pool_cap)
+    defer std.sync.Channel.release(move g_ts)
+    if use_graph {
+        for _ in 0u64..pool_cap {
+            let _ = g_ts.try_send(GraphThreadScratch.new(graph_model.max_im2col, graph_model.max_wino))
+        }
+    }
+
+    let sgie_sc = if has_sgie { GraphScratch.new(sgie_model.slot_elems.view_of()) } else { GraphScratch.new([16u64]) }
+    defer GraphScratch.release(move sgie_sc)
+    let sgie_ts = std.sync.Channel.new<GraphThreadScratch>(pool_cap)
+    defer std.sync.Channel.release(move sgie_ts)
+    if has_sgie {
+        for _ in 0u64..pool_cap {
+            let _ = sgie_ts.try_send(GraphThreadScratch.new(sgie_model.max_im2col, sgie_model.max_wino))
+        }
+    }
+    let sgie_gray_pool = FramePool.new(Gray8 {})
+    let sgie_gray = FramePool.take(mut sgie_gray_pool, 1, 1, 0)
+
+    let t_w = if cfg.tile_enabled { cfg.tile_w } else { 64u64 }
+    let t_h = if cfg.tile_enabled { cfg.tile_h } else { 64u64 }
+    let tiler = StreamTilerRgb24.new(cfg.num_streams, t_w, t_h)
+
+    let st = MultiStreamState.new(cfg.num_streams, cfg.infer_interval, cfg.track_enabled)
+    let analytics_engines = Vec.with_capacity<AnalyticsEngine>(cfg.num_streams)
+    for _ in 0u64..cfg.num_streams {
+        analytics_engines.push(AnalyticsEngine.new(zones, lines))
+    }
+    let tables = NormTables.imagenet()
+    let cached_w = 0u64
+    let cached_h = 0u64
+    let cached_meta = BatchFrameMeta { src_w: 0, src_h: 0, new_w: 0, new_h: 0, pad_x: 0, pad_y: 0, scale: 1.0 }
+    let y_x_lut: Vec<u64> = []
+    let y_y_lut: Vec<u64> = []
+    let gray_fallback_bufs: Vec<Video<Gray8>> = []
+
+    let g_cw = 0u64
+    let g_ch = 0u64
+    let g_lb_nw = 0u64
+    let g_lb_nh = 0u64
+    let g_lb_px = 0u64
+    let g_lb_py = 0u64
+    let g_lb_sc = 1.0
+    let g_x_lut: Vec<u64> = []
+    let g_y_lut: Vec<u64> = []
+
+    let item_is_infer = Vec.with_capacity<u8>(cfg.max_batch + 2)
+    let item_sub_idx = Vec.with_capacity<u64>(cfg.max_batch + 2)
+    let infer_items = Vec.with_capacity<MuxItem<Rgb24>>(cfg.max_batch + 2)
+    let skip_items = Vec.with_capacity<MuxItem<Rgb24>>(cfg.max_batch + 2)
+    let fake_sink = FakeSink.new()
+    let metrics = StageMetrics.new(cfg.metrics_enabled, 4096)
+    let log_rows: Vec<InferLogRow> = []
+    let empty_dets: [DetBox; 0] = []
+    let empty_sgie: [SgieResult; 0] = []
+
+    let infer_frames = 0u64
+    let infer_skipped = 0u64
+    let last_class = 0u64
+    let last_score_milli = 0i64
+    let infer_ns_total = 0u64
+    let processed_frames = 0u64
+    let last_canvas_pts = -1i64
+    let stage_start = std.sys.Clock.now()
+
+    loop {
+        let batch = match move (try mux_ready.recv()) {
+            .Ok(b) => b,
+            .Err(_) => break,
+        }
+        let bn = batch.len()
+        if bn == 0 { continue }
+
+        if !has_pgie {
+            if cfg.tile_enabled {
+                let batch_max_pts = -1i64
+                for item in batch.items.view_of() {
+                    if item.frame.pts_us != PTS_UNKNOWN && item.frame.pts_us > batch_max_pts {
+                        batch_max_pts = item.frame.pts_us
+                    }
+                }
+                tiler.compose_batch(batch)
+                if batch_max_pts >= 0 && batch_max_pts > last_canvas_pts {
+                    tiler.canvas.pts_us = batch_max_pts
+                    last_canvas_pts = batch_max_pts
+                } else {
+                    tiler.canvas.pts_us = PTS_UNKNOWN
+                }
+                if cfg.sink_fake { fake_sink.push(tiler.canvas) }
+                if cfg.sink_stream {
+                    let _ = FrameEdge.dispatch(sink_ready, sink_free, tiler.canvas)
+                }
+            } else if cfg.sink_fake {
+                for item in batch.items.view_of() {
+                    fake_sink.push(item.frame)
+                }
+            }
+            FrameBatch.recycle(in_free, move batch)
+            processed_frames += bn
+            continue
+        }
+
+        // 1. Decide per-item PGIE execution via per-stream `--infer-interval N`.
+        item_is_infer.clear()
+        item_sub_idx.clear()
+        let n_inf = 0u64
+        let n_skip = 0u64
+        for i in 0u64..bn {
+            let sid = batch.items[i].stream_id.to_u64()
+            let do_inf = st.should_infer(sid)
+            if do_inf {
+                item_is_infer.push(1u8)
+                item_sub_idx.push(n_inf)
+                n_inf += 1
+            } else {
+                item_is_infer.push(0u8)
+                item_sub_idx.push(n_skip)
+                n_skip += 1
+            }
+        }
+        infer_skipped += n_skip
+
+        // 2. Partition `batch.items` into reusable `infer_items` and `skip_items` (zero heap allocs).
+        let idx = 0u64
+        for item in move batch.items {
+            if item_is_infer[idx] != 0u8 {
+                infer_items.push(move item)
+            } else {
+                skip_items.push(move item)
+            }
+            idx += 1
+        }
+
+        // 3. Execute ONE batched PGIE call on ONLY the items due for inference.
+        let dets_all: Vec<Vec<DetBox>> = []
+        let per_frame_us = 0u64
+        if n_inf > 0 {
+            let t0 = std.sys.Clock.now()
+            let inf_slice = infer_items.view_of()
+            if pgie_kind is .RgbTurbo {
+                let metas = fill_batch_p3_from_rgb24_frames(
+                    inf_slice, cfg.aot_size, tables.gray,
+                    rgb_weights.data.view_of(), rgb_weights.w_off, rgb_weights.b_off,
+                    mut y_sc, bs_pool, ts_pool, stem_pool, eff_threads,
+                    mut cached_w, mut cached_h, mut cached_meta, mut y_x_lut, mut y_y_lut,
+                )
+                dets_all = yolov8_turbo_forward_detect_batch_from_p3(
+                    rgb_weights.data.view_of(), rgb_weights.w_off, rgb_weights.b_off,
+                    n_inf, metas.view_of(), mut y_sc, bs_pool, ts_pool, eff_threads,
+                )
+            } else if pgie_kind is .VpmaddRgb {
+                let metas = fill_batch_p3_from_rgb24_frames(
+                    inf_slice, cfg.aot_size, tables.gray,
+                    vp_weights.data_f32.view_of(), vp_weights.w_off, vp_weights.b_off,
+                    mut y_sc, bs_pool, ts_pool, stem_pool, eff_threads,
+                    mut cached_w, mut cached_h, mut cached_meta, mut y_x_lut, mut y_y_lut,
+                )
+                dets_all = yolov8_vpmadd_forward_detect_batch_from_p3(
+                    vp_weights.data_f32.view_of(), vp_weights.data_i16.view_of(), vp_weights.neg_scales.view_of(),
+                    vp_weights.kinds, vp_weights.w_off, vp_weights.s_off, vp_weights.b_off,
+                    n_inf, metas.view_of(), mut y_sc, bs_pool, ts_pool, eff_threads,
+                )
+            } else if pgie_kind is .Vpmadd {
+                let metas = fill_batch_p3_from_rgb24_gray_fallback(
+                    inf_slice, cfg.aot_size, tables.gray,
+                    vp_weights.data_f32.view_of(), vp_weights.w_off, vp_weights.b_off,
+                    mut gray_fallback_bufs, mut y_sc, bs_pool, ts_pool, eff_threads,
+                    mut cached_w, mut cached_h, mut cached_meta, mut y_x_lut, mut y_y_lut,
+                )
+                dets_all = yolov8_vpmadd_forward_detect_batch_from_p3(
+                    vp_weights.data_f32.view_of(), vp_weights.data_i16.view_of(), vp_weights.neg_scales.view_of(),
+                    vp_weights.kinds, vp_weights.w_off, vp_weights.s_off, vp_weights.b_off,
+                    n_inf, metas.view_of(), mut y_sc, bs_pool, ts_pool, eff_threads,
+                )
+            } else if pgie_kind is .Turbo {
+                let metas = fill_batch_p3_from_rgb24_gray_fallback(
+                    inf_slice, cfg.aot_size, tables.gray,
+                    tb_weights.data.view_of(), tb_weights.w_off, tb_weights.b_off,
+                    mut gray_fallback_bufs, mut y_sc, bs_pool, ts_pool, eff_threads,
+                    mut cached_w, mut cached_h, mut cached_meta, mut y_x_lut, mut y_y_lut,
+                )
+                dets_all = yolov8_turbo_forward_detect_batch_from_p3(
+                    tb_weights.data.view_of(), tb_weights.w_off, tb_weights.b_off,
+                    n_inf, metas.view_of(), mut y_sc, bs_pool, ts_pool, eff_threads,
+                )
+            } else if pgie_kind is .Graph {
+                dets_all = infer_graph_rgb24_batch(
+                    graph_model, g_sc, g_ts, inf_slice, eff_threads,
+                    mut g_cw, mut g_ch, mut g_lb_nw, mut g_lb_nh, mut g_lb_px, mut g_lb_py,
+                    mut g_lb_sc, mut g_x_lut, mut g_y_lut,
+                )
+            }
+            let t1 = std.sys.Clock.now()
+            let elapsed = t1 - t0
+            infer_ns_total += elapsed
+            infer_frames += n_inf
+            per_frame_us = (elapsed / n_inf) / 1000
+            if cfg.metrics_enabled {
+                metrics.record(elapsed)
+            }
+        }
+
+        // 4. Replay per-stream ByteTrack + optional SGIE + StreamTilerRgb24 + per-cell color OSD.
+        let batch_max_pts = -1i64
+        for i in 0u64..bn {
+            let was_inf = item_is_infer[i] != 0u8
+            let sub = item_sub_idx[i]
+            let item_sid = if was_inf { infer_items[sub].stream_id } else { skip_items[sub].stream_id }
+            let item_seq = if was_inf { infer_items[sub].seq } else { skip_items[sub].seq }
+            let sid = item_sid.to_u64()
+            let fw = if was_inf { infer_items[sub].frame.width } else { skip_items[sub].frame.width }
+            let fh = if was_inf { infer_items[sub].frame.height } else { skip_items[sub].frame.height }
+            let fpts = if was_inf { infer_items[sub].frame.pts_us } else { skip_items[sub].frame.pts_us }
+            if fpts != PTS_UNKNOWN && fpts > batch_max_pts {
+                batch_max_pts = fpts
+            }
+            if sid < st.num_streams {
+                st.cell_src_w[sid] = fw
+                st.cell_src_h[sid] = fh
+            }
+
+            if was_inf {
+                let dets = dets_all[sub].view_of()
+                if dets.len() > 0 {
+                    last_class = dets[0].cls
+                    last_score_milli = dets[0].score_milli
+                }
+                let sgie_res: Vec<SgieResult> = if has_sgie && dets.len() > 0 {
+                    let gbytes = Gray8.frame_bytes(fw, fh)
+                    if sgie_gray.data.len() != gbytes {
+                        std.Vec.resize_u8(mut sgie_gray.data, gbytes, 0)
+                    }
+                    sgie_gray.width = fw
+                    sgie_gray.height = fh
+                    sgie_gray.stride = Gray8.row_stride(fw)
+                    rgb24_to_gray8_into(infer_items[sub].frame, mut sgie_gray)
+                    classify_roi_crops(sgie_gray, dets, sgie_model, sgie_sc, sgie_ts, eff_threads)
+                } else {
+                    []
+                }
+                if has_sgie && sgie_res.len() > 0 {
+                    last_class = sgie_res[0].cls
+                    last_score_milli = sgie_res[0].score_milli
+                }
+                st.step_with_dets(sid, dets)
+                if cfg.has_analytics && sid < st.num_streams {
+                    analytics_engines[sid].update(st.active_tracks[sid].view_of())
+                }
+                if cfg.log_enabled {
+                    let ajson = if cfg.has_analytics && sid < st.num_streams {
+                        analytics_engines[sid].format_json()
+                    } else {
+                        ""
+                    }
+                    let line = format_multi_log_line(
+                        item_sid, item_seq, fpts, fw, fh, per_frame_us,
+                        cfg.track_enabled, st.active_tracks[sid].view_of(), dets,
+                        has_sgie, sgie_res.view_of(), ajson,
+                    )
+                    log_rows.push(InferLogRow { pts_us: fpts, line })
+                }
+            } else {
+                st.step_skip(sid)
+                if cfg.has_analytics && sid < st.num_streams {
+                    analytics_engines[sid].update(st.active_tracks[sid].view_of())
+                }
+                if cfg.log_enabled && cfg.track_enabled {
+                    let ajson = if cfg.has_analytics && sid < st.num_streams {
+                        analytics_engines[sid].format_json()
+                    } else {
+                        ""
+                    }
+                    let line = format_multi_log_line(
+                        item_sid, item_seq, fpts, fw, fh, 0,
+                        true, st.active_tracks[sid].view_of(), empty_dets,
+                        false, empty_sgie, ajson,
+                    )
+                    log_rows.push(InferLogRow { pts_us: fpts, line })
+                }
+            }
+
+            if cfg.tile_enabled {
+                if was_inf {
+                    tiler.blit_stream(item_sid, infer_items[sub].frame)
+                } else {
+                    tiler.blit_stream(item_sid, skip_items[sub].frame)
+                }
+                if cfg.osd_enabled && sid < st.num_streams {
+                    tiler.draw_cell_osd_rgb24(item_sid, fw, fh, st.active_tracks[sid].view_of())
+                    if cfg.has_analytics {
+                        let (cx0, cy0) = tiler.cell_origin(item_sid)
+                        analytics_engines[sid].draw_cell_rgb24(mut tiler.canvas, cx0, cy0, tiler.cell_w, tiler.cell_h, fw, fh)
+                    }
+                }
+            } else if cfg.sink_fake {
+                if was_inf { fake_sink.push(infer_items[sub].frame) } else { fake_sink.push(skip_items[sub].frame) }
+            }
+        }
+
+        // 5. Update aggregate FPS HUD and emit composite full-color canvas to sink.
+        processed_frames += bn
+        let wall_ns = std.sys.Clock.now() - stage_start
+        let fps_tenths = if wall_ns > 0 {
+            (processed_frames * 10_000_000_000) / wall_ns
+        } else {
+            0u64
+        }
+        if cfg.tile_enabled {
+            if cfg.osd_enabled {
+                tiler.draw_global_hud_rgb24(cfg.num_streams, fps_tenths, st.total_active_objects())
+            }
+            if batch_max_pts >= 0 && batch_max_pts > last_canvas_pts {
+                tiler.canvas.pts_us = batch_max_pts
+                last_canvas_pts = batch_max_pts
+            } else {
+                tiler.canvas.pts_us = PTS_UNKNOWN
+            }
+            if cfg.sink_fake {
+                fake_sink.push(tiler.canvas)
+            }
+            if cfg.sink_stream {
+                let _ = FrameEdge.dispatch(sink_ready, sink_free, tiler.canvas)
+            }
+        }
+
+        // 6. Recycle all `Video<Rgb24>` frame buffers back to the shared decoder pool.
+        while move infer_items.try_pop() is .Some(item) {
+            let _ = in_free.try_send(move item.frame)
+        }
+        while move skip_items.try_pop() is .Some(item) {
+            let _ = in_free.try_send(move item.frame)
+        }
+    }
+
+    FramePool.give(mut sgie_gray_pool, move sgie_gray)
+    let last_canvas: Option<Video<Rgb24>> = if cfg.tile_enabled { .Some(tiler.canvas) } else { .None }
+    let (analytics_in, analytics_out, zone_hits, analytics_summary) = if cfg.has_analytics {
+        format_multi_analytics_summary(analytics_engines.view_of(), zones, lines)
+    } else {
+        (0u64, 0u64, 0u64, "")
+    }
+
+    MultiColorOutcome {
+        infer_stats: InferStats {
+            frames: infer_frames,
+            last_class,
+            last_score_milli,
+            preprocess_ns_total: 0,
+            infer_ns_total,
+        },
+        infer_skipped,
+        infer_metrics: metrics,
+        sink_stats: fake_sink.stats(),
+        total_tracks: st.total_tracked_ids(),
+        active_tracks_last: st.total_active_objects(),
+        analytics_in,
+        analytics_out,
+        zone_hits,
+        analytics_summary,
+        last_canvas,
+        log_rows,
+    }
+}
+
+/// Top-level Pure-Blood Full-Color Multi-Camera DeepStream pipeline invoked
+/// from `main.blood` when `--color` is combined with `--multi-in` / `--in`.
+priv fn run_multi_color_pipeline(
+    multi_inputs: [str],
+    count: u64,
+    retries: u64,
+    has_output: bool,
+    output: str,
+    sink: SinkKind,
+    onnx_enabled: bool,
+    onnx_aot: bool,
+    onnx_model: str,
+    sgie_model_path: str,
+    infer_log: str,
+    onnx_threads: u32,
+    onnx_workers: u32,
+    aot_size: u64,
+    infer_interval: u64,
+    track: bool,
+    osd: bool,
+    metrics_enabled: bool,
+    batch_size: u64,
+    batch_timeout_us: u64,
+    tile_enabled: bool,
+    tile_w: u64,
+    tile_h: u64,
+    zones: [ZoneRule],
+    lines: [LineRule],
+) needs { Decoder, RtspOut, Mp4Out, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+    fails { StreamError, std.sys.IoError } {
+    let has_analytics = zones.len() > 0 || lines.len() > 0
+    if has_output && !tile_enabled {
+        std.sys.Stdio.eprintln("multi-stream file output requires --tile WxH")
+        fail StreamError {}
+    }
+    if (track || osd || has_analytics) && !onnx_enabled {
+        std.sys.Stdio.eprintln("--track/--osd/--zone/--line requires a detection model (--aot)")
+        fail StreamError {}
+    }
+    if !sgie_model_path.is_empty() && (!onnx_enabled || !onnx_aot) {
+        std.sys.Stdio.eprintln("--sgie requires a primary --aot detector model")
+        fail StreamError {}
+    }
+    if onnx_enabled && (!onnx_aot || (!onnx_model.ends_with(".veinsy") && !onnx_model.ends_with(".veinsm"))) {
+        std.sys.Stdio.eprintln("multi-stream --color inference requires a pure-Blood .veinsy or .veinsm model (--aot)")
+        fail StreamError {}
+    }
+    let sink_fake = sink is .Fake
+    let sink_stream = sink is .Rtsp { .. } || sink is .Preview { .. } || sink is .Mp4 { .. }
+    let sink_explicit = !(sink is .Default)
+    if sink_stream && !tile_enabled {
+        std.sys.Stdio.eprintln("multi-stream mp4/rtsp/preview sink requires --tile WxH")
+        fail StreamError {}
+    }
+
+    // Load PGIE + optional SGIE models upfront so invalid paths fail fast before spawning decoders.
+    let pgie_kind: MultiColorPgieKind = .None
+    let rgb_weights = dummy_rgb_weights()
+    let vp_weights = dummy_vpmadd_weights()
+    let tb_weights = dummy_turbo_weights()
+    let graph_model = mp_empty_graph_model()
+    if onnx_enabled {
+        if onnx_model.ends_with(".veinsm") {
+            let gm = GraphModel.load(onnx_model)?
+            if gm.head_kind != MP_GRAPH_HEAD_DETECT {
+                std.sys.Stdio.eprintln("multi-stream --color .veinsm requires a detection model")
+                fail StreamError {}
+            }
+            graph_model = gm
+            pgie_kind = .Graph
+        } else {
+            let raw = try {
+                std.sys.Fs.read(onnx_model)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("multi-stream --color: failed to read .veinsy weight file")
+                    fail StreamError {}
+                }
+            }
+            if raw.len() >= 8 && raw[7] == 54u8 {
+                rgb_weights = YoloRgbWeights.from_bytes(raw.view_of())?
+                pgie_kind = .RgbTurbo
+            } else if raw.len() >= 8 && raw[7] == 55u8 {
+                vp_weights = YoloVpmaddWeights.from_bytes(raw.view_of())?
+                pgie_kind = .VpmaddRgb
+            } else if raw.len() >= 8 && raw[7] == 53u8 {
+                vp_weights = YoloVpmaddWeights.from_bytes(raw.view_of())?
+                pgie_kind = .Vpmadd
+            } else if raw.len() >= 8 && raw[7] == 52u8 {
+                tb_weights = YoloTurboWeights.from_bytes(raw.view_of())?
+                pgie_kind = .Turbo
+            } else {
+                std.sys.Stdio.eprintln("multi-stream --color .veinsy requires VNY80006 (turbo-rgb), VNY80007 (vpmadd-rgb), VNY80005 (vpmadd), or VNY80004 (turbo)")
+                fail StreamError {}
+            }
+        }
+    }
+    let has_sgie = !sgie_model_path.is_empty()
+    let sgie_model = if has_sgie { GraphModel.load(sgie_model_path)? } else { mp_empty_graph_model() }
+
+    let num_streams = multi_inputs.len()
+    let max_b = batch_size
+
+    let in_cap = max_b * 4 + num_streams * 2
+    let in_ready = std.sync.Channel.new<MuxItem<Rgb24>>(in_cap)
+    let in_free = std.sync.Channel.new<Video<Rgb24>>(in_cap + max_b * 4)
+    let mux_ready = std.sync.Channel.new<FrameBatch<Rgb24>>(4)
+    let (sink_ready, sink_free) = FrameEdge.open<Rgb24>(2)
+    defer std.sync.Channel.release(move in_ready)
+    defer std.sync.Channel.release(move in_free)
+    defer std.sync.Channel.release(move mux_ready)
+    defer FrameEdge.release(move sink_ready, move sink_free)
+    if !tile_enabled || !sink_stream {
+        FrameEdge.close_all(sink_ready, sink_free)
+    }
+
+    let eff_threads = if onnx_threads > 0 { onnx_threads } else if onnx_workers > 1 { onnx_workers } else { 1u32 }
+    let stage_cfg = MultiColorStageConfig {
+        num_streams,
+        max_batch: max_b,
+        aot_size,
+        threads: eff_threads,
+        infer_interval,
+        track_enabled: track,
+        osd_enabled: osd,
+        tile_enabled,
+        tile_w,
+        tile_h,
+        sink_fake,
+        sink_stream,
+        metrics_enabled,
+        log_enabled: !infer_log.is_empty(),
+        has_analytics,
+    }
+
+    let rtsp_url = match sink {
+        .Rtsp { url } => url.clone(),
+        _ => "",
+    }
+    let mp4_path = match sink {
+        .Mp4 { path } => path.clone(),
+        _ => "",
+    }
+    let start = std.sys.Clock.now()
+    let mux_cfg = StreamMuxConfig.new(max_b, batch_timeout_us)
+
+    let (healths, mux_stats, outcome, stream_sink_stats, sink_metrics) = scope {
+        let decoders_task = fork { run_multi_stream_decoders_rgb24(multi_inputs, count, retries, in_ready, in_free) }
+        let mux_task = fork { run_stream_mux_rgb24(mux_cfg, in_ready, mux_ready) }
+
+        let (out_res, ss_res, sm_res) = try {
+            if sink is .Mp4 { .. } {
+                let sink_task = fork { run_mp4_sink_rgb24(mp4_path, tile_w, tile_h, metrics_enabled, sink_ready, sink_free)? }
+                let oc = run_multi_color_deepstream_stage(
+                    stage_cfg, pgie_kind, rgb_weights, vp_weights, tb_weights, graph_model, has_sgie, sgie_model,
+                    zones, lines, mux_ready, in_free, sink_ready, sink_free,
+                )
+                let (ss0, sm0) = match move std.tasks.Task.join(move sink_task) {
+                    .Ok(r) => r,
+                    .Err(err) => fail err,
+                }
+                (oc, ss0, sm0)
+            } else if sink is .Rtsp { .. } {
+                let sink_task = fork { run_rtsp_sink_rgb24(rtsp_url, tile_w, tile_h, metrics_enabled, sink_ready, sink_free)? }
+                let oc = run_multi_color_deepstream_stage(
+                    stage_cfg, pgie_kind, rgb_weights, vp_weights, tb_weights, graph_model, has_sgie, sgie_model,
+                    zones, lines, mux_ready, in_free, sink_ready, sink_free,
+                )
+                let (ss0, sm0) = match move std.tasks.Task.join(move sink_task) {
+                    .Ok(r) => r,
+                    .Err(err) => fail err,
+                }
+                (oc, ss0, sm0)
+            } else if sink is .Preview { cols, rows } {
+                let sink_task = fork {
+                    try {
+                        run_preview_sink_rgb24(cols, rows, metrics_enabled, sink_ready, sink_free)?
+                    } catch {
+                        std.sys.IoError { .. } => fail StreamError {},
+                    }
+                }
+                let oc = run_multi_color_deepstream_stage(
+                    stage_cfg, pgie_kind, rgb_weights, vp_weights, tb_weights, graph_model, has_sgie, sgie_model,
+                    zones, lines, mux_ready, in_free, sink_ready, sink_free,
+                )
+                let (ss0, sm0) = match move std.tasks.Task.join(move sink_task) {
+                    .Ok(r) => r,
+                    .Err(err) => fail err,
+                }
+                (oc, ss0, sm0)
+            } else {
+                let oc = run_multi_color_deepstream_stage(
+                    stage_cfg, pgie_kind, rgb_weights, vp_weights, tb_weights, graph_model, has_sgie, sgie_model,
+                    zones, lines, mux_ready, in_free, sink_ready, sink_free,
+                )
+                (oc, SinkStats { frames: 0, bytes: 0 }, StageMetrics.new(false, 0))
+            }
+        } catch {
+            StreamError { .. } => {
+                std.sync.Channel.close(in_ready)
+                std.sync.Channel.close(mux_ready)
+                FrameEdge.close_all(sink_ready, sink_free)
+                let _ = std.tasks.Task.join_ok(move mux_task)
+                let _ = std.tasks.Task.join_ok(move decoders_task)
+                fail StreamError {}
+            }
+        }
+
+        let mstats = std.tasks.Task.join_ok(move mux_task)
+        let hlths = std.tasks.Task.join_ok(move decoders_task)
+        (hlths, mstats, out_res, ss_res, sm_res)
+    }
+
+    let decoded_total = 0u64
+    let total_reconnects = 0u64
+    let failed_streams = 0u64
+    for h in healths.view_of() {
+        decoded_total += h.frames
+        total_reconnects += h.reconnects
+        if h.failed {
+            failed_streams += 1
+        }
+    }
+    if decoded_total == 0 && failed_streams == num_streams {
+        std.sys.Stdio.eprintln("multi-stream --color: all streams failed")
+        fail StreamError {}
+    }
+
+    if !infer_log.is_empty() {
+        write_infer_log(infer_log, move outcome.log_rows)?
+    }
+
+    let finish = std.sys.Clock.now()
+    let wall_us = (finish - start) / 1000
+    let final_sink_frames = if sink_stream { stream_sink_stats.frames } else { outcome.sink_stats.frames }
+    let final_sink_bytes = if sink_stream { stream_sink_stats.bytes } else { outcome.sink_stats.bytes }
+
+    if has_output {
+        if move outcome.last_canvas is .Some(canvas) {
+            let written = write_image_rgb24(output, canvas)?
+            if sink is .File { .. } && written > 0 {
+                final_sink_frames = 1
+                final_sink_bytes = written
+            }
+        }
+    }
+
+    let line = "streams=$num_streams frames=${mux_stats.frames} decoded=$decoded_total fmt=rgb24 batches=${mux_stats.batches} full_batches=${mux_stats.full_batches} timeout_batches=${mux_stats.timeout_batches} eof_batches=${mux_stats.eof_batches} batch_size=$max_b wall_us=$wall_us"
+    if retries > 0 || failed_streams > 0 || total_reconnects > 0 {
+        line.push(" reconnects=$total_reconnects failed_streams=$failed_streams")
+    }
+    if tile_enabled {
+        line.push(" tile=${tile_w}x${tile_h}")
+    }
+    if sink_explicit {
+        let sname = sink_kind_name(sink)
+        line.push(" sink=$sname sink_frames=$final_sink_frames sink_bytes=$final_sink_bytes")
+    }
+    if onnx_enabled {
+        let run_us = if outcome.infer_stats.frames > 0 { (outcome.infer_stats.infer_ns_total / outcome.infer_stats.frames) / 1000 } else { 0u64 }
+        line.push(" infer_frames=${outcome.infer_stats.frames} infer_skipped=${outcome.infer_skipped} infer_top1=${outcome.infer_stats.last_class} infer_score_milli=${outcome.infer_stats.last_score_milli} infer_us=$run_us")
+        if track {
+            line.push(" tracked_ids=${outcome.total_tracks} active_tracks=${outcome.active_tracks_last}")
+        }
+        if has_analytics {
+            line.push(" analytics_in=${outcome.analytics_in} analytics_out=${outcome.analytics_out} zone_hits=${outcome.zone_hits}")
+            if !outcome.analytics_summary.is_empty() {
+                line.push(" ${outcome.analytics_summary}")
+            }
+        }
+    }
+    line.push("\n")
+    std.sys.Stdio.write_out(line)?
+    if metrics_enabled {
+        if sink_stream {
+            std.sys.Stdio.write_out(StageMetrics.format_line("sink", sink_metrics))?
+        }
+        if onnx_enabled {
+            std.sys.Stdio.write_out(StageMetrics.format_line("infer", outcome.infer_metrics))?
+        }
+    }
+}
+
+// ============================================================================
+// Gray8 Multi-Stream Native MP4 Orchestrator (reuses `run_multi_deepstream_stage`)
+// ============================================================================
+
+/// Multi-stream Gray8 pipeline recording tiled output directly to H.264 `.mp4`
+/// via `run_mp4_sink_gray8` while reusing `run_multi_deepstream_stage`.
+priv fn run_multi_gray8_mp4_pipeline(
+    multi_inputs: [str],
+    count: u64,
+    retries: u64,
+    mp4_path: str,
+    filter_set: bool,
+    filters: [FilterOp],
+    onnx_enabled: bool,
+    onnx_aot: bool,
+    onnx_model: str,
+    sgie_model_path: str,
+    infer_log: str,
+    onnx_threads: u32,
+    onnx_workers: u32,
+    aot_size: u64,
+    infer_interval: u64,
+    track: bool,
+    osd: bool,
+    metrics_enabled: bool,
+    batch_size: u64,
+    batch_timeout_us: u64,
+    tile_enabled: bool,
+    tile_w: u64,
+    tile_h: u64,
+    zones: [ZoneRule],
+    lines: [LineRule],
+) needs { Decoder, Mp4Out, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+    fails { StreamError, std.sys.IoError } {
+    let has_analytics = zones.len() > 0 || lines.len() > 0
+    if !tile_enabled {
+        std.sys.Stdio.eprintln("multi-stream mp4 sink requires --tile WxH")
+        fail StreamError {}
+    }
+    if (track || osd || has_analytics) && !onnx_enabled {
+        std.sys.Stdio.eprintln("--track/--osd/--zone/--line requires a detection model (--aot)")
+        fail StreamError {}
+    }
+    if !sgie_model_path.is_empty() && (!onnx_enabled || !onnx_aot) {
+        std.sys.Stdio.eprintln("--sgie requires a primary --aot detector model")
+        fail StreamError {}
+    }
+    if onnx_enabled && (!onnx_aot || (!onnx_model.ends_with(".veinsy") && !onnx_model.ends_with(".veinsm"))) {
+        std.sys.Stdio.eprintln("multi-stream inference requires a pure-Blood .veinsy or .veinsm model (--aot)")
+        fail StreamError {}
+    }
+
+    let pgie_kind: MultiPgieKind = .None
+    let vp_weights = dummy_vpmadd_weights()
+    let tb_weights = dummy_turbo_weights()
+    let graph_model = mp_empty_graph_model()
+    if onnx_enabled {
+        if onnx_model.ends_with(".veinsm") {
+            let gm = GraphModel.load(onnx_model)?
+            if gm.head_kind != MP_GRAPH_HEAD_DETECT {
+                std.sys.Stdio.eprintln("multi-stream .veinsm requires a detection model")
+                fail StreamError {}
+            }
+            graph_model = gm
+            pgie_kind = .Graph
+        } else {
+            let raw = try {
+                std.sys.Fs.read(onnx_model)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("multi-stream: failed to read .veinsy weight file")
+                    fail StreamError {}
+                }
+            }
+            if raw.len() >= 8 && raw[7] == 53u8 {
+                vp_weights = YoloVpmaddWeights.from_bytes(raw.view_of())?
+                pgie_kind = .Vpmadd
+            } else if raw.len() >= 8 && raw[7] == 52u8 {
+                tb_weights = YoloTurboWeights.from_bytes(raw.view_of())?
+                pgie_kind = .Turbo
+            } else {
+                std.sys.Stdio.eprintln("multi-stream .veinsy requires VNY80004 (turbo) or VNY80005 (vpmadd)")
+                fail StreamError {}
+            }
+        }
+    }
+    let has_sgie = !sgie_model_path.is_empty()
+    let sgie_model = if has_sgie { GraphModel.load(sgie_model_path)? } else { mp_empty_graph_model() }
+
+    let num_streams = multi_inputs.len()
+    let max_b = batch_size
+    let active_filters: Vec<FilterOp> = if filter_set {
+        let out_f: Vec<FilterOp> = []
+        for f in filters { out_f.push(f) }
+        out_f
+    } else {
+        [FilterOp.Brighten { delta: 0 }]
+    }
+
+    let in_cap = max_b * 4 + num_streams * 2
+    let in_ready = std.sync.Channel.new<MuxItem<Gray8>>(in_cap)
+    let in_free = std.sync.Channel.new<Video<Gray8>>(in_cap + max_b * 4)
+    let mux_ready = std.sync.Channel.new<FrameBatch<Gray8>>(4)
+    let (sink_ready, sink_free) = FrameEdge.open<Gray8>(2)
+    defer std.sync.Channel.release(move in_ready)
+    defer std.sync.Channel.release(move in_free)
+    defer std.sync.Channel.release(move mux_ready)
+    defer FrameEdge.release(move sink_ready, move sink_free)
+
+    let eff_threads = if onnx_threads > 0 { onnx_threads } else if onnx_workers > 1 { onnx_workers } else { 1u32 }
+    let stage_cfg = MultiStageConfig {
+        num_streams,
+        max_batch: max_b,
+        aot_size,
+        threads: eff_threads,
+        infer_interval,
+        track_enabled: track,
+        osd_enabled: osd,
+        tile_enabled: true,
+        tile_w,
+        tile_h,
+        sink_fake: false,
+        sink_stream: true,
+        osd_ppm_clean: false,
+        metrics_enabled,
+        log_enabled: !infer_log.is_empty(),
+        has_analytics,
+    }
+
+    let start = std.sys.Clock.now()
+    let mux_cfg = StreamMuxConfig.new(max_b, batch_timeout_us)
+    let fops = active_filters.view_of()
+
+    let (healths, mux_stats, outcome, stream_sink_stats, sink_metrics) = scope {
+        let decoders_task = fork { run_multi_stream_decoders(multi_inputs, count, retries, fops, in_ready, in_free) }
+        let mux_task = fork { run_stream_mux(mux_cfg, in_ready, mux_ready) }
+
+        let (out_res, ss_res, sm_res) = try {
+            let sink_task = fork { run_mp4_sink_gray8(mp4_path, tile_w, tile_h, metrics_enabled, sink_ready, sink_free)? }
+            let oc = run_multi_deepstream_stage(
+                stage_cfg, pgie_kind, vp_weights, tb_weights, graph_model, has_sgie, sgie_model,
+                zones, lines, mux_ready, in_free, sink_ready, sink_free,
+            )
+            let (ss0, sm0) = match move std.tasks.Task.join(move sink_task) {
+                .Ok(r) => r,
+                .Err(err) => fail err,
+            }
+            (oc, ss0, sm0)
+        } catch {
+            StreamError { .. } => {
+                std.sync.Channel.close(in_ready)
+                std.sync.Channel.close(mux_ready)
+                FrameEdge.close_all(sink_ready, sink_free)
+                let _ = std.tasks.Task.join_ok(move mux_task)
+                let _ = std.tasks.Task.join_ok(move decoders_task)
+                fail StreamError {}
+            }
+        }
+
+        let mstats = std.tasks.Task.join_ok(move mux_task)
+        let hlths = std.tasks.Task.join_ok(move decoders_task)
+        (hlths, mstats, out_res, ss_res, sm_res)
+    }
+
+    let decoded_total = 0u64
+    let total_reconnects = 0u64
+    let failed_streams = 0u64
+    for h in healths.view_of() {
+        decoded_total += h.frames
+        total_reconnects += h.reconnects
+        if h.failed {
+            failed_streams += 1
+        }
+    }
+    if decoded_total == 0 && failed_streams == num_streams {
+        std.sys.Stdio.eprintln("multi-stream: all streams failed")
+        fail StreamError {}
+    }
+
+    if !infer_log.is_empty() {
+        write_infer_log(infer_log, move outcome.log_rows)?
+    }
+
+    let finish = std.sys.Clock.now()
+    let wall_us = (finish - start) / 1000
+    let line = "streams=$num_streams frames=${mux_stats.frames} decoded=$decoded_total batches=${mux_stats.batches} full_batches=${mux_stats.full_batches} timeout_batches=${mux_stats.timeout_batches} eof_batches=${mux_stats.eof_batches} batch_size=$max_b wall_us=$wall_us"
+    if retries > 0 || failed_streams > 0 || total_reconnects > 0 {
+        line.push(" reconnects=$total_reconnects failed_streams=$failed_streams")
+    }
+    line.push(" tile=${tile_w}x${tile_h} sink=mp4 sink_frames=${stream_sink_stats.frames} sink_bytes=${stream_sink_stats.bytes}")
+    if onnx_enabled {
+        let run_us = if outcome.infer_stats.frames > 0 { (outcome.infer_stats.infer_ns_total / outcome.infer_stats.frames) / 1000 } else { 0u64 }
+        line.push(" infer_frames=${outcome.infer_stats.frames} infer_skipped=${outcome.infer_skipped} infer_top1=${outcome.infer_stats.last_class} infer_score_milli=${outcome.infer_stats.last_score_milli} infer_us=$run_us")
+        if track {
+            line.push(" tracked_ids=${outcome.total_tracks} active_tracks=${outcome.active_tracks_last}")
+        }
+        if has_analytics {
+            line.push(" analytics_in=${outcome.analytics_in} analytics_out=${outcome.analytics_out} zone_hits=${outcome.zone_hits}")
+            if !outcome.analytics_summary.is_empty() {
+                line.push(" ${outcome.analytics_summary}")
+            }
+        }
+    }
+    line.push("\n")
+    std.sys.Stdio.write_out(line)?
+    if metrics_enabled {
+        std.sys.Stdio.write_out(StageMetrics.format_line("sink", sink_metrics))?
+        if onnx_enabled {
+            std.sys.Stdio.write_out(StageMetrics.format_line("infer", outcome.infer_metrics))?
+        }
+    }
+}
+
+// ============================================================================
+// Unit Tests: Zero-Alloc StreamTilerRgb24, Color Per-Cell OSD, RGB24 StreamMux
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn compose_and_osd_rgb24_zero_alloc(
+    mut tiler: StreamTilerRgb24,
+    batch: FrameBatch<Rgb24>,
+    tracks: [TrackedBox],
+) {
+    tiler.compose_batch(batch)
+    tiler.draw_cell_osd_rgb24(0u32, 640, 360, tracks)
+    tiler.draw_cell_osd_rgb24(3u32, 640, 360, tracks)
+    tiler.draw_global_hud_rgb24(4, 1525, 2)
+}
+
+test "stream tiler rgb24 2x2 composes vivid cells, color OSD, and global HUD with zero allocs" {
+    // 2x2 grid with 2px borders: width = 2 + 320 + 2 + 320 + 2 = 646, height = 2 + 180 + 2 + 180 + 2 = 366.
+    let tiler = StreamTilerRgb24.new(4, 646, 366)
+    assert tiler.rows == 2 && tiler.cols == 2
+    assert tiler.cell_w == 320 && tiler.cell_h == 180
+    assert tiler.border_px == 2
+
+    let pool = FramePool.new(Rgb24 {})
+    let batch = FrameBatch.new<Rgb24>(0, 4)
+    let fills: [Rgb; 4] = [
+        Rgb { r: 220, g: 40, b: 30 },
+        Rgb { r: 30, g: 210, b: 60 },
+        Rgb { r: 40, g: 90, b: 230 },
+        Rgb { r: 235, g: 190, b: 25 },
+    ]
+    for sid in 0u64..4 {
+        // Non-1:1 source size (160x90 -> 320x180) exercises AVX2 96-byte LUT resize path.
+        let f = FramePool.take(mut pool, 160, 90, ((sid + 1) * 1000).to_i64())
+        let c = fills[sid]
+        let flen = f.data.len()
+        for y in 0u64..90 {
+            simd_fill_rgb24_span(mut f.data.slice_mut(0, flen), y * f.stride, 160, c)
+        }
+        batch.push(MuxItem<Rgb24> { stream_id: sid.to_u32(), seq: 1, frame: f })
+    }
+
+    let tracks: Vec<TrackedBox> = [
+        TrackedBox {
+            track_id: 9,
+            cls: 2, // car -> amber (255, 168, 24)
+            score_milli: 910,
+            x1: 100,
+            y1: 80,
+            x2: 300,
+            y2: 240,
+            age: 5,
+            hits: 5,
+            time_since_update: 0,
+            trail_len: 2,
+            trail_head: 2,
+            trail_x: [180, 200, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            trail_y: [150, 160, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        },
+    ]
+
+    // Warm LUTs on first compose, then enforce strict 0-alloc across compose + per-cell color OSD + HUD!
+    tiler.compose_batch(batch)
+    compose_and_osd_rgb24_zero_alloc(mut tiler, batch, tracks.view_of())
+
+    let stride = tiler.canvas.stride
+    // Verify 2px divider border remains intact (180, 195, 215).
+    let b_off = 182 * stride + 100 * 3
+    assert tiler.canvas.data[b_off] == 180u8 && tiler.canvas.data[b_off + 1] == 195u8 && tiler.canvas.data[b_off + 2] == 215u8
+
+    // Verify quadrant interior colors (away from HUD/boxes):
+    // Cell 1 interior at (x=400, y=50) -> green (30, 210, 60)
+    let c1 = 50 * stride + 400 * 3
+    assert tiler.canvas.data[c1] == 30u8 && tiler.canvas.data[c1 + 1] == 210u8 && tiler.canvas.data[c1 + 2] == 60u8
+    // Cell 2 interior at (x=50, y=220) -> blue (40, 90, 230)
+    let c2 = 220 * stride + 50 * 3
+    assert tiler.canvas.data[c2] == 40u8 && tiler.canvas.data[c2 + 1] == 90u8 && tiler.canvas.data[c2 + 2] == 230u8
+
+    // Cell 0 box (100, 80)-(300, 240) on 640x360 -> canvas (52, 42)-(152, 122) in car amber (255, 168, 24)
+    let bx = 42 * stride + 52 * 3
+    assert tiler.canvas.data[bx] == 255u8 && tiler.canvas.data[bx + 1] == 168u8 && tiler.canvas.data[bx + 2] == 24u8
+    // 1px dark outer hairline at (51, 41) -> (16, 16, 18)
+    let hx = 41 * stride + 51 * 3
+    assert tiler.canvas.data[hx] == 16u8 && tiler.canvas.data[hx + 1] == 16u8 && tiler.canvas.data[hx + 2] == 18u8
+    // Cell 3 box projected to (374, 224) in amber
+    let bx3 = 224 * stride + 374 * 3
+    assert tiler.canvas.data[bx3] == 255u8 && tiler.canvas.data[bx3 + 1] == 168u8 && tiler.canvas.data[bx3 + 2] == 24u8
+    // Global HUD top-left emerald border at (4, 4) -> (46, 230, 112)
+    let hud_p = 4 * stride + 4 * 3
+    assert tiler.canvas.data[hud_p] == 46u8 && tiler.canvas.data[hud_p + 1] == 230u8 && tiler.canvas.data[hud_p + 2] == 112u8
+}
+
+priv fn run_test_rgb24_mux_stream(
+    sid: u32,
+    r_val: u8,
+    count: u64,
+    in_ready: std.sync.Channel<MuxItem<Rgb24>>,
+    in_free: std.sync.Channel<Video<Rgb24>>,
+) {
+    for s in 1u64..=count {
+        let f = acquire_pooled_rgb24(in_free, 16, 8, (s * 1000).to_i64())
+        f.data[0] = r_val
+        f.data[1] = 128u8
+        f.data[2] = 255u8
+        let _ = in_ready.send(MuxItem<Rgb24> { stream_id: sid, seq: s, frame: f })
+    }
+}
+
+priv fn run_test_rgb24_mux_producers(
+    in_ready: std.sync.Channel<MuxItem<Rgb24>>,
+    in_free: std.sync.Channel<Video<Rgb24>>,
+) needs { std.tasks.Tasks } {
+    defer std.sync.Channel.close(in_ready)
+    scope {
+        let p0 = fork { run_test_rgb24_mux_stream(0u32, 10u8, 4, in_ready, in_free) }
+        let p1 = fork { run_test_rgb24_mux_stream(1u32, 20u8, 4, in_ready, in_free) }
+        let p2 = fork { run_test_rgb24_mux_stream(2u32, 30u8, 4, in_ready, in_free) }
+        let p3 = fork { run_test_rgb24_mux_stream(3u32, 40u8, 4, in_ready, in_free) }
+        std.tasks.Task.join_ok(move p0)
+        std.tasks.Task.join_ok(move p1)
+        std.tasks.Task.join_ok(move p2)
+        std.tasks.Task.join_ok(move p3)
+    }
+}
+
+test "stream mux rgb24 assembles lockstep batches across 4 cameras with zero loss and recycles" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let in_ready = std.sync.Channel.new<MuxItem<Rgb24>>(16)
+        let in_free = std.sync.Channel.new<Video<Rgb24>>(16)
+        let out_ready = std.sync.Channel.new<FrameBatch<Rgb24>>(8)
+        defer std.sync.Channel.release(move in_ready)
+        defer std.sync.Channel.release(move in_free)
+        defer std.sync.Channel.release(move out_ready)
+
+        let cfg = StreamMuxConfig.new(4, 50_000)
+        scope {
+            let mux_task = fork { run_stream_mux_rgb24(cfg, in_ready, out_ready) }
+            let prod_task = fork { run_test_rgb24_mux_producers(in_ready, in_free) }
+
+            let per_stream = [0u64; 4]
+            let total_rx = 0u64
+            loop {
+                let batch = match move (try out_ready.recv()) {
+                    .Ok(b) => b,
+                    .Err(_) => break,
+                }
+                assert batch.len() >= 1 && batch.len() <= 4
+                for item in batch.items.view_of() {
+                    let sid = item.stream_id.to_u64()
+                    assert sid < 4
+                    assert item.frame.data[0] == ((sid + 1) * 10).to_u8()
+                    assert item.frame.data[1] == 128u8 && item.frame.data[2] == 255u8
+                    per_stream[sid] += 1
+                    total_rx += 1
+                }
+                FrameBatch.recycle(in_free, move batch)
+            }
+
+            std.tasks.Task.join_ok(move prod_task)
+            let stats = std.tasks.Task.join_ok(move mux_task)
+            assert total_rx == 16 && stats.frames == 16
+            assert per_stream[0] == 4 && per_stream[1] == 4 && per_stream[2] == 4 && per_stream[3] == 4
+        }
+    }
+}

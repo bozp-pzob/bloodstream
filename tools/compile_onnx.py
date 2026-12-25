@@ -50,11 +50,33 @@ ACT_RELU6 = 2
 ACT_SILU = 3
 ACT_HARDSWISH = 4
 ACT_SIGMOID = 5
+ACT_GELU = 6
 
 # Op flags
 FLAG_POST_ACT_RES_ADD = 1
 FLAG_PRE_ACT_RES_ADD = 2
 FLAG_USE_VPMADD = 4
+
+# Batched MatMul flags
+BMM_FLAG_TRANS_B = 1
+BMM_FLAG_HAS_SCALE = 2
+BMM_FLAG_B_BROADCAST = 4
+BMM_FLAG_HAS_BIAS = 8
+
+# Elementwise sub-op codes (stored in GraphOp.extra)
+ELEM_ADD = 0
+ELEM_SUB = 1
+ELEM_MUL = 2
+ELEM_DIV = 3
+ELEM_CLAMP = 4
+
+# Elementwise broadcast modes (low 3 bits of GraphOp.flags; bit 3 = swap a/b)
+ELEM_BCAST_FULL = 0
+ELEM_BCAST_SCALAR = 1
+ELEM_BCAST_CHANNEL = 2
+ELEM_BCAST_CHANNEL_SLOT = 3
+ELEM_BCAST_ROW_SLOT = 4
+ELEM_FLAG_SWAP = 8
 
 # Opcodes (must match aot_graph.blood)
 OP_CONV1X1_4X24 = 1
@@ -81,6 +103,12 @@ OP_FUSED_CONCAT2_1X1_4X24 = 21
 OP_FUSED_CONCAT2_1X1_VPMADD = 22
 OP_YOLO_SPARSE_DETECT_SCALE = 23
 OP_CONV3X3_S2_DIRECT_VPMADD = 24
+OP_TRANSPOSE = 25
+OP_BATCHED_MATMUL = 26
+OP_SOFTMAX = 27
+OP_LAYERNORM = 28
+OP_ELEMWISE = 29
+OP_PAD = 30
 
 G_MAT_F4 = (
     ( 0.25,       0.0,       0.0      ),
@@ -230,6 +258,16 @@ def parse_tensor_proto(buf: bytes) -> OnnxTensor:
             values = list(struct.unpack(f"<{len(raw) // 8}d", raw))
         else:
             values = doubles
+    elif dt == 2:  # UINT8
+        if raw:
+            values = list(raw)
+        else:
+            values = [x & 0xFF for x in ints32]
+    elif dt == 3:  # INT8
+        if raw:
+            values = list(struct.unpack(f"<{len(raw)}b", raw))
+        else:
+            values = [x - 256 if x >= 128 else x for x in ints32]
     elif dt == 10:  # FLOAT16
         if raw:
             values = list(struct.unpack(f"<{len(raw) // 2}e", raw))
@@ -663,6 +701,372 @@ def fold_conv_bn(
     return w_new, b_new
 
 
+def dequantize_tensor(
+    x_t: OnnxTensor,
+    scale_t: OnnxTensor,
+    zp_t: OnnxTensor | None,
+    axis: int | None = None,
+    out_name: str = "",
+) -> OnnxTensor:
+    """Offline dequantization: y = (x - zp) * scale (scalar or per-channel)."""
+    dims = list(x_t.dims)
+    sc_vals = [float(v) for v in scale_t.values]
+    zp_vals = [float(v) for v in zp_t.values] if (zp_t is not None and zp_t.values) else [0.0]
+
+    if np is not None:
+        arr = np.asarray(x_t.values, dtype=np.float32)
+        if dims:
+            arr = arr.reshape(dims)
+        if len(sc_vals) == 1:
+            sc = np.float32(sc_vals[0])
+            zp = np.float32(zp_vals[0])
+            out = (arr - zp) * sc
+        else:
+            ndim = len(dims)
+            ax = axis if axis is not None else (0 if (ndim > 0 and dims[0] == len(sc_vals)) else 1)
+            if ax < 0:
+                ax += ndim
+            if ax >= ndim or dims[ax] != len(sc_vals):
+                ax = next((i for i, d in enumerate(dims) if d == len(sc_vals)), 0)
+            bshape = [1] * ndim
+            bshape[ax] = len(sc_vals)
+            sc = np.asarray(sc_vals, dtype=np.float32).reshape(bshape)
+            if len(zp_vals) == len(sc_vals):
+                zp = np.asarray(zp_vals, dtype=np.float32).reshape(bshape)
+            else:
+                zp = np.float32(zp_vals[0])
+            out = (arr - zp) * sc
+        return OnnxTensor(name=out_name, dims=dims, dtype=1, values=out.reshape(-1).tolist())
+
+    # Pure-Python fallback
+    if len(sc_vals) == 1:
+        sc0 = sc_vals[0]
+        zp0 = zp_vals[0]
+        vals = [(float(v) - zp0) * sc0 for v in x_t.values]
+        return OnnxTensor(name=out_name, dims=dims, dtype=1, values=vals)
+    ndim = len(dims)
+    ax = axis if axis is not None else (0 if (ndim > 0 and dims[0] == len(sc_vals)) else 1)
+    if ax < 0:
+        ax += ndim
+    if ax >= ndim or dims[ax] != len(sc_vals):
+        ax = next((i for i, d in enumerate(dims) if d == len(sc_vals)), 0)
+    inner = 1
+    for d in dims[ax + 1:]:
+        inner *= d
+    ax_len = dims[ax]
+    vals = [0.0] * len(x_t.values)
+    for idx, v in enumerate(x_t.values):
+        ch = (idx // inner) % ax_len
+        zp = zp_vals[ch] if len(zp_vals) == ax_len else zp_vals[0]
+        vals[idx] = (float(v) - zp) * sc_vals[ch]
+    return OnnxTensor(name=out_name, dims=dims, dtype=1, values=vals)
+
+
+def qdq_activation_clamp(scale_t: OnnxTensor, zp_t: OnnxTensor | None) -> tuple[float, float] | None:
+    """If QuantizeLinear/QLinear output uses UINT8 with zero_point=0, it encodes fused ReLU/Clip(0, 255*scale)."""
+    if zp_t is None or zp_t.dtype != 2 or not zp_t.values or not scale_t.values:
+        return None
+    if len(scale_t.values) == 1 and int(zp_t.values[0]) == 0:
+        hi = 255.0 * float(scale_t.values[0])
+        if hi > 0.0:
+            return (0.0, hi)
+    return None
+
+
+def lower_qdq_and_quant_nodes(
+    raw_nodes: list[OnnxNode],
+    inits: dict[str, OnnxTensor],
+) -> tuple[list[OnnxNode], dict[str, int], dict[str, str]]:
+    """Lower QDQ (QuantizeLinear/DequantizeLinear), Dynamic INT8 (DynamicQuantizeLinear+ConvInteger),
+    and QOperator (QLinearConv/QLinearMatMul/QLinearAdd/QLinearGlobalAveragePool) nodes into clean
+    standard FP32 ONNX nodes with offline-dequantized weights & biases.
+    """
+    qstats = {"dq_weights": 0, "qdq_acts": 0, "conv_integer": 0, "qlinear_ops": 0}
+    nodes = list(raw_nodes)
+
+    # 1. Offline-fold constant DequantizeLinear(const_q, scale, zp) -> inits[out]
+    rem_nodes: list[OnnxNode] = []
+    for n in nodes:
+        if n.op_type == "DequantizeLinear" and n.inputs[0] in inits:
+            x_t = inits[n.inputs[0]]
+            sc_t = inits[n.inputs[1]]
+            zp_t = inits[n.inputs[2]] if (len(n.inputs) >= 3 and n.inputs[2] and n.inputs[2] in inits) else None
+            ax = n.attrs.get("axis")
+            inits[n.outputs[0]] = dequantize_tensor(x_t, sc_t, zp_t, axis=ax, out_name=n.outputs[0])
+            qstats["dq_weights"] += 1
+            continue
+        rem_nodes.append(n)
+    nodes = rem_nodes
+
+    # 2. Lower DynamicQuantizeLinear + ConvInteger + Cast + Mul + Mul + [Add] -> standard Conv
+    cons = get_consumers(nodes)
+    dql_map: dict[str, tuple[int, str, str, str]] = {}  # xq -> (dql_idx, x_orig, xsc, xzp)
+    for idx, n in enumerate(nodes):
+        if n.op_type == "DynamicQuantizeLinear" and len(n.outputs) >= 3:
+            dql_map[n.outputs[0]] = (idx, n.inputs[0], n.outputs[1], n.outputs[2])
+
+    skip_idx: set[int] = set()
+    replaced_nodes: dict[int, list[OnnxNode]] = {}
+    for idx, n in enumerate(nodes):
+        if n.op_type != "ConvInteger":
+            continue
+        xq = n.inputs[0]
+        if xq not in dql_map:
+            continue
+        dql_idx, x_orig, xsc, _xzp = dql_map[xq]
+        w_q_name = n.inputs[1]
+        w_q = inits[w_q_name]
+        w_zp = inits[n.inputs[3]] if (len(n.inputs) >= 4 and n.inputs[3] and n.inputs[3] in inits) else None
+        ci_out = n.outputs[0]
+
+        # Expect Cast(ci_out, to=FLOAT)
+        ci_cons = cons.get(ci_out, [])
+        if len(ci_cons) != 1 or nodes[ci_cons[0]].op_type != "Cast":
+            raise ValueError(f"ConvInteger {n.name} not followed by Cast")
+        cast_idx = ci_cons[0]
+        f32_out = nodes[cast_idx].outputs[0]
+
+        # Match scale multiply pattern:
+        #   Pattern A: sc = Mul(xsc, w_scale); mul = Mul(f32_out, sc)
+        #   Pattern B: t = Mul(f32_out, xsc); mul = Mul(t, w_scale)
+        f32_cons = cons.get(f32_out, [])
+        if len(f32_cons) != 1 or nodes[f32_cons[0]].op_type != "Mul":
+            raise ValueError(f"ConvInteger Cast {nodes[cast_idx].name} not followed by Mul")
+        mul1_idx = f32_cons[0]
+        mul1 = nodes[mul1_idx]
+        other1 = mul1.inputs[1] if mul1.inputs[0] == f32_out else mul1.inputs[0]
+
+        w_scale_t: OnnxTensor | None = None
+        mul_out = ""
+        consumed_muls: list[int] = [mul1_idx]
+        if other1 == xsc:
+            # Pattern B: mul1 = f32 * xsc, followed by mul2 = mul1 * w_scale
+            m2_cons = cons.get(mul1.outputs[0], [])
+            assert len(m2_cons) == 1 and nodes[m2_cons[0]].op_type == "Mul"
+            mul2_idx = m2_cons[0]
+            mul2 = nodes[mul2_idx]
+            ws_name = mul2.inputs[1] if mul2.inputs[0] == mul1.outputs[0] else mul2.inputs[0]
+            w_scale_t = inits[ws_name]
+            mul_out = mul2.outputs[0]
+            consumed_muls.append(mul2_idx)
+        else:
+            # Pattern A: other1 is sc = Mul(xsc, w_scale)
+            sc_prod = next((i for i, nd in enumerate(nodes) if other1 in nd.outputs), None)
+            assert sc_prod is not None and nodes[sc_prod].op_type == "Mul"
+            sc_node = nodes[sc_prod]
+            ws_name = sc_node.inputs[1] if sc_node.inputs[0] == xsc else sc_node.inputs[0]
+            w_scale_t = inits[ws_name]
+            mul_out = mul1.outputs[0]
+            consumed_muls.append(sc_prod)
+
+        # Optional bias Add(mul_out, bias_init)
+        final_out = mul_out
+        bias_name = ""
+        m_cons = cons.get(mul_out, [])
+        if len(m_cons) == 1 and nodes[m_cons[0]].op_type == "Add":
+            add_idx = m_cons[0]
+            add_n = nodes[add_idx]
+            b_cand = add_n.inputs[1] if add_n.inputs[0] == mul_out else add_n.inputs[0]
+            if b_cand in inits:
+                b_raw = inits[b_cand]
+                oc = w_q.dims[0]
+                if len(b_raw.values) == oc:
+                    bias_name = f"__convint_b_{idx}"
+                    inits[bias_name] = OnnxTensor(name=bias_name, dims=[oc], dtype=1, values=list(b_raw.values))
+                    final_out = add_n.outputs[0]
+                    skip_idx.add(add_idx)
+
+        # Offline dequantize weight (per-OC or per-tensor)
+        w_f32_name = f"__convint_w_{idx}"
+        sc_flat = OnnxTensor(name="", dims=[len(w_scale_t.values)], dtype=1, values=list(w_scale_t.values))
+        inits[w_f32_name] = dequantize_tensor(w_q, sc_flat, w_zp, axis=0, out_name=w_f32_name)
+
+        conv_ins = [x_orig, w_f32_name] + ([bias_name] if bias_name else [])
+        replaced_nodes[idx] = [OnnxNode(
+            op_type="Conv",
+            name=n.name or f"ConvInt_{idx}",
+            inputs=conv_ins,
+            outputs=[final_out],
+            attrs=dict(n.attrs),
+        )]
+        skip_idx.add(dql_idx)
+        skip_idx.add(cast_idx)
+        for mi in consumed_muls:
+            skip_idx.add(mi)
+        qstats["conv_integer"] += 1
+
+    if replaced_nodes:
+        next_nodes: list[OnnxNode] = []
+        for idx, n in enumerate(nodes):
+            if idx in replaced_nodes:
+                next_nodes.extend(replaced_nodes[idx])
+            elif idx not in skip_idx:
+                next_nodes.append(n)
+        nodes = next_nodes
+
+    # 3. Lower QOperator nodes (QLinearConv, QLinearMatMul, QLinearAdd, QLinearGlobalAveragePool)
+    #    and activation QuantizeLinear / DequantizeLinear (QDQ)
+    q_alias: dict[str, str] = {}
+
+    def q_res(t: str) -> str:
+        while t in q_alias:
+            t = q_alias[t]
+        return t
+
+    # Track last clamp (lo, hi) on each tensor to avoid redundant identical clamps across Reshape
+    clamped_range: dict[str, tuple[float, float]] = {}
+    out_nodes: list[OnnxNode] = []
+
+    for idx, n in enumerate(nodes):
+        if n.op_type == "QuantizeLinear":
+            src = q_res(n.inputs[0])
+            sc_t = inits[n.inputs[1]]
+            zp_t = inits[n.inputs[2]] if (len(n.inputs) >= 3 and n.inputs[2] and n.inputs[2] in inits) else None
+            rng = qdq_activation_clamp(sc_t, zp_t)
+            if rng is not None and clamped_range.get(src) != rng:
+                lo, hi = rng
+                out_nodes.append(OnnxNode(
+                    op_type="Clip",
+                    name=f"__qdq_clip_{idx}",
+                    inputs=[src],
+                    outputs=[n.outputs[0]],
+                    attrs={"min": lo, "max": hi},
+                ))
+                clamped_range[n.outputs[0]] = rng
+            else:
+                q_alias[n.outputs[0]] = src
+                if src in clamped_range:
+                    clamped_range[n.outputs[0]] = clamped_range[src]
+            qstats["qdq_acts"] += 1
+            continue
+
+        if n.op_type == "DequantizeLinear":
+            src = q_res(n.inputs[0])
+            q_alias[n.outputs[0]] = src
+            if src in clamped_range:
+                clamped_range[n.outputs[0]] = clamped_range[src]
+            qstats["qdq_acts"] += 1
+            continue
+
+        if n.op_type == "QLinearConv":
+            # Inputs: [x, x_scale, x_zp, w, w_scale, w_zp, y_scale, y_zp, (optional B)]
+            x_in = q_res(n.inputs[0])
+            x_sc = float(inits[n.inputs[1]].values[0])
+            w_t = inits[n.inputs[3]]
+            w_sc_t = inits[n.inputs[4]]
+            w_zp_t = inits[n.inputs[5]]
+            y_sc_t = inits[n.inputs[6]]
+            y_zp_t = inits[n.inputs[7]]
+
+            w_f32_name = f"__qlconv_w_{idx}"
+            inits[w_f32_name] = dequantize_tensor(w_t, w_sc_t, w_zp_t, axis=0, out_name=w_f32_name)
+            oc = w_t.dims[0]
+            conv_ins = [x_in, w_f32_name]
+            if len(n.inputs) >= 9 and n.inputs[8] and n.inputs[8] in inits:
+                b_q = inits[n.inputs[8]]
+                w_scs = [float(v) for v in w_sc_t.values]
+                b_vals = [
+                    float(b_q.values[o]) * x_sc * (w_scs[o] if len(w_scs) == oc else w_scs[0])
+                    for o in range(oc)
+                ]
+                b_f32_name = f"__qlconv_b_{idx}"
+                inits[b_f32_name] = OnnxTensor(name=b_f32_name, dims=[oc], dtype=1, values=b_vals)
+                conv_ins.append(b_f32_name)
+
+            rng = qdq_activation_clamp(y_sc_t, y_zp_t)
+            if rng is not None:
+                conv_out = f"__qlconv_raw_{idx}"
+                out_nodes.append(OnnxNode(
+                    op_type="Conv", name=n.name, inputs=conv_ins, outputs=[conv_out], attrs=dict(n.attrs),
+                ))
+                out_nodes.append(OnnxNode(
+                    op_type="Clip", name=f"__qlconv_clip_{idx}",
+                    inputs=[conv_out], outputs=[n.outputs[0]], attrs={"min": rng[0], "max": rng[1]},
+                ))
+                clamped_range[n.outputs[0]] = rng
+            else:
+                out_nodes.append(OnnxNode(
+                    op_type="Conv", name=n.name, inputs=conv_ins, outputs=[n.outputs[0]], attrs=dict(n.attrs),
+                ))
+            qstats["qlinear_ops"] += 1
+            continue
+
+        if n.op_type == "QLinearMatMul":
+            # Inputs: [a, a_scale, a_zp, b, b_scale, b_zp, y_scale, y_zp]
+            a_in = q_res(n.inputs[0])
+            b_in = q_res(n.inputs[3])
+            if b_in in inits:
+                b_f32_name = f"__qlmm_w_{idx}"
+                inits[b_f32_name] = dequantize_tensor(inits[b_in], inits[n.inputs[4]], inits[n.inputs[5]], out_name=b_f32_name)
+                b_in = b_f32_name
+            out_nodes.append(OnnxNode(
+                op_type="MatMul", name=n.name, inputs=[a_in, b_in], outputs=[n.outputs[0]], attrs={},
+            ))
+            qstats["qlinear_ops"] += 1
+            continue
+
+        if n.op_type == "QLinearAdd":
+            # Inputs: [a, a_scale, a_zp, b, b_scale, b_zp, c_scale, c_zp]
+            a_in = q_res(n.inputs[0])
+            b_in = q_res(n.inputs[3])
+            if a_in in inits:
+                af_name = f"__qladd_a_{idx}"
+                inits[af_name] = dequantize_tensor(inits[a_in], inits[n.inputs[1]], inits[n.inputs[2]], out_name=af_name)
+                a_in = af_name
+            if b_in in inits:
+                bf_name = f"__qladd_b_{idx}"
+                inits[bf_name] = dequantize_tensor(inits[b_in], inits[n.inputs[4]], inits[n.inputs[5]], out_name=bf_name)
+                b_in = bf_name
+            c_sc_t = inits[n.inputs[6]]
+            c_zp_t = inits[n.inputs[7]]
+            rng = qdq_activation_clamp(c_sc_t, c_zp_t)
+            if rng is not None:
+                raw_out = f"__qladd_raw_{idx}"
+                out_nodes.append(OnnxNode(op_type="Add", name=n.name, inputs=[a_in, b_in], outputs=[raw_out], attrs={}))
+                out_nodes.append(OnnxNode(
+                    op_type="Clip", name=f"__qladd_clip_{idx}",
+                    inputs=[raw_out], outputs=[n.outputs[0]], attrs={"min": rng[0], "max": rng[1]},
+                ))
+                clamped_range[n.outputs[0]] = rng
+            else:
+                out_nodes.append(OnnxNode(op_type="Add", name=n.name, inputs=[a_in, b_in], outputs=[n.outputs[0]], attrs={}))
+            qstats["qlinear_ops"] += 1
+            continue
+
+        if n.op_type == "QLinearGlobalAveragePool":
+            x_in = q_res(n.inputs[0])
+            y_sc_t = inits[n.inputs[3]] if (len(n.inputs) >= 4 and n.inputs[3] in inits) else None
+            y_zp_t = inits[n.inputs[4]] if (len(n.inputs) >= 5 and n.inputs[4] in inits) else None
+            rng = qdq_activation_clamp(y_sc_t, y_zp_t) if y_sc_t is not None else None
+            if rng is not None:
+                raw_out = f"__qlgap_raw_{idx}"
+                out_nodes.append(OnnxNode(
+                    op_type="GlobalAveragePool", name=n.name, inputs=[x_in], outputs=[raw_out], attrs={},
+                ))
+                out_nodes.append(OnnxNode(
+                    op_type="Clip", name=f"__qlgap_clip_{idx}",
+                    inputs=[raw_out], outputs=[n.outputs[0]], attrs={"min": rng[0], "max": rng[1]},
+                ))
+                clamped_range[n.outputs[0]] = rng
+            else:
+                out_nodes.append(OnnxNode(
+                    op_type="GlobalAveragePool", name=n.name, inputs=[x_in], outputs=[n.outputs[0]], attrs={},
+                ))
+            qstats["qlinear_ops"] += 1
+            continue
+
+        # Rewrite inputs through q_alias for all other nodes
+        new_ins = [q_res(x) if x else x for x in n.inputs]
+        if n.op_type == "Reshape" and new_ins and new_ins[0] in clamped_range:
+            clamped_range[n.outputs[0]] = clamped_range[new_ins[0]]
+        out_nodes.append(OnnxNode(
+            op_type=n.op_type, name=n.name, inputs=new_ins, outputs=list(n.outputs), attrs=dict(n.attrs),
+        ))
+
+    # Also resolve any graph output aliased through trailing DequantizeLinear
+    return out_nodes, qstats, q_alias
+
+
 def detect_yolo_head(
     nodes: list[OnnxNode],
     inits: dict[str, OnnxTensor],
@@ -746,6 +1150,40 @@ def detect_yolo_head(
     return tail, scale_pairs, num_classes, reg_max
 
 
+def _resolve_reshape_dims(in_dims4: tuple[int, int, int, int], target: list[int]) -> tuple[int, int, int, int]:
+    total = in_dims4[0] * in_dims4[1] * in_dims4[2] * in_dims4[3]
+    out: list[int] = []
+    neg_idx = -1
+    known = 1
+    for i, d in enumerate(target):
+        if d == -1:
+            neg_idx = i
+            out.append(1)
+        elif d == 0:
+            # Copy corresponding dim from in_dims4 (aligned from right if len < 4)
+            shift = 4 - len(target)
+            v = in_dims4[shift + i] if 0 <= shift + i < 4 else 1
+            out.append(v)
+            known *= v
+        else:
+            out.append(int(d))
+            known *= int(d)
+    if neg_idx >= 0:
+        out[neg_idx] = total // known
+    while len(out) < 4:
+        out.insert(0, 1)
+    assert len(out) == 4, f"Reshape to >4D not supported: {out}"
+    return (out[0], out[1], out[2], out[3])
+
+
+def _normalize_perm4(perm: list[int]) -> tuple[int, int, int, int]:
+    k = len(perm)
+    assert 2 <= k <= 4, f"Transpose rank must be 2..4, got perm={perm}"
+    shift = 4 - k
+    p4 = list(range(shift)) + [p + shift for p in perm]
+    return (p4[0], p4[1], p4[2], p4[3])
+
+
 def compile_onnx_to_veinsm(
     src: Path,
     dst: Path,
@@ -772,21 +1210,39 @@ def compile_onnx_to_veinsm(
         else:
             raw_nodes.append(n)
 
-    # Resolve input H, W, C
-    assert len(in_dims) == 4, f"expected 4D NCHW input, got {in_dims}"
-    orig_in_c = int(in_dims[1]) if isinstance(in_dims[1], int) else 3
-    if input_size is not None:
-        in_h, in_w = input_size
+    # Lower QDQ (QuantizeLinear/DequantizeLinear), Dynamic INT8 (ConvInteger), and QLinear* ops!
+    raw_nodes, qstats, q_alias = lower_qdq_and_quant_nodes(raw_nodes, inits)
+    while out_name in q_alias:
+        out_name = q_alias[out_name]
+
+    # Resolve input shape (supports 4D NCHW [1, C, H, W], 3D [1, N, C], and 2D [N, C])
+    is_seq_input = False
+    if len(in_dims) == 4:
+        orig_in_c = int(in_dims[1]) if isinstance(in_dims[1], int) else 3
+        if input_size is not None:
+            in_h, in_w = input_size
+        else:
+            assert isinstance(in_dims[2], int) and isinstance(in_dims[3], int), (
+                f"dynamic input spatial dims {in_dims}; pass --input-size H,W"
+            )
+            in_h, in_w = int(in_dims[2]), int(in_dims[3])
+    elif len(in_dims) == 3:
+        is_seq_input = True
+        in_h = int(in_dims[0]) if isinstance(in_dims[0], int) else 1
+        in_w = int(in_dims[1]) if isinstance(in_dims[1], int) else 1
+        orig_in_c = int(in_dims[2]) if isinstance(in_dims[2], int) else 1
+    elif len(in_dims) == 2:
+        is_seq_input = True
+        in_h = 1
+        in_w = int(in_dims[0]) if isinstance(in_dims[0], int) else 1
+        orig_in_c = int(in_dims[1]) if isinstance(in_dims[1], int) else 1
     else:
-        assert isinstance(in_dims[2], int) and isinstance(in_dims[3], int), (
-            f"dynamic input spatial dims {in_dims}; pass --input-size H,W"
-        )
-        in_h, in_w = int(in_dims[2]), int(in_dims[3])
+        raise ValueError(f"expected 2D/3D/4D input, got {in_dims}")
 
     # Detect YOLOv8-style Detect head before lowering
     yolo_info = detect_yolo_head(raw_nodes, inits, out_name)
     tail_skip: set[int] = set()
-    head_kind = HEAD_CLASSIFIER
+    head_kind = HEAD_RAW if is_seq_input else HEAD_CLASSIFIER
     yolo_scale_pairs: list[tuple[str, str]] = []
     yolo_num_classes = 80
     yolo_reg_max = 16
@@ -796,7 +1252,7 @@ def compile_onnx_to_veinsm(
 
     # Resolve normalization & preprocess mode
     if norm == "auto":
-        norm = "01" if head_kind == HEAD_YOLO_DETECT else "imagenet"
+        norm = "01" if (head_kind == HEAD_YOLO_DETECT or is_seq_input) else "imagenet"
     if norm == "imagenet":
         norm_mean = IMAGENET_MEAN
         norm_std = IMAGENET_STD
@@ -828,7 +1284,7 @@ def compile_onnx_to_veinsm(
         if not (n.outputs and all(o in shape_tensors for o in n.outputs))
     ]
 
-    # Build alias map for Dropout / Identity / Reshape / Flatten / Squeeze
+    # Build alias map for Dropout / Identity / Flatten / Squeeze / dynamic Reshape
     alias: dict[str, str] = {}
 
     def resolve(t: str) -> str:
@@ -836,7 +1292,7 @@ def compile_onnx_to_veinsm(
             t = alias[t]
         return t
 
-    # Pass 1: Lower ONNX nodes -> IROps with Conv+BN folding and Sigmoid+Mul -> SiLU
+    # Pass 1: Lower ONNX nodes -> IROps with Conv+BN folding, Sigmoid+Mul -> SiLU, Erf-GELU, and MatMul+Bias
     consumers = get_consumers(active_nodes)
     consumed_nodes: set[int] = set()
     ir_ops: list[IROp] = []
@@ -848,6 +1304,10 @@ def compile_onnx_to_veinsm(
         "concat2_1x1_fused": 0,
         "sparse_detect_scales": 0,
         "gray8_stem": False,
+        "dq_weights": qstats["dq_weights"],
+        "qdq_acts": qstats["qdq_acts"],
+        "conv_integer": qstats["conv_integer"],
+        "qlinear_ops": qstats["qlinear_ops"],
     }
 
     for idx, n in enumerate(active_nodes):
@@ -860,8 +1320,11 @@ def compile_onnx_to_veinsm(
             continue
 
         if n.op_type == "Reshape":
-            # Valid no-op when reshaping [1, C, 1, 1] -> [1, C] or [1, C] -> [1, C]
-            alias[n.outputs[0]] = ins[0]
+            if len(n.inputs) >= 2 and n.inputs[1] in inits and inits[n.inputs[1]].values:
+                tgt = [int(v) for v in inits[n.inputs[1]].values]
+                ir_ops.append(IROp(kind="Reshape", inputs=[ins[0]], outputs=[n.outputs[0]], attrs={"target": tgt}))
+            else:
+                alias[n.outputs[0]] = ins[0]
             continue
 
         if n.op_type == "Conv":
@@ -915,6 +1378,10 @@ def compile_onnx_to_veinsm(
             ir_ops.append(IROp(kind="Act", inputs=[ins[0]], outputs=[n.outputs[0]], act=ACT_RELU))
             continue
 
+        if n.op_type == "Gelu":
+            ir_ops.append(IROp(kind="Act", inputs=[ins[0]], outputs=[n.outputs[0]], act=ACT_GELU))
+            continue
+
         if n.op_type == "Clip":
             cmin = float(n.attrs.get("min", -1e30))
             cmax = float(n.attrs.get("max", 1e30))
@@ -922,12 +1389,18 @@ def compile_onnx_to_veinsm(
                 cmin = float(inits[n.inputs[1]].values[0])
             if len(n.inputs) >= 3 and n.inputs[2] and n.inputs[2] in inits:
                 cmax = float(inits[n.inputs[2]].values[0])
-            if abs(cmin - 0.0) < 1e-5 and abs(cmax - 6.0) < 1e-5:
+            if abs(cmin - 0.0) < 1e-4 and abs(cmax - 6.0) < 0.02:
                 ir_ops.append(IROp(kind="Act", inputs=[ins[0]], outputs=[n.outputs[0]], act=ACT_RELU6))
-            elif abs(cmin - 0.0) < 1e-5 and cmax > 1e10:
+            elif abs(cmin - 0.0) < 1e-4 and cmax > 1e10:
                 ir_ops.append(IROp(kind="Act", inputs=[ins[0]], outputs=[n.outputs[0]], act=ACT_RELU))
             else:
-                raise ValueError(f"unsupported Clip bounds [{cmin}, {cmax}]")
+                ir_ops.append(IROp(
+                    kind="Elemwise",
+                    inputs=[ins[0]],
+                    outputs=[n.outputs[0]],
+                    attrs={"sub_op": ELEM_CLAMP, "bcast": ELEM_BCAST_SCALAR, "swap": False},
+                    weight=[cmin, cmax],
+                ))
             continue
 
         if n.op_type == "Sigmoid":
@@ -949,19 +1422,138 @@ def compile_onnx_to_veinsm(
             ir_ops.append(IROp(kind="Act", inputs=[ins[0]], outputs=[n.outputs[0]], act=ACT_HARDSWISH))
             continue
 
-        if n.op_type == "Add":
-            ir_ops.append(IROp(kind="Add", inputs=[ins[0], ins[1]], outputs=[n.outputs[0]]))
+        if n.op_type == "LayerNormalization":
+            eps = float(n.attrs.get("epsilon", 1e-5))
+            g_vals = list(inits[n.inputs[1]].values) if (len(n.inputs) >= 2 and n.inputs[1] in inits) else None
+            b_vals = list(inits[n.inputs[2]].values) if (len(n.inputs) >= 3 and n.inputs[2] and n.inputs[2] in inits) else None
+            ir_ops.append(IROp(
+                kind="LayerNorm",
+                inputs=[ins[0]],
+                outputs=[n.outputs[0]],
+                attrs={"eps": eps},
+                weight=g_vals,
+                bias=b_vals,
+            ))
+            continue
+
+        if n.op_type == "Softmax":
+            ir_ops.append(IROp(
+                kind="Softmax",
+                inputs=[ins[0]],
+                outputs=[n.outputs[0]],
+                attrs={"axis": int(n.attrs.get("axis", -1))},
+            ))
+            continue
+
+        if n.op_type == "Transpose":
+            perm = [int(p) for p in n.attrs.get("perm", [])]
+            ir_ops.append(IROp(
+                kind="Transpose",
+                inputs=[ins[0]],
+                outputs=[n.outputs[0]],
+                attrs={"perm": perm},
+            ))
+            continue
+
+        if n.op_type == "Pad":
+            mode = n.attrs.get("mode", "constant")
+            assert mode == "constant", f"only constant Pad supported, got {mode}"
+            if "pads" in n.attrs and isinstance(n.attrs["pads"], list):
+                pads_all = [int(x) for x in n.attrs["pads"]]
+            else:
+                pads_all = [int(x) for x in inits[n.inputs[1]].values]
+            pad_val = float(n.attrs.get("value", 0.0))
+            if len(n.inputs) >= 3 and n.inputs[2] and n.inputs[2] in inits:
+                pad_val = float(inits[n.inputs[2]].values[0])
+            assert len(pads_all) == 8 and pads_all[0] == 0 and pads_all[1] == 0 and pads_all[4] == 0 and pads_all[5] == 0, (
+                f"only spatial H/W Pad supported, got {pads_all}"
+            )
+            ir_ops.append(IROp(
+                kind="Pad",
+                inputs=[ins[0]],
+                outputs=[n.outputs[0]],
+                attrs={"pt": pads_all[2], "pl": pads_all[3], "pb": pads_all[6], "pr": pads_all[7], "val": pad_val},
+            ))
+            continue
+
+        if n.op_type == "Div":
+            # Detect decomposed PyTorch GELU: Div(x, sqrt(2)) -> Erf -> Add(1) -> Mul(x) -> Mul(0.5)
+            a_in, b_in = n.inputs[0], n.inputs[1]
+            if b_in in inits and len(inits[b_in].values) == 1 and abs(float(inits[b_in].values[0]) - math.sqrt(2.0)) < 1e-3:
+                c1 = consumers.get(n.outputs[0], [])
+                if len(c1) == 1 and active_nodes[c1[0]].op_type == "Erf":
+                    erf_idx = c1[0]
+                    c2 = consumers.get(active_nodes[erf_idx].outputs[0], [])
+                    if len(c2) == 1 and active_nodes[c2[0]].op_type == "Add":
+                        add_idx = c2[0]
+                        c3 = consumers.get(active_nodes[add_idx].outputs[0], [])
+                        if len(c3) == 1 and active_nodes[c3[0]].op_type == "Mul":
+                            m1_idx = c3[0]
+                            c4 = consumers.get(active_nodes[m1_idx].outputs[0], [])
+                            if len(c4) == 1 and active_nodes[c4[0]].op_type == "Mul":
+                                m2_idx = c4[0]
+                                m2_n = active_nodes[m2_idx]
+                                # Either Mul(x, 0.5) -> Mul(add1) or Mul(x, add1) -> Mul(0.5)
+                                consumed_nodes.update({erf_idx, add_idx, m1_idx, m2_idx})
+                                ir_ops.append(IROp(kind="Act", inputs=[ins[0]], outputs=[m2_n.outputs[0]], act=ACT_GELU))
+                                continue
+
+        if n.op_type in ("Add", "Sub", "Mul", "Div"):
+            sub_map = {"Add": ELEM_ADD, "Sub": ELEM_SUB, "Mul": ELEM_MUL, "Div": ELEM_DIV}
+            sub_op = sub_map[n.op_type]
+            raw_a, raw_b = n.inputs[0], n.inputs[1]
+            a_is_init = raw_a in inits
+            b_is_init = raw_b in inits
+            if not a_is_init and not b_is_init:
+                if n.op_type == "Add":
+                    ir_ops.append(IROp(kind="Add", inputs=[ins[0], ins[1]], outputs=[n.outputs[0]]))
+                else:
+                    ir_ops.append(IROp(
+                        kind="Elemwise",
+                        inputs=[ins[0], ins[1]],
+                        outputs=[n.outputs[0]],
+                        attrs={"sub_op": sub_op, "bcast": ELEM_BCAST_FULL, "swap": False},
+                    ))
+                continue
+            # One input is a constant initializer (scalar or per-channel!)
+            if b_is_init and not a_is_init:
+                act_in = ins[0]
+                c_t = inits[raw_b]
+                swap = False
+            elif a_is_init and not b_is_init:
+                act_in = ins[1]
+                c_t = inits[raw_a]
+                swap = sub_op in (ELEM_SUB, ELEM_DIV)
+            else:
+                raise ValueError(f"constant-only {n.op_type} ({n.name}) not supported")
+            c_vals = [float(v) for v in c_t.values]
+            if len(c_vals) == 1:
+                ir_ops.append(IROp(
+                    kind="Elemwise",
+                    inputs=[act_in],
+                    outputs=[n.outputs[0]],
+                    attrs={"sub_op": sub_op, "bcast": ELEM_BCAST_SCALAR, "swap": swap},
+                    weight=c_vals,
+                ))
+            else:
+                ir_ops.append(IROp(
+                    kind="Elemwise",
+                    inputs=[act_in],
+                    outputs=[n.outputs[0]],
+                    attrs={"sub_op": sub_op, "bcast": ELEM_BCAST_CHANNEL, "swap": swap},
+                    weight=c_vals,
+                ))
             continue
 
         if n.op_type == "Concat":
             axis = int(n.attrs.get("axis", 1))
-            assert axis == 1, f"only channel-axis Concat (axis=1) supported, got axis={axis}"
+            assert axis in (1, -1, 2, 3), f"only channel/last-axis Concat supported, got axis={axis}"
             ir_ops.append(IROp(kind="Concat", inputs=ins, outputs=[n.outputs[0]]))
             continue
 
         if n.op_type == "Split":
             axis = int(n.attrs.get("axis", 1))
-            assert axis == 1, f"only channel-axis Split (axis=1) supported, got axis={axis}"
+            assert axis in (1, -1, 2, 3), f"only channel/last-axis Split supported, got axis={axis}"
             splits = None
             if "split" in n.attrs and isinstance(n.attrs["split"], list):
                 splits = [int(x) for x in n.attrs["split"]]
@@ -1001,6 +1593,33 @@ def compile_onnx_to_veinsm(
             continue
 
         if n.op_type in ("Gemm", "MatMul"):
+            if n.op_type == "MatMul" and n.inputs[1] not in inits:
+                # Dynamic Batched MatMul (e.g. Q @ K^T or Attn @ V in Attention!)
+                cur_out = n.outputs[0]
+                scale: float | None = None
+                # Fuse trailing scalar Mul/Div into BatchedMatMul scale!
+                c_list = consumers.get(cur_out, [])
+                if len(c_list) == 1 and active_nodes[c_list[0]].op_type in ("Mul", "Div"):
+                    sn_idx = c_list[0]
+                    sn = active_nodes[sn_idx]
+                    if sn.op_type == "Mul":
+                        other = sn.inputs[1] if sn.inputs[0] == cur_out else sn.inputs[0]
+                        if other in inits and len(inits[other].values) == 1:
+                            scale = float(inits[other].values[0])
+                            cur_out = sn.outputs[0]
+                            consumed_nodes.add(sn_idx)
+                    elif sn.op_type == "Div" and sn.inputs[0] == cur_out and sn.inputs[1] in inits and len(inits[sn.inputs[1]].values) == 1:
+                        scale = 1.0 / float(inits[sn.inputs[1]].values[0])
+                        cur_out = sn.outputs[0]
+                        consumed_nodes.add(sn_idx)
+                ir_ops.append(IROp(
+                    kind="BatchedMatMul",
+                    inputs=[ins[0], ins[1]],
+                    outputs=[cur_out],
+                    attrs={"trans_b": False, "scale": scale},
+                ))
+                continue
+
             w_t = inits[n.inputs[1]]
             trans_b = int(n.attrs.get("transB", 0)) if n.op_type == "Gemm" else 0
             alpha = float(n.attrs.get("alpha", 1.0))
@@ -1010,23 +1629,40 @@ def compile_onnx_to_veinsm(
                 w_vals = [v * alpha for v in w_t.values]
             else:
                 ic, oc = w_t.dims[0], w_t.dims[1]
-                w_vals = [0.0] * (oc * ic)
-                for r in range(ic):
-                    for c in range(oc):
-                        w_vals[c * ic + r] = w_t.values[r * oc + c] * alpha
+                if np is not None:
+                    w_vals = (np.asarray(w_t.values, dtype=np.float32).reshape(ic, oc).T * alpha).reshape(-1).tolist()
+                else:
+                    w_vals = [0.0] * (oc * ic)
+                    for r in range(ic):
+                        for c in range(oc):
+                            w_vals[c * ic + r] = w_t.values[r * oc + c] * alpha
             if len(n.inputs) >= 3 and n.inputs[2] and n.inputs[2] in inits:
                 b_vals = [v * beta for v in inits[n.inputs[2]].values]
             else:
                 b_vals = [0.0] * oc
+            cur_out = n.outputs[0]
+
+            # Fold trailing MatMul + Add(bias_init) -> Gemm with bias!
+            c_list = consumers.get(cur_out, [])
+            if len(c_list) == 1 and active_nodes[c_list[0]].op_type == "Add":
+                add_idx = c_list[0]
+                add_n = active_nodes[add_idx]
+                other = add_n.inputs[1] if add_n.inputs[0] == cur_out else add_n.inputs[0]
+                if other in inits and len(inits[other].values) == oc:
+                    b_add = [float(v) for v in inits[other].values]
+                    b_vals = [b_vals[i] + b_add[i] for i in range(oc)]
+                    cur_out = add_n.outputs[0]
+                    consumed_nodes.add(add_idx)
+
             ir_ops.append(IROp(
-                kind="Gemm", inputs=[ins[0]], outputs=[n.outputs[0]],
+                kind="Gemm", inputs=[ins[0]], outputs=[cur_out],
                 attrs={"oc": oc, "ic": ic}, weight=w_vals, bias=b_vals,
             ))
             continue
 
         raise ValueError(f"unsupported ONNX op: {n.op_type} ({n.name})")
 
-    # Pass 2: Fuse Conv + Activation and Conv + ResidualAdd
+    # Pass 2: Fuse Pad->Conv/Pool, Transpose->BatchedMatMul, Conv/Gemm+Act, and Conv/Gemm+ResidualAdd
     def count_ir_uses(ops: list[IROp]) -> dict[str, int]:
         uses: dict[str, int] = {}
         for op in ops:
@@ -1042,15 +1678,62 @@ def compile_onnx_to_veinsm(
             uses[resolve(out_name)] = uses.get(resolve(out_name), 0) + 1
         return uses
 
-    # 2a. Fuse Conv -> Act (and Gemm -> Act)
+    # 2.0a Fuse Pad(val=0) -> Conv/MaxPool/AvgPool when single-consumer
+    uses = count_ir_uses(ir_ops)
+    skip_ir: set[int] = set()
+    for i, op in enumerate(ir_ops):
+        if i in skip_ir or op.kind != "Pad" or abs(op.attrs["val"]) > 1e-12:
+            continue
+        out_t = op.outputs[0]
+        if uses.get(out_t, 0) == 1:
+            for j in range(i + 1, len(ir_ops)):
+                if j not in skip_ir and ir_ops[j].inputs and ir_ops[j].inputs[0] == out_t:
+                    nxt = ir_ops[j]
+                    if nxt.kind == "Conv":
+                        nxt.attrs["pt"] += op.attrs["pt"]
+                        nxt.attrs["pl"] += op.attrs["pl"]
+                        nxt.attrs["pb"] += op.attrs["pb"]
+                        nxt.attrs["pr"] += op.attrs["pr"]
+                        nxt.inputs[0] = op.inputs[0]
+                        skip_ir.add(i)
+                    elif nxt.kind in ("MaxPool", "AvgPool") and op.attrs["pt"] == op.attrs["pb"] and op.attrs["pl"] == op.attrs["pr"]:
+                        nxt.attrs["pt"] += op.attrs["pt"]
+                        nxt.attrs["pl"] += op.attrs["pl"]
+                        nxt.inputs[0] = op.inputs[0]
+                        skip_ir.add(i)
+                    break
+    if skip_ir:
+        ir_ops = [op for i, op in enumerate(ir_ops) if i not in skip_ir]
+
+    # 2.0b Fuse Transpose(..., last-two-axes-swapped) -> BatchedMatMul input B into BMM_FLAG_TRANS_B!
+    uses = count_ir_uses(ir_ops)
+    skip_ir = set()
+    for i, op in enumerate(ir_ops):
+        if i in skip_ir or op.kind != "Transpose":
+            continue
+        p = op.attrs["perm"]
+        is_swap_last2 = (p == [0, 1, 3, 2]) or (p == [0, 2, 1]) or (p == [1, 0])
+        if not is_swap_last2:
+            continue
+        out_t = op.outputs[0]
+        if uses.get(out_t, 0) == 1:
+            for j in range(i + 1, len(ir_ops)):
+                if j not in skip_ir and ir_ops[j].kind == "BatchedMatMul" and ir_ops[j].inputs[1] == out_t and not ir_ops[j].attrs["trans_b"]:
+                    ir_ops[j].inputs[1] = op.inputs[0]
+                    ir_ops[j].attrs["trans_b"] = True
+                    skip_ir.add(i)
+                    break
+    if skip_ir:
+        ir_ops = [op for i, op in enumerate(ir_ops) if i not in skip_ir]
+
+    # 2a. Fuse Conv / Gemm / Add / Elemwise / LayerNorm -> Act
     uses = count_ir_uses(ir_ops)
     fused_ops: list[IROp] = []
-    skip_ir: set[int] = set()
-    prod_ir: dict[str, int] = {o: i for i, op in enumerate(ir_ops) for o in op.outputs}
+    skip_ir = set()
     for i, op in enumerate(ir_ops):
         if i in skip_ir:
             continue
-        if op.kind in ("Conv", "Gemm", "Add") and op.act == ACT_NONE:
+        if op.kind in ("Conv", "Gemm", "Add", "Elemwise", "LayerNorm") and op.act == ACT_NONE:
             out_t = op.outputs[0]
             if uses.get(out_t, 0) == 1:
                 # Find single consumer
@@ -1064,7 +1747,7 @@ def compile_onnx_to_veinsm(
         fused_ops.append(op)
     ir_ops = fused_ops
 
-    # 2b. Fuse Conv + ResidualAdd (when Conv output has single consumer = Add, and other input is already defined!)
+    # 2b. Fuse Conv / Gemm + ResidualAdd (when output has single consumer = Add, and other input is already defined!)
     uses = count_ir_uses(ir_ops)
     fused_ops = []
     skip_ir = set()
@@ -1076,7 +1759,7 @@ def compile_onnx_to_veinsm(
     for i, op in enumerate(ir_ops):
         if i in skip_ir:
             continue
-        if op.kind == "Conv" and op.attrs["groups"] == 1 and op.res_input is None:
+        if ((op.kind == "Conv" and op.attrs["groups"] == 1) or op.kind == "Gemm") and op.res_input is None:
             out_t = op.outputs[0]
             if uses.get(out_t, 0) == 1:
                 for j in range(i + 1, len(ir_ops)):
@@ -1087,14 +1770,14 @@ def compile_onnx_to_veinsm(
                         if other != out_t and defined_order.get(other, 10**9) < i:
                             add_act = ir_ops[j].act
                             if add_act == ACT_NONE:
-                                # Post-act residual add: act(conv + bias) + res
+                                # Post-act residual add: act(conv/gemm + bias) + res
                                 op.res_input = other
                                 op.res_pre_act = False
                                 op.outputs[0] = ir_ops[j].outputs[0]
                                 skip_ir.add(j)
                                 stats["res_fused"] += 1
                             elif op.act == ACT_NONE:
-                                # Pre-act residual add (ResNet): act(conv + bias + res)
+                                # Pre-act residual add (ResNet): act(conv/gemm + bias + res)
                                 op.res_input = other
                                 op.res_pre_act = True
                                 op.act = add_act
@@ -1161,12 +1844,33 @@ def compile_onnx_to_veinsm(
     else:
         preprocess_mode = PRE_RESIZE_IMAGENET
 
-    # Pass 3: Shape inference + Split expansion + AvgPool->GAP promotion
+    # Pass 3: Shape inference (both 3D NHWC shapes & 4D dims4) + Reshape aliasing + Split expansion
     shapes: dict[str, tuple[int, int, int]] = {in_name: (in_h, in_w, eff_in_c)}
+    dims4: dict[str, tuple[int, int, int, int]] = {in_name: (1, in_h, in_w, eff_in_c)}
+    ir_alias: dict[str, str] = {}
+
+    def r3(t: str) -> str:
+        while t in ir_alias:
+            t = ir_alias[t]
+        return t
+
+    def set_shape(t: str, h: int, w: int, c: int, d4: tuple[int, int, int, int] | None = None) -> None:
+        shapes[t] = (h, w, c)
+        dims4[t] = d4 if d4 is not None else (1, h, w, c)
+
     final_ir: list[IROp] = []
 
     for op in ir_ops:
-        if op.kind == "Conv":
+        if op.kind == "Reshape":
+            src_t = op.inputs[0]
+            out_t = op.outputs[0]
+            new_d4 = _resolve_reshape_dims(dims4[src_t], op.attrs["target"])
+            # Alias storage slot via ir_alias while preserving post-reshape logical shape under out_t
+            ir_alias[out_t] = r3(src_t)
+            shapes[out_t] = (new_d4[0] * new_d4[1], new_d4[2], new_d4[3])
+            dims4[out_t] = new_d4
+            continue
+        elif op.kind == "Conv":
             ih, iw, ic = shapes[op.inputs[0]]
             assert ic == op.attrs["ic"], f"Conv IC mismatch: tensor={ic}, weight={op.attrs['ic']}"
             kh, kw = op.attrs["kh"], op.attrs["kw"]
@@ -1175,120 +1879,122 @@ def compile_onnx_to_veinsm(
             oh = (ih + pt + pb - kh) // sh + 1
             ow = (iw + pl + pr - kw) // sw + 1
             oc = op.attrs["oc"]
-            shapes[op.outputs[0]] = (oh, ow, oc)
+            set_shape(op.outputs[0], oh, ow, oc)
             if op.res_input is not None:
                 assert shapes[op.res_input] == (oh, ow, oc), (
                     f"Residual shape mismatch: {shapes[op.res_input]} vs {(oh, ow, oc)}"
                 )
             final_ir.append(op)
         elif op.kind == "Act":
-            shapes[op.outputs[0]] = shapes[op.inputs[0]]
+            set_shape(op.outputs[0], *shapes[op.inputs[0]], dims4[op.inputs[0]])
             final_ir.append(op)
-        elif op.kind == "FusedUp2xConcat1x1":
-            ha, wa, c_a = shapes[op.inputs[0]]
-            hb, wb, c_b = shapes[op.inputs[1]]
-            oc = op.attrs["oc"]
-            ic_tot = c_a + c_b
-            w_vals = op.weight
-            b_vals = op.bias
-            assert w_vals is not None and b_vals is not None
-            # Reuse per-thread im2col scratch as L1-resident coarse u_row[wa * oc]
-            max_im2col = max(max_im2col, wa * oc + 16)
-            use_vp = (
-                dtype == "vpmadd"
-                and c_a >= 64 and c_b >= 64 and oc >= 64
-                and c_a % 16 == 0 and c_b % 16 == 0 and oc % 16 == 0
-                and c_a <= 512 and c_b <= 512
-            )
-            if use_vp:
-                w_off = len(all_i16)
-                s_off = len(all_scales)
-                q16, ns = pack_vpmadd_1x1_i16(w_vals, oc, ic_tot, qmax=1023)
-                all_i16.extend(q16)
-                all_scales.extend(ns)
-                b_off = len(all_f32)
-                all_f32.extend(b_vals)
-                op_counts["FusedUp2xConcat1x1_vp"] = op_counts.get("FusedUp2xConcat1x1_vp", 0) + 1
-                encoded_ops.append((
-                    OP_FUSED_UP2X_CONCAT_1X1_VPMADD, op.act, FLAG_USE_VPMADD,
-                    tensor_slot[op.inputs[0]], tensor_slot[op.inputs[1]], 0, 0, tensor_slot[op.outputs[0]],
-                    ha, wa, c_a, hb, wb, oc, oc, 1, 1, 0, w_off, b_off, s_off, c_b,
-                ))
-            else:
-                w_off = len(all_f32)
-                all_f32.extend(pack_conv_nhwc_24(w_vals, oc, ic_tot, 1, 1))
-                b_off = len(all_f32)
-                all_f32.extend(b_vals)
-                op_counts["FusedUp2xConcat1x1_4x24"] = op_counts.get("FusedUp2xConcat1x1_4x24", 0) + 1
-                encoded_ops.append((
-                    OP_FUSED_UP2X_CONCAT_1X1_4X24, op.act, 0,
-                    tensor_slot[op.inputs[0]], tensor_slot[op.inputs[1]], 0, 0, tensor_slot[op.outputs[0]],
-                    ha, wa, c_a, hb, wb, oc, oc, 1, 1, 0, w_off, b_off, 0, c_b,
-                ))
-        elif op.kind == "FusedConcat2_1x1":
-            ih, iw, c_a = shapes[op.inputs[0]]
-            _, _, c_b = shapes[op.inputs[1]]
-            oc = op.attrs["oc"]
-            ic_tot = c_a + c_b
-            w_vals = op.weight
-            b_vals = op.bias
-            assert w_vals is not None and b_vals is not None
-            use_vp = (
-                dtype == "vpmadd"
-                and c_a >= 64 and c_b >= 64 and oc >= 64
-                and c_a % 16 == 0 and c_b % 16 == 0 and oc % 16 == 0
-                and ic_tot <= 512
-            )
-            if use_vp:
-                w_off = len(all_i16)
-                s_off = len(all_scales)
-                q16, ns = pack_vpmadd_1x1_i16(w_vals, oc, ic_tot, qmax=1023)
-                all_i16.extend(q16)
-                all_scales.extend(ns)
-                b_off = len(all_f32)
-                all_f32.extend(b_vals)
-                op_counts["FusedConcat2_1x1_vp"] = op_counts.get("FusedConcat2_1x1_vp", 0) + 1
-                encoded_ops.append((
-                    OP_FUSED_CONCAT2_1X1_VPMADD, op.act, FLAG_USE_VPMADD,
-                    tensor_slot[op.inputs[0]], tensor_slot[op.inputs[1]], 0, 0, tensor_slot[op.outputs[0]],
-                    ih, iw, c_a, ih, iw, oc, oc, 1, 1, 0, w_off, b_off, s_off, c_b,
-                ))
-            else:
-                w_off = len(all_f32)
-                all_f32.extend(pack_conv_nhwc_24(w_vals, oc, ic_tot, 1, 1))
-                b_off = len(all_f32)
-                all_f32.extend(b_vals)
-                op_counts["FusedConcat2_1x1_4x24"] = op_counts.get("FusedConcat2_1x1_4x24", 0) + 1
-                encoded_ops.append((
-                    OP_FUSED_CONCAT2_1X1_4X24, op.act, 0,
-                    tensor_slot[op.inputs[0]], tensor_slot[op.inputs[1]], 0, 0, tensor_slot[op.outputs[0]],
-                    ih, iw, c_a, ih, iw, oc, oc, 1, 1, 0, w_off, b_off, 0, c_b,
-                ))
-        elif op.kind == "SparseYoloDetectScale":
-            fh, fw, fic = shapes[op.inputs[0]]
-            mid0_c = op.attrs["mid0_c"]
-            mid1_c = op.attrs["mid1_c"]
-            box_c = op.attrs["box_c"]
-            w_off = len(all_f32)
-            all_f32.extend(pack_conv_nhwc_24(op.attrs["b0_w"], mid0_c, fic, 3, 3))
-            all_f32.extend(op.attrs["b0_b"])
-            all_f32.extend(pack_conv_nhwc_24(op.attrs["b1_w"], mid1_c, mid0_c, 3, 3))
-            all_f32.extend(op.attrs["b1_b"])
-            all_f32.extend(pack_conv_nhwc_24(op.attrs["b2_w"], box_c, mid1_c, 1, 1))
-            all_f32.extend(op.attrs["b2_b"])
-            act_packed = op.attrs["act0"] | (op.attrs["act1"] << 8) | (op.attrs["act2"] << 16)
-            op_counts["SparseYoloDetect"] = op_counts.get("SparseYoloDetect", 0) + 1
-            encoded_ops.append((
-                OP_YOLO_SPARSE_DETECT_SCALE, act_packed, 0,
-                tensor_slot[op.inputs[0]], tensor_slot[op.inputs[1]], 0, 0, 0,
-                fh, fw, fic, mid0_c, mid1_c, box_c, op.attrs["num_classes"],
-                op.attrs["stride"], op.attrs["num_classes"], 0, w_off, 0, 0, op.attrs["reg_max"],
-            ))
         elif op.kind == "Add":
             s0 = shapes[op.inputs[0]]
             s1 = shapes[op.inputs[1]]
-            assert s0 == s1, f"Add shape mismatch: {s0} vs {s1}"
-            shapes[op.outputs[0]] = s0
+            if s0 == s1:
+                set_shape(op.outputs[0], *s0, dims4[op.inputs[0]])
+                final_ir.append(op)
+            else:
+                # Broadcast Add (e.g. channel [1, 1, C] or row [H, W, 1] broadcast)
+                h0, w0, c0 = s0
+                h1, w1, c1 = s1
+                if h1 == 1 and w1 == 1 and c1 == c0:
+                    bcast = ELEM_BCAST_CHANNEL_SLOT
+                    a_t, b_t = op.inputs[0], op.inputs[1]
+                    out_s, out_d4 = s0, dims4[a_t]
+                elif h0 == 1 and w0 == 1 and c0 == c1:
+                    bcast = ELEM_BCAST_CHANNEL_SLOT
+                    a_t, b_t = op.inputs[1], op.inputs[0]
+                    out_s, out_d4 = s1, dims4[a_t]
+                elif h1 * w1 == h0 * w0 and c1 == 1:
+                    bcast = ELEM_BCAST_ROW_SLOT
+                    a_t, b_t = op.inputs[0], op.inputs[1]
+                    out_s, out_d4 = s0, dims4[a_t]
+                elif h0 * w0 == h1 * w1 and c0 == 1:
+                    bcast = ELEM_BCAST_ROW_SLOT
+                    a_t, b_t = op.inputs[1], op.inputs[0]
+                    out_s, out_d4 = s1, dims4[a_t]
+                else:
+                    raise ValueError(f"Add shape mismatch: {s0} vs {s1}")
+                set_shape(op.outputs[0], *out_s, out_d4)
+                final_ir.append(IROp(
+                    kind="Elemwise",
+                    inputs=[a_t, b_t],
+                    outputs=list(op.outputs),
+                    attrs={"sub_op": ELEM_ADD, "bcast": bcast, "swap": False},
+                    act=op.act,
+                ))
+        elif op.kind == "Elemwise":
+            s0 = shapes[op.inputs[0]]
+            d4_0 = dims4[op.inputs[0]]
+            if len(op.inputs) == 2:
+                s1 = shapes[op.inputs[1]]
+                if s0 == s1:
+                    op.attrs["bcast"] = ELEM_BCAST_FULL
+                    set_shape(op.outputs[0], *s0, d4_0)
+                elif s1[0] == 1 and s1[1] == 1 and s1[2] == s0[2]:
+                    op.attrs["bcast"] = ELEM_BCAST_CHANNEL_SLOT
+                    set_shape(op.outputs[0], *s0, d4_0)
+                elif s0[0] == 1 and s0[1] == 1 and s0[2] == s1[2]:
+                    op.inputs = [op.inputs[1], op.inputs[0]]
+                    op.attrs["bcast"] = ELEM_BCAST_CHANNEL_SLOT
+                    op.attrs["swap"] = not op.attrs.get("swap", False)
+                    set_shape(op.outputs[0], *s1, dims4[op.inputs[0]])
+                elif s1[0] * s1[1] == s0[0] * s0[1] and s1[2] == 1:
+                    op.attrs["bcast"] = ELEM_BCAST_ROW_SLOT
+                    set_shape(op.outputs[0], *s0, d4_0)
+                elif s0[0] * s0[1] == s1[0] * s1[1] and s0[2] == 1:
+                    op.inputs = [op.inputs[1], op.inputs[0]]
+                    op.attrs["bcast"] = ELEM_BCAST_ROW_SLOT
+                    op.attrs["swap"] = not op.attrs.get("swap", False)
+                    set_shape(op.outputs[0], *s1, dims4[op.inputs[0]])
+                else:
+                    raise ValueError(f"Elemwise broadcast shape mismatch: {s0} vs {s1}")
+            else:
+                set_shape(op.outputs[0], *s0, d4_0)
+            final_ir.append(op)
+        elif op.kind == "Transpose":
+            in_d4 = dims4[op.inputs[0]]
+            p4 = _normalize_perm4(op.attrs["perm"])
+            out_d4 = (in_d4[p4[0]], in_d4[p4[1]], in_d4[p4[2]], in_d4[p4[3]])
+            op.attrs["in_d4"] = in_d4
+            op.attrs["out_d4"] = out_d4
+            op.attrs["p4"] = p4
+            set_shape(op.outputs[0], out_d4[0] * out_d4[1], out_d4[2], out_d4[3], out_d4)
+            final_ir.append(op)
+        elif op.kind == "BatchedMatMul":
+            ad = dims4[op.inputs[0]]
+            bd = dims4[op.inputs[1]]
+            g_a = ad[0] * ad[1]
+            m_a, k_a = ad[2], ad[3]
+            g_b = bd[0] * bd[1]
+            if op.attrs["trans_b"]:
+                n_b, k_b = bd[2], bd[3]
+            else:
+                k_b, n_b = bd[2], bd[3]
+            assert k_a == k_b, f"BatchedMatMul K mismatch: A={ad}, B={bd}, trans_b={op.attrs['trans_b']}"
+            assert g_a == g_b or g_b == 1, f"BatchedMatMul batch mismatch: g_a={g_a}, g_b={g_b}"
+            op.attrs["g_cnt"] = g_a
+            op.attrs["m"] = m_a
+            op.attrs["k"] = k_a
+            op.attrs["n"] = n_b
+            op.attrs["b_bcast"] = (g_b == 1 and g_a > 1)
+            out_d4 = (ad[0], ad[1], m_a, n_b)
+            set_shape(op.outputs[0], g_a, m_a, n_b, out_d4)
+            final_ir.append(op)
+        elif op.kind == "Softmax":
+            s0 = shapes[op.inputs[0]]
+            set_shape(op.outputs[0], *s0, dims4[op.inputs[0]])
+            final_ir.append(op)
+        elif op.kind == "LayerNorm":
+            s0 = shapes[op.inputs[0]]
+            set_shape(op.outputs[0], *s0, dims4[op.inputs[0]])
+            final_ir.append(op)
+        elif op.kind == "Pad":
+            ih, iw, ic = shapes[op.inputs[0]]
+            oh = ih + op.attrs["pt"] + op.attrs["pb"]
+            ow = iw + op.attrs["pl"] + op.attrs["pr"]
+            set_shape(op.outputs[0], oh, ow, ic)
             final_ir.append(op)
         elif op.kind == "Concat":
             h0, w0, _ = shapes[op.inputs[0]]
@@ -1300,13 +2006,13 @@ def compile_onnx_to_veinsm(
             # If > 4 inputs, chain into 4-way concats
             if len(op.inputs) <= 4:
                 op.attrs["cs"] = cs
-                shapes[op.outputs[0]] = (h0, w0, sum(cs))
+                set_shape(op.outputs[0], h0, w0, sum(cs))
                 final_ir.append(op)
             else:
                 cur_in = op.inputs[:4]
                 cur_cs = cs[:4]
                 tmp_name = f"__cat_chain_{len(final_ir)}"
-                shapes[tmp_name] = (h0, w0, sum(cur_cs))
+                set_shape(tmp_name, h0, w0, sum(cur_cs))
                 final_ir.append(IROp(kind="Concat", inputs=cur_in, outputs=[tmp_name], attrs={"cs": cur_cs}))
                 rem_in = op.inputs[4:]
                 rem_cs = cs[4:]
@@ -1314,14 +2020,14 @@ def compile_onnx_to_veinsm(
                     nxt_name = f"__cat_chain_{len(final_ir)}"
                     chunk_in = [tmp_name] + rem_in[:3]
                     chunk_cs = [shapes[tmp_name][2]] + rem_cs[:3]
-                    shapes[nxt_name] = (h0, w0, sum(chunk_cs))
+                    set_shape(nxt_name, h0, w0, sum(chunk_cs))
                     final_ir.append(IROp(kind="Concat", inputs=chunk_in, outputs=[nxt_name], attrs={"cs": chunk_cs}))
                     tmp_name = nxt_name
                     rem_in = rem_in[3:]
                     rem_cs = rem_cs[3:]
                 last_in = [tmp_name] + rem_in
                 last_cs = [shapes[tmp_name][2]] + rem_cs
-                shapes[op.outputs[0]] = (h0, w0, sum(last_cs))
+                set_shape(op.outputs[0], h0, w0, sum(last_cs))
                 final_ir.append(IROp(kind="Concat", inputs=last_in, outputs=[op.outputs[0]], attrs={"cs": last_cs}))
         elif op.kind == "Split":
             ih, iw, ic = shapes[op.inputs[0]]
@@ -1333,7 +2039,7 @@ def compile_onnx_to_veinsm(
             assert sum(splits) == ic
             col = 0
             for out_t, sc in zip(op.outputs, splits):
-                shapes[out_t] = (ih, iw, sc)
+                set_shape(out_t, ih, iw, sc)
                 final_ir.append(IROp(
                     kind="SplitSlice",
                     inputs=[op.inputs[0]],
@@ -1343,7 +2049,7 @@ def compile_onnx_to_veinsm(
                 col += sc
         elif op.kind == "Resize2x":
             ih, iw, ic = shapes[op.inputs[0]]
-            shapes[op.outputs[0]] = (ih * 2, iw * 2, ic)
+            set_shape(op.outputs[0], ih * 2, iw * 2, ic)
             final_ir.append(op)
         elif op.kind == "MaxPool":
             ih, iw, ic = shapes[op.inputs[0]]
@@ -1352,7 +2058,7 @@ def compile_onnx_to_veinsm(
             pt, pl = op.attrs["pt"], op.attrs["pl"]
             oh = (ih + 2 * pt - kh) // sh + 1
             ow = (iw + 2 * pl - kw) // sw + 1
-            shapes[op.outputs[0]] = (oh, ow, ic)
+            set_shape(op.outputs[0], oh, ow, ic)
             final_ir.append(op)
         elif op.kind == "AvgPool":
             ih, iw, ic = shapes[op.inputs[0]]
@@ -1361,21 +2067,31 @@ def compile_onnx_to_veinsm(
             pt, pl = op.attrs["pt"], op.attrs["pl"]
             oh = (ih + 2 * pt - kh) // sh + 1
             ow = (iw + 2 * pl - kw) // sw + 1
-            shapes[op.outputs[0]] = (oh, ow, ic)
+            set_shape(op.outputs[0], oh, ow, ic)
             if oh == 1 and ow == 1 and pt == 0 and pl == 0 and kh == ih and kw == iw:
                 final_ir.append(IROp(kind="GlobalAvgPool", inputs=[op.inputs[0]], outputs=[op.outputs[0]]))
             else:
                 final_ir.append(op)
         elif op.kind == "GlobalAvgPool":
             _, _, ic = shapes[op.inputs[0]]
-            shapes[op.outputs[0]] = (1, 1, ic)
+            set_shape(op.outputs[0], 1, 1, ic)
             final_ir.append(op)
         elif op.kind == "Gemm":
             ih, iw, ic = shapes[op.inputs[0]]
-            assert ih * iw * ic == op.attrs["ic"], (
-                f"Gemm input mismatch: {(ih, iw, ic)} vs {op.attrs['ic']}"
-            )
-            shapes[op.outputs[0]] = (1, 1, op.attrs["oc"])
+            oc = op.attrs["oc"]
+            if ic == op.attrs["ic"]:
+                # Multi-row Linear / Transformer FFN projection: [ih, iw, ic] -> [ih, iw, oc]
+                in_d4 = dims4[op.inputs[0]]
+                set_shape(op.outputs[0], ih, iw, oc, (in_d4[0], in_d4[1], in_d4[2], oc))
+                op.attrs["m_h"] = ih
+                op.attrs["m_w"] = iw
+            else:
+                assert ih * iw * ic == op.attrs["ic"], (
+                    f"Gemm input mismatch: {(ih, iw, ic)} vs {op.attrs['ic']}"
+                )
+                set_shape(op.outputs[0], 1, 1, oc)
+                op.attrs["m_h"] = 1
+                op.attrs["m_w"] = 1
             final_ir.append(op)
         else:
             raise ValueError(f"unexpected IR op: {op.kind}")
@@ -1627,32 +2343,42 @@ def compile_onnx_to_veinsm(
             final_ir = new_ir
 
     # Pass 4: Static Tensor-Liveness Slot Allocator (zero steady-state heap allocs!)
+    # Storage-alias lookup `r3(t)` shares slots across zero-copy Reshapes without losing logical shapes.
     last_use: dict[str, int] = {in_name: 0}
     for i, op in enumerate(final_ir):
         for inp in op.inputs:
-            last_use[inp] = max(last_use.get(inp, 0), i)
+            ri = r3(inp)
+            last_use[ri] = max(last_use.get(ri, 0), i)
         if op.res_input is not None:
-            last_use[op.res_input] = max(last_use.get(op.res_input, 0), i)
+            rr = r3(op.res_input)
+            last_use[rr] = max(last_use.get(rr, 0), i)
     if final_out_t:
-        last_use[final_out_t] = len(final_ir)
+        last_use[r3(final_out_t)] = len(final_ir)
 
     tensor_slot: dict[str, int] = {in_name: 0}
     slot_elems: list[int] = [in_h * in_w * eff_in_c + 16]
     free_slots: set[int] = set()
     active_tensors: dict[int, str] = {0: in_name}
 
-    for i, op in enumerate(final_ir):
-        op_in_slots = {tensor_slot[inp] for inp in op.inputs}
-        if op.res_input is not None:
-            op_in_slots.add(tensor_slot[op.res_input])
+    def get_slot(t: str) -> int:
+        return tensor_slot[r3(t)]
 
-        # Allocate output slot (distinct from inputs so no aliasing bugs; except Act in-place if last_use)
+    for i, op in enumerate(final_ir):
+        op_in_slots = {get_slot(inp) for inp in op.inputs}
+        if op.res_input is not None:
+            op_in_slots.add(get_slot(op.res_input))
+
+        # Allocate output slot (distinct from inputs so no aliasing bugs; except Act/Softmax in-place if last_use)
         for out_t in op.outputs:
             oh, ow, oc = shapes[out_t]
             oc_pad = ((oc + 7) // 8) * 8
             need = oh * ow * max(oc, oc_pad) + 16
-            if op.kind == "Act" and last_use.get(op.inputs[0], -1) == i:
-                s = tensor_slot[op.inputs[0]]
+            can_inplace = (
+                (op.kind in ("Act", "Softmax") or (op.kind == "Elemwise" and len(op.inputs) == 1))
+                and last_use.get(r3(op.inputs[0]), -1) == i
+            )
+            if can_inplace:
+                s = get_slot(op.inputs[0])
                 slot_elems[s] = max(slot_elems[s], need)
                 tensor_slot[out_t] = s
                 active_tensors[s] = out_t
@@ -1671,15 +2397,21 @@ def compile_onnx_to_veinsm(
             active_tensors[s] = out_t
 
         # Release input slots whose last use is `i`
-        in_set = set(op.inputs)
+        in_set = {r3(inp) for inp in op.inputs}
         if op.res_input is not None:
-            in_set.add(op.res_input)
+            in_set.add(r3(op.res_input))
         for inp in in_set:
             if last_use.get(inp, -1) == i:
                 s = tensor_slot[inp]
                 if active_tensors.get(s) == inp:
                     del active_tensors[s]
                     free_slots.add(s)
+
+    # Populate aliased tensor names into tensor_slot so Pass 5 can index tensor_slot[t] directly
+    for aliased_t in list(ir_alias.keys()):
+        root_t = r3(aliased_t)
+        if root_t in tensor_slot:
+            tensor_slot[aliased_t] = tensor_slot[root_t]
 
     # Pass 5: Emit packed weights & 22-u32 (88-byte) instruction stream
     all_f32: list[float] = []
@@ -2004,7 +2736,13 @@ def compile_onnx_to_veinsm(
         elif op.kind == "Gemm":
             oc = op.attrs["oc"]
             ic = op.attrs["ic"]
+            m_h = op.attrs.get("m_h", 1)
+            m_w = op.attrs.get("m_w", 1)
             oc_pad = ((oc + 7) // 8) * 8
+            res_s = tensor_slot[op.res_input] if op.res_input is not None else 0
+            flags = 0
+            if op.res_input is not None:
+                flags |= FLAG_PRE_ACT_RES_ADD if op.res_pre_act else FLAG_POST_ACT_RES_ADD
             w_vals = op.weight
             b_vals = op.bias
             assert w_vals is not None and b_vals is not None
@@ -2014,8 +2752,100 @@ def compile_onnx_to_veinsm(
             all_f32.extend(list(b_vals) + [0.0] * (oc_pad - oc))
             op_counts["Gemm"] = op_counts.get("Gemm", 0) + 1
             encoded_ops.append((
-                OP_GEMM, op.act, 0, tensor_slot[op.inputs[0]], 0, 0, 0, tensor_slot[op.outputs[0]],
-                1, 1, ic, 1, 1, oc, oc_pad, 1, 1, 0, w_off, b_off, 0, 0,
+                OP_GEMM, op.act, flags, tensor_slot[op.inputs[0]], res_s, 0, 0, tensor_slot[op.outputs[0]],
+                m_h, m_w, ic, m_h, m_w, oc, oc_pad, 1, 1, 0, w_off, b_off, 0, 0,
+            ))
+        elif op.kind == "Transpose":
+            d0, d1, d2, d3 = op.attrs["in_d4"]
+            o0, o1, o2, o3 = op.attrs["out_d4"]
+            p0, p1, p2, p3 = op.attrs["p4"]
+            perm_packed = (p0 & 0xFF) | ((p1 & 0xFF) << 8) | ((p2 & 0xFF) << 16) | ((p3 & 0xFF) << 24)
+            op_counts["Transpose"] = op_counts.get("Transpose", 0) + 1
+            encoded_ops.append((
+                OP_TRANSPOSE, 0, 0, tensor_slot[op.inputs[0]], 0, 0, 0, tensor_slot[op.outputs[0]],
+                d0, d1, d2, o0, o1, o2, 0, d3, o3, 0, 0, 0, 0, perm_packed,
+            ))
+        elif op.kind == "BatchedMatMul":
+            g_cnt = op.attrs["g_cnt"]
+            m_a = op.attrs["m"]
+            k_a = op.attrs["k"]
+            n_b = op.attrs["n"]
+            flags = 0
+            if op.attrs["trans_b"]:
+                flags |= BMM_FLAG_TRANS_B
+            if op.attrs.get("b_bcast", False):
+                flags |= BMM_FLAG_B_BROADCAST
+            s_off = 0
+            if op.attrs.get("scale") is not None:
+                flags |= BMM_FLAG_HAS_SCALE
+                s_off = len(all_f32)
+                all_f32.append(float(op.attrs["scale"]))
+            op_counts["BatchedMatMul"] = op_counts.get("BatchedMatMul", 0) + 1
+            encoded_ops.append((
+                OP_BATCHED_MATMUL, op.act, flags,
+                tensor_slot[op.inputs[0]], tensor_slot[op.inputs[1]], 0, 0, tensor_slot[op.outputs[0]],
+                g_cnt, m_a, k_a, g_cnt, m_a, n_b, n_b, 0, 0, 0, 0, 0, s_off, 0,
+            ))
+        elif op.kind == "Softmax":
+            ih, iw, ic = shapes[op.inputs[0]]
+            op_counts["Softmax"] = op_counts.get("Softmax", 0) + 1
+            encoded_ops.append((
+                OP_SOFTMAX, 0, 0, tensor_slot[op.inputs[0]], 0, 0, 0, tensor_slot[op.outputs[0]],
+                ih, iw, ic, ih, iw, ic, ic, 0, 0, 0, 0, 0, 0, 0,
+            ))
+        elif op.kind == "LayerNorm":
+            ih, iw, ic = shapes[op.inputs[0]]
+            flags = 0
+            w_off = 0
+            if op.weight is not None:
+                w_off = len(all_f32)
+                all_f32.extend(op.weight)
+            else:
+                flags |= 1
+            b_off = 0
+            if op.bias is not None:
+                b_off = len(all_f32)
+                all_f32.extend(op.bias)
+            else:
+                flags |= 2
+            s_off = len(all_f32)
+            all_f32.append(float(op.attrs.get("eps", 1e-5)))
+            op_counts["LayerNorm"] = op_counts.get("LayerNorm", 0) + 1
+            encoded_ops.append((
+                OP_LAYERNORM, op.act, flags, tensor_slot[op.inputs[0]], 0, 0, 0, tensor_slot[op.outputs[0]],
+                ih, iw, ic, ih, iw, ic, ic, 0, 0, 0, w_off, b_off, s_off, 0,
+            ))
+        elif op.kind == "Elemwise":
+            ih, iw, ic = shapes[op.outputs[0]]
+            sub_op = op.attrs["sub_op"]
+            bcast = op.attrs["bcast"]
+            flags = bcast | (ELEM_FLAG_SWAP if op.attrs.get("swap", False) else 0)
+            in2_s = tensor_slot[op.inputs[1]] if len(op.inputs) >= 2 else 0
+            w_off = 0
+            if op.weight is not None:
+                w_off = len(all_f32)
+                all_f32.extend(op.weight)
+            op_counts["Elemwise"] = op_counts.get("Elemwise", 0) + 1
+            encoded_ops.append((
+                OP_ELEMWISE, op.act, flags, tensor_slot[op.inputs[0]], in2_s, 0, 0, tensor_slot[op.outputs[0]],
+                ih, iw, ic, ih, iw, ic, ic, 0, 0, 0, w_off, 0, 0, sub_op,
+            ))
+        elif op.kind == "Pad":
+            ih, iw, ic = shapes[op.inputs[0]]
+            oh, ow, oc = shapes[op.outputs[0]]
+            pt, pl, pb, pr = op.attrs["pt"], op.attrs["pl"], op.attrs["pb"], op.attrs["pr"]
+            sp = ((pt & 0xFF) << 24) | ((pl & 0xFF) << 16) | ((pb & 0xFF) << 8) | (pr & 0xFF)
+            val = float(op.attrs.get("val", 0.0))
+            flags = 0
+            s_off = 0
+            if abs(val) > 1e-12:
+                flags = 1
+                s_off = len(all_f32)
+                all_f32.append(val)
+            op_counts["Pad"] = op_counts.get("Pad", 0) + 1
+            encoded_ops.append((
+                OP_PAD, 0, flags, tensor_slot[op.inputs[0]], 0, 0, 0, tensor_slot[op.outputs[0]],
+                ih, iw, ic, oh, ow, oc, oc, 0, 0, sp, 0, 0, s_off, 0,
             ))
         elif op.kind == "Act":
             ih, iw, ic = shapes[op.inputs[0]]
@@ -2094,6 +2924,8 @@ def compile_onnx_to_veinsm(
         f"res_fused={stats['res_fused']} up2x_cat_1x1={stats['up2x_concat_1x1_fused']} "
         f"cat2_1x1={stats['concat2_1x1_fused']} sparse_det={stats['sparse_detect_scales']} "
         f"gray8_stem={stats['gray8_stem']}\n"
+        f"  quant: dq_weights={stats['dq_weights']} qdq_acts={stats['qdq_acts']} "
+        f"conv_integer={stats['conv_integer']} qlinear_ops={stats['qlinear_ops']}\n"
         f"  liveness slots={len(slot_elems)} worker_ram={ram_kb:.1f} KB "
         f"(f32={len(all_f32):,} i16={len(all_i16):,} scales={len(all_scales):,})"
     )

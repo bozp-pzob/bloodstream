@@ -37,10 +37,32 @@ const GRAPH_ACT_RELU6: u64 = 2
 const GRAPH_ACT_SILU: u64 = 3
 const GRAPH_ACT_HARDSWISH: u64 = 4
 const GRAPH_ACT_SIGMOID: u64 = 5
+const GRAPH_ACT_GELU: u64 = 6
 
 // Op flags
 const GRAPH_FLAG_POST_ACT_RES: u64 = 1
 const GRAPH_FLAG_PRE_ACT_RES: u64 = 2
+
+// Batched MatMul flags
+const BMM_FLAG_TRANS_B: u64 = 1
+const BMM_FLAG_HAS_SCALE: u64 = 2
+const BMM_FLAG_B_BROADCAST: u64 = 4
+const BMM_FLAG_HAS_BIAS: u64 = 8
+
+// Elementwise sub-op codes (stored in GraphOp.extra)
+const ELEM_ADD: u64 = 0
+const ELEM_SUB: u64 = 1
+const ELEM_MUL: u64 = 2
+const ELEM_DIV: u64 = 3
+const ELEM_CLAMP: u64 = 4
+
+// Elementwise broadcast modes (low 3 bits of GraphOp.flags; bit 3 = swap a/b)
+const ELEM_BCAST_FULL: u64 = 0
+const ELEM_BCAST_SCALAR: u64 = 1
+const ELEM_BCAST_CHANNEL: u64 = 2
+const ELEM_BCAST_CHANNEL_SLOT: u64 = 3
+const ELEM_BCAST_ROW_SLOT: u64 = 4
+const ELEM_FLAG_SWAP: u64 = 8
 
 // Opcodes
 const OP_CONV1X1_4X24: u64 = 1
@@ -67,6 +89,12 @@ const OP_FUSED_CONCAT2_1X1_4X24: u64 = 21
 const OP_FUSED_CONCAT2_1X1_VPMADD: u64 = 22
 const OP_YOLO_SPARSE_DETECT_SCALE: u64 = 23
 const OP_CONV3X3_S2_DIRECT_VPMADD: u64 = 24
+const OP_TRANSPOSE: u64 = 25
+const OP_BATCHED_MATMUL: u64 = 26
+const OP_SOFTMAX: u64 = 27
+const OP_LAYERNORM: u64 = 28
+const OP_ELEMWISE: u64 = 29
+const OP_PAD: u64 = 30
 
 /// Single static instruction in a `.veinsm` (`VNMG0001`) execution plan.
 @derive(Eq)
@@ -446,13 +474,56 @@ priv fn silu_pw66_g(x: simd<f32, 8>) -> simd<f32, 8> {
     std.simd.f32x8.sub(std.simd.f32x8.max(x, zero), std.simd.f32x8.select(a < 3.5f32, h1, h2))
 }
 
-priv fn sigmoid_f32x8_slow_g(x: simd<f32, 8>) -> simd<f32, 8> {
-    let arr = std.simd.f32x8.to_array(x)
-    let out = [0.0f32; 8]
+/// Fast AVX2 `exp(x)` via Cody-Waite range reduction + degree-5 minimax polynomial (< 3e-7 rel err).
+@inline
+priv fn exp_f32x8_g(x: simd<f32, 8>) -> simd<f32, 8> {
+    let xc = std.simd.f32x8.clamp(x, -87.0f32, 88.0f32)
+    let magic = std.simd.f32x8.splat(12582912.0f32)
+    let t = std.simd.f32x8.fma(xc, std.simd.f32x8.splat(1.4426950408889634f32), magic)
+    let kf = std.simd.f32x8.sub(t, magic)
+    let r = std.simd.f32x8.fma(kf, std.simd.f32x8.splat(-0.693145751953125f32), xc)
+    r = std.simd.f32x8.fma(kf, std.simd.f32x8.splat(-1.428606765330187e-6f32), r)
+    let p = std.simd.f32x8.fma(r, std.simd.f32x8.splat(0.008333334f32), std.simd.f32x8.splat(0.041666668f32))
+    p = std.simd.f32x8.fma(r, p, std.simd.f32x8.splat(0.16666667f32))
+    p = std.simd.f32x8.fma(r, p, std.simd.f32x8.splat(0.5f32))
+    p = std.simd.f32x8.fma(r, p, std.simd.f32x8.splat(1.0f32))
+    p = std.simd.f32x8.fma(r, p, std.simd.f32x8.splat(1.0f32))
+    let ki = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(kf))
+    let pow2 = [0.0f32; 8]
     for i in 0u64..8 {
-        out[i] = (1.0 / (1.0 + std.f64.exp((-arr[i]).to_f64()))).to_f32()
+        let exp_bits = (ki[i] + 127i32).to_u32() << 23u32
+        pow2[i] = std.f32.from_bits(exp_bits)
     }
-    std.simd.f32x8.from_array(out)
+    std.simd.f32x8.mul(p, std.simd.f32x8.from_array(pow2))
+}
+
+/// Exact AVX2 GELU: `0.5 * x * (1 + erf(x / sqrt(2)))` via Abramowitz & Stegun 7.1.26 (< 1.5e-7 err).
+@inline
+priv fn gelu_f32x8_g(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0f32)
+    let z = std.simd.f32x8.mul(x, std.simd.f32x8.splat(0.7071067811865475f32))
+    let az = std.simd.f32x8.abs(z)
+    let t = std.simd.f32x8.div(one, std.simd.f32x8.fma(az, std.simd.f32x8.splat(0.3275911f32), one))
+    let poly = std.simd.f32x8.fma(t, std.simd.f32x8.splat(1.061405429f32), std.simd.f32x8.splat(-1.453152027f32))
+    poly = std.simd.f32x8.fma(t, poly, std.simd.f32x8.splat(1.421413741f32))
+    poly = std.simd.f32x8.fma(t, poly, std.simd.f32x8.splat(-0.284496736f32))
+    poly = std.simd.f32x8.fma(t, poly, std.simd.f32x8.splat(0.254829592f32))
+    poly = std.simd.f32x8.mul(t, poly)
+    let e = exp_f32x8_g(std.simd.f32x8.neg(std.simd.f32x8.mul(az, az)))
+    let erf_abs = std.simd.f32x8.sub(one, std.simd.f32x8.mul(poly, e))
+    let erf_v = std.simd.f32x8.select(z < 0.0f32, std.simd.f32x8.neg(erf_abs), erf_abs)
+    std.simd.f32x8.mul(std.simd.f32x8.mul(std.simd.f32x8.splat(0.5f32), x), std.simd.f32x8.add(one, erf_v))
+}
+
+@inline
+priv fn gelu_scalar_g(x: f32) -> f32 {
+    let xf = x.to_f64()
+    (0.5 * xf * (1.0 + std.f64.erf(xf * 0.7071067811865475244))).to_f32()
+}
+
+priv fn sigmoid_f32x8_slow_g(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0f32)
+    std.simd.f32x8.div(one, std.simd.f32x8.add(one, exp_f32x8_g(std.simd.f32x8.neg(x))))
 }
 
 @inline
@@ -471,6 +542,8 @@ priv fn apply_act_f32x8_g(x: simd<f32, 8>, act: u64) -> simd<f32, 8> {
             std.simd.f32x8.splat(6.0f32),
         )
         std.simd.f32x8.mul(std.simd.f32x8.mul(x, h), std.simd.f32x8.splat(1.0f32 / 6.0f32))
+    } else if act == GRAPH_ACT_GELU {
+        gelu_f32x8_g(x)
     } else {
         sigmoid_f32x8_slow_g(x)
     }
@@ -490,6 +563,8 @@ priv fn apply_act_scalar_g(x: f32, act: u64) -> f32 {
         let t = x + 3.0f32
         let h = if t <= 0.0f32 { 0.0f32 } else if t >= 6.0f32 { 6.0f32 } else { t }
         x * h * (1.0f32 / 6.0f32)
+    } else if act == GRAPH_ACT_GELU {
+        gelu_scalar_g(x)
     } else {
         (1.0 / (1.0 + std.f64.exp((-x).to_f64()))).to_f32()
     }
@@ -3661,6 +3736,859 @@ priv fn conv_im2col_4x24_par_g(
 }
 
 // ============================================================================
+// Vision Transformer / YOLOv11 / Attention Kernels (Zero-Alloc AVX2)
+// ============================================================================
+
+/// General 2D/3D/4D layout permutation (`OP_TRANSPOSE`).
+/// `perm_packed = p0 | (p1 << 8) | (p2 << 16) | (p3 << 24)`.
+priv fn op_transpose_par_g(
+    inp: [f32],
+    d0: u64,
+    d1: u64,
+    d2: u64,
+    d3: u64,
+    perm_packed: u64,
+    mut out: [f32],
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let p0 = perm_packed & 255
+    let p1 = (perm_packed >> 8) & 255
+    let p2 = (perm_packed >> 16) & 255
+    let p3 = (perm_packed >> 24) & 255
+    let in_dims: [u64; 4] = [d0, d1, d2, d3]
+    let in_strides: [u64; 4] = [d1 * d2 * d3, d2 * d3, d3, 1u64]
+    let o0 = in_dims[p0]
+    let o1 = in_dims[p1]
+    let o2 = in_dims[p2]
+    let o3 = in_dims[p3]
+    let s0 = in_strides[p0]
+    let s1 = in_strides[p1]
+    let s2 = in_strides[p2]
+    let s3 = in_strides[p3]
+    let total = o0 * o1 * o2 * o3
+
+    // Fast path when innermost output axis is contiguous in input (e.g., [1, N, H, D] <-> [1, H, N, D])
+    if s3 == 1 {
+        let outer = o0 * o1 * o2
+        let t = if threads <= 1 { 1u64 } else { threads.to_u64() }
+        if t <= 1 || outer < t * 2 || total < 32_768 {
+            let dst = 0u64
+            for i0 in 0u64..o0 {
+                let b0 = i0 * s0
+                for i1 in 0u64..o1 {
+                    let b1 = b0 + i1 * s1
+                    for i2 in 0u64..o2 {
+                        copy_f32_span_g(inp, b1 + i2 * s2, mut out, dst, o3)
+                        dst += o3
+                    }
+                }
+            }
+            return
+        }
+        let o12 = o1 * o2
+        let chunk_o = (outer + t - 1) / t
+        std.tasks.par_for_chunks_mut(mut out[0..total], chunk_o * o3, |c_idx, mut chunk| {
+            let start = c_idx * chunk_o
+            let cnt = chunk.len() / o3
+            for k in 0u64..cnt {
+                let idx = start + k
+                let i0 = idx / o12
+                let rem = idx - i0 * o12
+                let i1 = rem / o2
+                let i2 = rem - i1 * o2
+                copy_f32_span_g(inp, i0 * s0 + i1 * s1 + i2 * s2, mut chunk, k * o3, o3)
+            }
+        })
+        return
+    }
+
+    // General 4D transpose (covers 2D [M, N] -> [N, M], 3D [H, M, N] -> [H, N, M], and arbitrary 4D perms)
+    let outer2 = o0 * o1
+    let row2_elems = o2 * o3
+    let t = if threads <= 1 { 1u64 } else { threads.to_u64() }
+    if t <= 1 || outer2 < t * 2 || total < 32_768 {
+        let dst = 0u64
+        for i0 in 0u64..o0 {
+            let b0 = i0 * s0
+            for i1 in 0u64..o1 {
+                let b1 = b0 + i1 * s1
+                for i2 in 0u64..o2 {
+                    let b2 = b1 + i2 * s2
+                    for i3 in 0u64..o3 {
+                        out[dst] = inp[b2 + i3 * s3]
+                        dst += 1
+                    }
+                }
+            }
+        }
+        return
+    }
+    let chunk_o2 = (outer2 + t - 1) / t
+    std.tasks.par_for_chunks_mut(mut out[0..total], chunk_o2 * row2_elems, |c_idx, mut chunk| {
+        let start = c_idx * chunk_o2
+        let cnt = chunk.len() / row2_elems
+        let dst = 0u64
+        for k in 0u64..cnt {
+            let idx = start + k
+            let i0 = idx / o1
+            let i1 = idx - i0 * o1
+            let b1 = i0 * s0 + i1 * s1
+            for i2 in 0u64..o2 {
+                let b2 = b1 + i2 * s2
+                for i3 in 0u64..o3 {
+                    chunk[dst] = inp[b2 + i3 * s3]
+                    dst += 1
+                }
+            }
+        }
+    })
+}
+
+/// Single-batch AVX2 FMA matrix multiply: `[M, K] x [K, N]` (or `[M, K] x [N, K]^T` if `trans_b`).
+priv fn bmm_slice_g(
+    a: [f32],
+    a_base: u64,
+    b: [f32],
+    b_base: u64,
+    m: u64,
+    k_dim: u64,
+    n: u64,
+    trans_b: bool,
+    has_scale: bool,
+    scale: f32,
+    has_bias: bool,
+    w_f32: [f32],
+    b_off: u64,
+    act: u64,
+    mut out: [f32],
+    out_base: u64,
+) {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let v_scale = std.simd.f32x8.splat(scale)
+
+    if trans_b {
+        // A[M, K] @ B[N, K]^T -> both A rows and B rows are contiguous in K!
+        for r in 0u64..m {
+            let ar = a_base + r * k_dim
+            let dr = out_base + r * n
+            let c = 0u64
+            while c + 4 <= n {
+                let br0 = b_base + c * k_dim
+                let br1 = br0 + k_dim
+                let br2 = br1 + k_dim
+                let br3 = br2 + k_dim
+                let acc0 = zero; let acc1 = zero; let acc2 = zero; let acc3 = zero
+                let k = 0u64
+                while k + 8 <= k_dim {
+                    let va = std.simd.f32x8.load_slice(a, ar + k)
+                    acc0 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(b, br0 + k), acc0)
+                    acc1 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(b, br1 + k), acc1)
+                    acc2 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(b, br2 + k), acc2)
+                    acc3 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(b, br3 + k), acc3)
+                    k += 8
+                }
+                let s0 = std.simd.f32x8.reduce_add(acc0)
+                let s1 = std.simd.f32x8.reduce_add(acc1)
+                let s2 = std.simd.f32x8.reduce_add(acc2)
+                let s3 = std.simd.f32x8.reduce_add(acc3)
+                while k < k_dim {
+                    let av = a[ar + k]
+                    s0 += av * b[br0 + k]
+                    s1 += av * b[br1 + k]
+                    s2 += av * b[br2 + k]
+                    s3 += av * b[br3 + k]
+                    k += 1
+                }
+                if has_scale {
+                    s0 *= scale; s1 *= scale; s2 *= scale; s3 *= scale
+                }
+                if has_bias {
+                    s0 += w_f32[b_off + c]; s1 += w_f32[b_off + c + 1]
+                    s2 += w_f32[b_off + c + 2]; s3 += w_f32[b_off + c + 3]
+                }
+                out[dr + c] = apply_act_scalar_g(s0, act)
+                out[dr + c + 1] = apply_act_scalar_g(s1, act)
+                out[dr + c + 2] = apply_act_scalar_g(s2, act)
+                out[dr + c + 3] = apply_act_scalar_g(s3, act)
+                c += 4
+            }
+            while c < n {
+                let br0 = b_base + c * k_dim
+                let acc0 = zero
+                let k = 0u64
+                while k + 8 <= k_dim {
+                    let va = std.simd.f32x8.load_slice(a, ar + k)
+                    acc0 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(b, br0 + k), acc0)
+                    k += 8
+                }
+                let s0 = std.simd.f32x8.reduce_add(acc0)
+                while k < k_dim {
+                    s0 += a[ar + k] * b[br0 + k]
+                    k += 1
+                }
+                if has_scale { s0 *= scale }
+                if has_bias { s0 += w_f32[b_off + c] }
+                out[dr + c] = apply_act_scalar_g(s0, act)
+                c += 1
+            }
+        }
+        return
+    }
+
+    // A[M, K] @ B[K, N] -> B rows are contiguous in N; 2x16 / 1x8 AVX2 outer-product FMA!
+    let c = 0u64
+    while c + 16 <= n {
+        let r = 0u64
+        while r + 2 <= m {
+            let ar0 = a_base + r * k_dim
+            let ar1 = ar0 + k_dim
+            let c00 = zero; let c01 = zero
+            let c10 = zero; let c11 = zero
+            for k in 0u64..k_dim {
+                let bk = b_base + k * n + c
+                let b0 = std.simd.f32x8.load_slice(b, bk)
+                let b1 = std.simd.f32x8.load_slice(b, bk + 8)
+                let va0 = std.simd.f32x8.splat(a[ar0 + k])
+                let va1 = std.simd.f32x8.splat(a[ar1 + k])
+                c00 = std.simd.f32x8.fma(va0, b0, c00); c01 = std.simd.f32x8.fma(va0, b1, c01)
+                c10 = std.simd.f32x8.fma(va1, b0, c10); c11 = std.simd.f32x8.fma(va1, b1, c11)
+            }
+            if has_scale {
+                c00 = std.simd.f32x8.mul(c00, v_scale); c01 = std.simd.f32x8.mul(c01, v_scale)
+                c10 = std.simd.f32x8.mul(c10, v_scale); c11 = std.simd.f32x8.mul(c11, v_scale)
+            }
+            if has_bias {
+                let bi0 = std.simd.f32x8.load_slice(w_f32, b_off + c)
+                let bi1 = std.simd.f32x8.load_slice(w_f32, b_off + c + 8)
+                c00 = std.simd.f32x8.add(c00, bi0); c01 = std.simd.f32x8.add(c01, bi1)
+                c10 = std.simd.f32x8.add(c10, bi0); c11 = std.simd.f32x8.add(c11, bi1)
+            }
+            let d0 = out_base + r * n + c
+            let d1 = d0 + n
+            std.simd.f32x8.store_slice(apply_act_f32x8_g(c00, act), mut out, d0)
+            std.simd.f32x8.store_slice(apply_act_f32x8_g(c01, act), mut out, d0 + 8)
+            std.simd.f32x8.store_slice(apply_act_f32x8_g(c10, act), mut out, d1)
+            std.simd.f32x8.store_slice(apply_act_f32x8_g(c11, act), mut out, d1 + 8)
+            r += 2
+        }
+        while r < m {
+            let ar0 = a_base + r * k_dim
+            let c00 = zero; let c01 = zero
+            for k in 0u64..k_dim {
+                let bk = b_base + k * n + c
+                let va0 = std.simd.f32x8.splat(a[ar0 + k])
+                c00 = std.simd.f32x8.fma(va0, std.simd.f32x8.load_slice(b, bk), c00)
+                c01 = std.simd.f32x8.fma(va0, std.simd.f32x8.load_slice(b, bk + 8), c01)
+            }
+            if has_scale {
+                c00 = std.simd.f32x8.mul(c00, v_scale); c01 = std.simd.f32x8.mul(c01, v_scale)
+            }
+            if has_bias {
+                c00 = std.simd.f32x8.add(c00, std.simd.f32x8.load_slice(w_f32, b_off + c))
+                c01 = std.simd.f32x8.add(c01, std.simd.f32x8.load_slice(w_f32, b_off + c + 8))
+            }
+            let d0 = out_base + r * n + c
+            std.simd.f32x8.store_slice(apply_act_f32x8_g(c00, act), mut out, d0)
+            std.simd.f32x8.store_slice(apply_act_f32x8_g(c01, act), mut out, d0 + 8)
+            r += 1
+        }
+        c += 16
+    }
+    while c + 8 <= n {
+        for r in 0u64..m {
+            let ar0 = a_base + r * k_dim
+            let c00 = zero
+            for k in 0u64..k_dim {
+                let va0 = std.simd.f32x8.splat(a[ar0 + k])
+                c00 = std.simd.f32x8.fma(va0, std.simd.f32x8.load_slice(b, b_base + k * n + c), c00)
+            }
+            if has_scale { c00 = std.simd.f32x8.mul(c00, v_scale) }
+            if has_bias { c00 = std.simd.f32x8.add(c00, std.simd.f32x8.load_slice(w_f32, b_off + c)) }
+            std.simd.f32x8.store_slice(apply_act_f32x8_g(c00, act), mut out, out_base + r * n + c)
+        }
+        c += 8
+    }
+    while c < n {
+        for r in 0u64..m {
+            let ar0 = a_base + r * k_dim
+            let s0 = 0.0f32
+            for k in 0u64..k_dim {
+                s0 += a[ar0 + k] * b[b_base + k * n + c]
+            }
+            if has_scale { s0 *= scale }
+            if has_bias { s0 += w_f32[b_off + c] }
+            out[out_base + r * n + c] = apply_act_scalar_g(s0, act)
+        }
+        c += 1
+    }
+}
+
+/// Parallel batched AVX2 FMA MatMul (`OP_BATCHED_MATMUL`): `[G, M, K] x [G, K, N]` or `[G, M, K] x [G, N, K]^T`.
+priv fn op_batched_matmul_par_g(
+    a: [f32],
+    b: [f32],
+    g_cnt: u64,
+    m: u64,
+    k_dim: u64,
+    n: u64,
+    flags: u64,
+    w_f32: [f32],
+    b_off: u64,
+    s_off: u64,
+    act: u64,
+    mut out: [f32],
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let trans_b = (flags & BMM_FLAG_TRANS_B) != 0
+    let has_scale = (flags & BMM_FLAG_HAS_SCALE) != 0
+    let b_bcast = (flags & BMM_FLAG_B_BROADCAST) != 0
+    let has_bias = (flags & BMM_FLAG_HAS_BIAS) != 0
+    let scale = if has_scale { w_f32[s_off] } else { 1.0f32 }
+    let a_stride = m * k_dim
+    let b_stride = if b_bcast { 0u64 } else { k_dim * n }
+    let o_stride = m * n
+    let t = if threads <= 1 { 1u64 } else { threads.to_u64() }
+
+    if t > 1 && g_cnt > 1 && g_cnt * m * k_dim * n >= 100_000 {
+        std.tasks.par_for_chunks_mut(mut out[0..g_cnt * o_stride], o_stride, |g, mut chunk| {
+            bmm_slice_g(
+                a, g * a_stride, b, g * b_stride, m, k_dim, n,
+                trans_b, has_scale, scale, has_bias, w_f32, b_off, act,
+                mut chunk, 0,
+            )
+        })
+        return
+    }
+    if t > 1 && g_cnt == 1 && m >= t * 2 && m * k_dim * n >= 400_000 {
+        let chunk_m = (m + t - 1) / t
+        std.tasks.par_for_chunks_mut(mut out[0..m * n], chunk_m * n, |c_idx, mut chunk| {
+            let r0 = c_idx * chunk_m
+            let nr = chunk.len() / n
+            bmm_slice_g(
+                a, r0 * k_dim, b, 0, nr, k_dim, n,
+                trans_b, has_scale, scale, has_bias, w_f32, b_off, act,
+                mut chunk, 0,
+            )
+        })
+        return
+    }
+    for g in 0u64..g_cnt {
+        bmm_slice_g(
+            a, g * a_stride, b, g * b_stride, m, k_dim, n,
+            trans_b, has_scale, scale, has_bias, w_f32, b_off, act,
+            mut out, g * o_stride,
+        )
+    }
+}
+
+/// Numerically stable AVX2 row-wise softmax on one row of length `cols`.
+priv fn softmax_row_g(inp: [f32], s_off: u64, cols: u64, mut out: [f32], d_off: u64) {
+    let mx = -1.0e38f32
+    let j = 0u64
+    if cols >= 8 {
+        let vmax = std.simd.f32x8.load_slice(inp, s_off)
+        j = 8
+        while j + 8 <= cols {
+            vmax = std.simd.f32x8.max(vmax, std.simd.f32x8.load_slice(inp, s_off + j))
+            j += 8
+        }
+        mx = std.simd.f32x8.reduce_max(vmax)
+    }
+    while j < cols {
+        let v = inp[s_off + j]
+        if v > mx { mx = v }
+        j += 1
+    }
+
+    let v_mx = std.simd.f32x8.splat(mx)
+    let v_sum = std.simd.f32x8.splat(0.0f32)
+    j = 0
+    while j + 8 <= cols {
+        let e = exp_f32x8_g(std.simd.f32x8.sub(std.simd.f32x8.load_slice(inp, s_off + j), v_mx))
+        std.simd.f32x8.store_slice(e, mut out, d_off + j)
+        v_sum = std.simd.f32x8.add(v_sum, e)
+        j += 8
+    }
+    let sum = std.simd.f32x8.reduce_add(v_sum)
+    while j < cols {
+        let e = std.f32.exp(inp[s_off + j] - mx)
+        out[d_off + j] = e
+        sum += e
+        j += 1
+    }
+
+    let inv = 1.0f32 / sum
+    let v_inv = std.simd.f32x8.splat(inv)
+    j = 0
+    while j + 8 <= cols {
+        let v = std.simd.f32x8.mul(std.simd.f32x8.load_slice(out, d_off + j), v_inv)
+        std.simd.f32x8.store_slice(v, mut out, d_off + j)
+        j += 8
+    }
+    while j < cols {
+        out[d_off + j] *= inv
+        j += 1
+    }
+}
+
+/// Parallel AVX2 row-wise softmax along the last axis (`OP_SOFTMAX`).
+priv fn op_softmax_par_g(inp: [f32], rows: u64, cols: u64, mut out: [f32], threads: u32) needs { std.tasks.Tasks } {
+    let t = if threads <= 1 { 1u64 } else { threads.to_u64() }
+    if t <= 1 || rows < t * 4 || rows * cols < 16_384 {
+        for r in 0u64..rows {
+            softmax_row_g(inp, r * cols, cols, mut out, r * cols)
+        }
+        return
+    }
+    let chunk_r = (rows + t - 1) / t
+    std.tasks.par_for_chunks_mut(mut out[0..rows * cols], chunk_r * cols, |c_idx, mut chunk| {
+        let r0 = c_idx * chunk_r
+        let nr = chunk.len() / cols
+        for lr in 0u64..nr {
+            softmax_row_g(inp, (r0 + lr) * cols, cols, mut chunk, lr * cols)
+        }
+    })
+}
+
+/// In-place AVX2 row-wise softmax along the last axis (`OP_SOFTMAX` when `in_slot == out_slot`).
+priv fn op_softmax_inplace_g(rows: u64, cols: u64, mut buf: [f32]) {
+    for r in 0u64..rows {
+        let off = r * cols
+        let mx = -1.0e38f32
+        let j = 0u64
+        if cols >= 8 {
+            let vmax = std.simd.f32x8.load_slice(buf, off)
+            j = 8
+            while j + 8 <= cols {
+                vmax = std.simd.f32x8.max(vmax, std.simd.f32x8.load_slice(buf, off + j))
+                j += 8
+            }
+            mx = std.simd.f32x8.reduce_max(vmax)
+        }
+        while j < cols {
+            let v = buf[off + j]
+            if v > mx { mx = v }
+            j += 1
+        }
+        let v_mx = std.simd.f32x8.splat(mx)
+        let v_sum = std.simd.f32x8.splat(0.0f32)
+        j = 0
+        while j + 8 <= cols {
+            let e = exp_f32x8_g(std.simd.f32x8.sub(std.simd.f32x8.load_slice(buf, off + j), v_mx))
+            std.simd.f32x8.store_slice(e, mut buf, off + j)
+            v_sum = std.simd.f32x8.add(v_sum, e)
+            j += 8
+        }
+        let sum = std.simd.f32x8.reduce_add(v_sum)
+        while j < cols {
+            let e = std.f32.exp(buf[off + j] - mx)
+            buf[off + j] = e
+            sum += e
+            j += 1
+        }
+        let inv = 1.0f32 / sum
+        let v_inv = std.simd.f32x8.splat(inv)
+        j = 0
+        while j + 8 <= cols {
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(buf, off + j), v_inv), mut buf, off + j)
+            j += 8
+        }
+        while j < cols {
+            buf[off + j] *= inv
+            j += 1
+        }
+    }
+}
+
+/// Per-token AVX2 LayerNorm on one token row of length `dim`.
+priv fn layernorm_row_g(
+    inp: [f32],
+    s_off: u64,
+    dim: u64,
+    w_f32: [f32],
+    w_off: u64,
+    b_off: u64,
+    eps: f32,
+    has_gamma: bool,
+    has_beta: bool,
+    act: u64,
+    mut out: [f32],
+    d_off: u64,
+) {
+    let v_sum = std.simd.f32x8.splat(0.0f32)
+    let j = 0u64
+    while j + 8 <= dim {
+        v_sum = std.simd.f32x8.add(v_sum, std.simd.f32x8.load_slice(inp, s_off + j))
+        j += 8
+    }
+    let sum = std.simd.f32x8.reduce_add(v_sum)
+    while j < dim {
+        sum += inp[s_off + j]
+        j += 1
+    }
+    let mean = sum / dim.to_f32()
+    let v_mean = std.simd.f32x8.splat(mean)
+
+    let v_sq = std.simd.f32x8.splat(0.0f32)
+    j = 0
+    while j + 8 <= dim {
+        let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(inp, s_off + j), v_mean)
+        v_sq = std.simd.f32x8.fma(d, d, v_sq)
+        j += 8
+    }
+    let sq = std.simd.f32x8.reduce_add(v_sq)
+    while j < dim {
+        let d = inp[s_off + j] - mean
+        sq += d * d
+        j += 1
+    }
+    let var = sq.to_f64() / dim.to_f64()
+    let inv_std = (1.0 / std.f64.sqrt(var + eps.to_f64())).to_f32()
+    let v_inv = std.simd.f32x8.splat(inv_std)
+
+    j = 0
+    while j + 8 <= dim {
+        let y = std.simd.f32x8.mul(std.simd.f32x8.sub(std.simd.f32x8.load_slice(inp, s_off + j), v_mean), v_inv)
+        if has_gamma {
+            y = std.simd.f32x8.mul(y, std.simd.f32x8.load_slice(w_f32, w_off + j))
+        }
+        if has_beta {
+            y = std.simd.f32x8.add(y, std.simd.f32x8.load_slice(w_f32, b_off + j))
+        }
+        std.simd.f32x8.store_slice(apply_act_f32x8_g(y, act), mut out, d_off + j)
+        j += 8
+    }
+    while j < dim {
+        let y = (inp[s_off + j] - mean) * inv_std
+        if has_gamma { y *= w_f32[w_off + j] }
+        if has_beta { y += w_f32[b_off + j] }
+        out[d_off + j] = apply_act_scalar_g(y, act)
+        j += 1
+    }
+}
+
+/// Parallel per-token AVX2 LayerNormalization (`OP_LAYERNORM`).
+priv fn op_layernorm_par_g(
+    inp: [f32],
+    rows: u64,
+    dim: u64,
+    w_f32: [f32],
+    w_off: u64,
+    b_off: u64,
+    eps: f32,
+    flags: u64,
+    act: u64,
+    mut out: [f32],
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let has_gamma = (flags & 1) == 0
+    let has_beta = (flags & 2) == 0
+    let t = if threads <= 1 { 1u64 } else { threads.to_u64() }
+    if t <= 1 || rows < t * 4 || rows * dim < 16_384 {
+        for r in 0u64..rows {
+            layernorm_row_g(inp, r * dim, dim, w_f32, w_off, b_off, eps, has_gamma, has_beta, act, mut out, r * dim)
+        }
+        return
+    }
+    let chunk_r = (rows + t - 1) / t
+    std.tasks.par_for_chunks_mut(mut out[0..rows * dim], chunk_r * dim, |c_idx, mut chunk| {
+        let r0 = c_idx * chunk_r
+        let nr = chunk.len() / dim
+        for lr in 0u64..nr {
+            layernorm_row_g(inp, (r0 + lr) * dim, dim, w_f32, w_off, b_off, eps, has_gamma, has_beta, act, mut chunk, lr * dim)
+        }
+    })
+}
+
+@inline
+priv fn elem_bin_f32x8_g(va: simd<f32, 8>, vb: simd<f32, 8>, sub_op: u64) -> simd<f32, 8> {
+    if sub_op == ELEM_ADD {
+        std.simd.f32x8.add(va, vb)
+    } else if sub_op == ELEM_SUB {
+        std.simd.f32x8.sub(va, vb)
+    } else if sub_op == ELEM_MUL {
+        std.simd.f32x8.mul(va, vb)
+    } else {
+        std.simd.f32x8.div(va, vb)
+    }
+}
+
+@inline
+priv fn elem_bin_scalar_g(va: f32, vb: f32, sub_op: u64) -> f32 {
+    if sub_op == ELEM_ADD {
+        va + vb
+    } else if sub_op == ELEM_SUB {
+        va - vb
+    } else if sub_op == ELEM_MUL {
+        va * vb
+    } else {
+        va / vb
+    }
+}
+
+/// General AVX2 elementwise op (`Add`, `Sub`, `Mul`, `Div`, `Clamp`) with scalar/channel/row/full broadcast + act (`OP_ELEMWISE`).
+priv fn op_elemwise_g(
+    a: [f32],
+    b_slot: [f32],
+    hw: u64,
+    c: u64,
+    sub_op: u64,
+    flags: u64,
+    act: u64,
+    w_f32: [f32],
+    w_off: u64,
+    mut out: [f32],
+) {
+    let n = hw * c
+    if sub_op == ELEM_CLAMP {
+        let lo = w_f32[w_off]
+        let hi = w_f32[w_off + 1]
+        let vlo = std.simd.f32x8.splat(lo)
+        let vhi = std.simd.f32x8.splat(hi)
+        let i = 0u64
+        while i + 8 <= n {
+            let v = std.simd.f32x8.min(std.simd.f32x8.max(std.simd.f32x8.load_slice(a, i), vlo), vhi)
+            std.simd.f32x8.store_slice(apply_act_f32x8_g(v, act), mut out, i)
+            i += 8
+        }
+        while i < n {
+            let x = a[i]
+            let v = if x < lo { lo } else if x > hi { hi } else { x }
+            out[i] = apply_act_scalar_g(v, act)
+            i += 1
+        }
+        return
+    }
+
+    let bcast = flags & 7
+    let swap = (flags & ELEM_FLAG_SWAP) != 0
+
+    if bcast == ELEM_BCAST_FULL {
+        let i = 0u64
+        while i + 8 <= n {
+            let va = std.simd.f32x8.load_slice(a, i)
+            let vb = std.simd.f32x8.load_slice(b_slot, i)
+            let y = if swap { elem_bin_f32x8_g(vb, va, sub_op) } else { elem_bin_f32x8_g(va, vb, sub_op) }
+            std.simd.f32x8.store_slice(apply_act_f32x8_g(y, act), mut out, i)
+            i += 8
+        }
+        while i < n {
+            let y = if swap { elem_bin_scalar_g(b_slot[i], a[i], sub_op) } else { elem_bin_scalar_g(a[i], b_slot[i], sub_op) }
+            out[i] = apply_act_scalar_g(y, act)
+            i += 1
+        }
+    } else if bcast == ELEM_BCAST_SCALAR {
+        let sc = w_f32[w_off]
+        let vsc = std.simd.f32x8.splat(sc)
+        let i = 0u64
+        while i + 8 <= n {
+            let va = std.simd.f32x8.load_slice(a, i)
+            let y = if swap { elem_bin_f32x8_g(vsc, va, sub_op) } else { elem_bin_f32x8_g(va, vsc, sub_op) }
+            std.simd.f32x8.store_slice(apply_act_f32x8_g(y, act), mut out, i)
+            i += 8
+        }
+        while i < n {
+            let y = if swap { elem_bin_scalar_g(sc, a[i], sub_op) } else { elem_bin_scalar_g(a[i], sc, sub_op) }
+            out[i] = apply_act_scalar_g(y, act)
+            i += 1
+        }
+    } else if bcast == ELEM_BCAST_CHANNEL {
+        for p in 0u64..hw {
+            let base = p * c
+            let ch = 0u64
+            while ch + 8 <= c {
+                let va = std.simd.f32x8.load_slice(a, base + ch)
+                let vb = std.simd.f32x8.load_slice(w_f32, w_off + ch)
+                let y = if swap { elem_bin_f32x8_g(vb, va, sub_op) } else { elem_bin_f32x8_g(va, vb, sub_op) }
+                std.simd.f32x8.store_slice(apply_act_f32x8_g(y, act), mut out, base + ch)
+                ch += 8
+            }
+            while ch < c {
+                let y = if swap { elem_bin_scalar_g(w_f32[w_off + ch], a[base + ch], sub_op) } else { elem_bin_scalar_g(a[base + ch], w_f32[w_off + ch], sub_op) }
+                out[base + ch] = apply_act_scalar_g(y, act)
+                ch += 1
+            }
+        }
+    } else if bcast == ELEM_BCAST_CHANNEL_SLOT {
+        for p in 0u64..hw {
+            let base = p * c
+            let ch = 0u64
+            while ch + 8 <= c {
+                let va = std.simd.f32x8.load_slice(a, base + ch)
+                let vb = std.simd.f32x8.load_slice(b_slot, ch)
+                let y = if swap { elem_bin_f32x8_g(vb, va, sub_op) } else { elem_bin_f32x8_g(va, vb, sub_op) }
+                std.simd.f32x8.store_slice(apply_act_f32x8_g(y, act), mut out, base + ch)
+                ch += 8
+            }
+            while ch < c {
+                let y = if swap { elem_bin_scalar_g(b_slot[ch], a[base + ch], sub_op) } else { elem_bin_scalar_g(a[base + ch], b_slot[ch], sub_op) }
+                out[base + ch] = apply_act_scalar_g(y, act)
+                ch += 1
+            }
+        }
+    } else {
+        // ELEM_BCAST_ROW_SLOT: b_slot[p] broadcast across C
+        for p in 0u64..hw {
+            let base = p * c
+            let sc = b_slot[p]
+            let vsc = std.simd.f32x8.splat(sc)
+            let ch = 0u64
+            while ch + 8 <= c {
+                let va = std.simd.f32x8.load_slice(a, base + ch)
+                let y = if swap { elem_bin_f32x8_g(vsc, va, sub_op) } else { elem_bin_f32x8_g(va, vsc, sub_op) }
+                std.simd.f32x8.store_slice(apply_act_f32x8_g(y, act), mut out, base + ch)
+                ch += 8
+            }
+            while ch < c {
+                let y = if swap { elem_bin_scalar_g(sc, a[base + ch], sub_op) } else { elem_bin_scalar_g(a[base + ch], sc, sub_op) }
+                out[base + ch] = apply_act_scalar_g(y, act)
+                ch += 1
+            }
+        }
+    }
+}
+
+/// In-place single-input AVX2 elementwise op (`ELEM_CLAMP`, `ELEM_BCAST_SCALAR`, `ELEM_BCAST_CHANNEL`).
+priv fn op_elemwise_inplace_g(
+    hw: u64,
+    c: u64,
+    sub_op: u64,
+    flags: u64,
+    act: u64,
+    w_f32: [f32],
+    w_off: u64,
+    mut buf: [f32],
+) {
+    let n = hw * c
+    if sub_op == ELEM_CLAMP {
+        let lo = w_f32[w_off]
+        let hi = w_f32[w_off + 1]
+        let vlo = std.simd.f32x8.splat(lo)
+        let vhi = std.simd.f32x8.splat(hi)
+        let i = 0u64
+        while i + 8 <= n {
+            let v = std.simd.f32x8.min(std.simd.f32x8.max(std.simd.f32x8.load_slice(buf, i), vlo), vhi)
+            std.simd.f32x8.store_slice(apply_act_f32x8_g(v, act), mut buf, i)
+            i += 8
+        }
+        while i < n {
+            let x = buf[i]
+            let v = if x < lo { lo } else if x > hi { hi } else { x }
+            buf[i] = apply_act_scalar_g(v, act)
+            i += 1
+        }
+        return
+    }
+    let bcast = flags & 7
+    let swap = (flags & ELEM_FLAG_SWAP) != 0
+    if bcast == ELEM_BCAST_SCALAR {
+        let sc = w_f32[w_off]
+        let vsc = std.simd.f32x8.splat(sc)
+        let i = 0u64
+        while i + 8 <= n {
+            let va = std.simd.f32x8.load_slice(buf, i)
+            let y = if swap { elem_bin_f32x8_g(vsc, va, sub_op) } else { elem_bin_f32x8_g(va, vsc, sub_op) }
+            std.simd.f32x8.store_slice(apply_act_f32x8_g(y, act), mut buf, i)
+            i += 8
+        }
+        while i < n {
+            let y = if swap { elem_bin_scalar_g(sc, buf[i], sub_op) } else { elem_bin_scalar_g(buf[i], sc, sub_op) }
+            buf[i] = apply_act_scalar_g(y, act)
+            i += 1
+        }
+    } else {
+        for p in 0u64..hw {
+            let base = p * c
+            let ch = 0u64
+            while ch + 8 <= c {
+                let va = std.simd.f32x8.load_slice(buf, base + ch)
+                let vb = std.simd.f32x8.load_slice(w_f32, w_off + ch)
+                let y = if swap { elem_bin_f32x8_g(vb, va, sub_op) } else { elem_bin_f32x8_g(va, vb, sub_op) }
+                std.simd.f32x8.store_slice(apply_act_f32x8_g(y, act), mut buf, base + ch)
+                ch += 8
+            }
+            while ch < c {
+                let y = if swap { elem_bin_scalar_g(w_f32[w_off + ch], buf[base + ch], sub_op) } else { elem_bin_scalar_g(buf[base + ch], w_f32[w_off + ch], sub_op) }
+                buf[base + ch] = apply_act_scalar_g(y, act)
+                ch += 1
+            }
+        }
+    }
+}
+
+/// Explicit constant spatial padding for NHWC `[in_h, in_w, C] -> [out_h, out_w, C]` (`OP_PAD`).
+priv fn op_pad_g(
+    inp: [f32],
+    in_h: u64,
+    in_w: u64,
+    c: u64,
+    pt: u64,
+    pl: u64,
+    pb: u64,
+    pr: u64,
+    pad_val: f32,
+    mut out: [f32],
+) {
+    let out_h = in_h + pt + pb
+    let out_w = in_w + pl + pr
+    let out_row = out_w * c
+    let in_row = in_w * c
+    let vpad = std.simd.f32x8.splat(pad_val)
+
+    // Top pad rows
+    let top_elems = pt * out_row
+    let i = 0u64
+    while i + 8 <= top_elems {
+        std.simd.f32x8.store_slice(vpad, mut out, i)
+        i += 8
+    }
+    while i < top_elems {
+        out[i] = pad_val
+        i += 1
+    }
+
+    // Middle rows
+    let left_elems = pl * c
+    let right_elems = pr * c
+    for y in 0u64..in_h {
+        let dst_row = (y + pt) * out_row
+        let li = 0u64
+        while li + 8 <= left_elems {
+            std.simd.f32x8.store_slice(vpad, mut out, dst_row + li)
+            li += 8
+        }
+        while li < left_elems {
+            out[dst_row + li] = pad_val
+            li += 1
+        }
+        copy_f32_span_g(inp, y * in_row, mut out, dst_row + left_elems, in_row)
+        let r_base = dst_row + left_elems + in_row
+        let ri = 0u64
+        while ri + 8 <= right_elems {
+            std.simd.f32x8.store_slice(vpad, mut out, r_base + ri)
+            ri += 8
+        }
+        while ri < right_elems {
+            out[r_base + ri] = pad_val
+            ri += 1
+        }
+    }
+
+    // Bottom pad rows
+    let bot_base = (pt + in_h) * out_row
+    let bot_elems = (out_h - pt - in_h) * out_row
+    i = 0
+    while i + 8 <= bot_elems {
+        std.simd.f32x8.store_slice(vpad, mut out, bot_base + i)
+        i += 8
+    }
+    while i < bot_elems {
+        out[bot_base + i] = pad_val
+        i += 1
+    }
+}
+
+// ============================================================================
 // Elementwise, Structural, Pooling, and YOLO Detect Kernels
 // ============================================================================
 
@@ -4816,10 +5744,22 @@ priv fn graph_exec_tensor_op(
         let in_buf = take_slot_buf(sc, op.in_slot)
         let out_buf = take_slot_buf(sc, op.out_slot)
         let out_n = out_buf.len()
-        gemm_4x24_act_res_g(
-            in_buf.view_of(), 0, 1, op.in_c, w_f32, op.w_off, op.b_off,
-            op.out_c, op.oc_pad, op.act, 0, empty_f32, 0, mut out_buf.slice_mut(0, out_n), 0,
-        )
+        let m_rows = op.in_h * op.in_w
+        if has_res {
+            let res_buf = take_slot_buf(sc, op.in2_slot)
+            conv1x1_4x24_par_g(
+                in_buf.view_of(), m_rows, op.in_c, op.out_c, op.oc_pad,
+                w_f32, op.w_off, op.b_off, op.act, op.flags, res_buf.view_of(),
+                mut out_buf.slice_mut(0, out_n), threads,
+            )
+            put_slot_buf(sc, op.in2_slot, move res_buf)
+        } else {
+            conv1x1_4x24_par_g(
+                in_buf.view_of(), m_rows, op.in_c, op.out_c, op.oc_pad,
+                w_f32, op.w_off, op.b_off, op.act, 0, empty_f32,
+                mut out_buf.slice_mut(0, out_n), threads,
+            )
+        }
         put_slot_buf(sc, op.in_slot, move in_buf)
         put_slot_buf(sc, op.out_slot, move out_buf)
     } else if op.opcode == OP_ACT {
@@ -4837,6 +5777,101 @@ priv fn graph_exec_tensor_op(
             put_slot_buf(sc, op.in_slot, move in_buf)
             put_slot_buf(sc, op.out_slot, move out_buf)
         }
+    } else if op.opcode == OP_TRANSPOSE {
+        let in_buf = take_slot_buf(sc, op.in_slot)
+        let out_buf = take_slot_buf(sc, op.out_slot)
+        let out_n = out_buf.len()
+        op_transpose_par_g(
+            in_buf.view_of(), op.in_h, op.in_w, op.in_c, op.kh, op.extra,
+            mut out_buf.slice_mut(0, out_n), threads,
+        )
+        put_slot_buf(sc, op.in_slot, move in_buf)
+        put_slot_buf(sc, op.out_slot, move out_buf)
+    } else if op.opcode == OP_BATCHED_MATMUL {
+        let a_buf = take_slot_buf(sc, op.in_slot)
+        let b_buf = take_slot_buf(sc, op.in2_slot)
+        let out_buf = take_slot_buf(sc, op.out_slot)
+        let out_n = out_buf.len()
+        op_batched_matmul_par_g(
+            a_buf.view_of(), b_buf.view_of(), op.in_h, op.in_w, op.in_c, op.out_c,
+            op.flags, w_f32, op.b_off, op.s_off, op.act,
+            mut out_buf.slice_mut(0, out_n), threads,
+        )
+        put_slot_buf(sc, op.in_slot, move a_buf)
+        put_slot_buf(sc, op.in2_slot, move b_buf)
+        put_slot_buf(sc, op.out_slot, move out_buf)
+    } else if op.opcode == OP_SOFTMAX {
+        let rows = op.in_h * op.in_w
+        let cols = op.in_c
+        if op.in_slot == op.out_slot {
+            let buf = take_slot_buf(sc, op.out_slot)
+            let bn = buf.len()
+            op_softmax_inplace_g(rows, cols, mut buf.slice_mut(0, bn))
+            put_slot_buf(sc, op.out_slot, move buf)
+        } else {
+            let in_buf = take_slot_buf(sc, op.in_slot)
+            let out_buf = take_slot_buf(sc, op.out_slot)
+            let out_n = out_buf.len()
+            op_softmax_par_g(in_buf.view_of(), rows, cols, mut out_buf.slice_mut(0, out_n), threads)
+            put_slot_buf(sc, op.in_slot, move in_buf)
+            put_slot_buf(sc, op.out_slot, move out_buf)
+        }
+    } else if op.opcode == OP_LAYERNORM {
+        let in_buf = take_slot_buf(sc, op.in_slot)
+        let out_buf = take_slot_buf(sc, op.out_slot)
+        let out_n = out_buf.len()
+        let eps = w_f32[op.s_off]
+        op_layernorm_par_g(
+            in_buf.view_of(), op.in_h * op.in_w, op.in_c, w_f32, op.w_off, op.b_off,
+            eps, op.flags, op.act, mut out_buf.slice_mut(0, out_n), threads,
+        )
+        put_slot_buf(sc, op.in_slot, move in_buf)
+        put_slot_buf(sc, op.out_slot, move out_buf)
+    } else if op.opcode == OP_ELEMWISE {
+        let bcast = op.flags & 7
+        let uses_b_slot = op.extra != ELEM_CLAMP && (bcast == ELEM_BCAST_FULL || bcast == ELEM_BCAST_CHANNEL_SLOT || bcast == ELEM_BCAST_ROW_SLOT)
+        if !uses_b_slot && op.in_slot == op.out_slot {
+            let buf = take_slot_buf(sc, op.out_slot)
+            let bn = buf.len()
+            op_elemwise_inplace_g(
+                op.out_h * op.out_w, op.out_c, op.extra, op.flags, op.act, w_f32, op.w_off, mut buf.slice_mut(0, bn),
+            )
+            put_slot_buf(sc, op.out_slot, move buf)
+        } else {
+            let a_buf = take_slot_buf(sc, op.in_slot)
+            let out_buf = take_slot_buf(sc, op.out_slot)
+            let out_n = out_buf.len()
+            if uses_b_slot {
+                let b_buf = take_slot_buf(sc, op.in2_slot)
+                op_elemwise_g(
+                    a_buf.view_of(), b_buf.view_of(), op.out_h * op.out_w, op.out_c,
+                    op.extra, op.flags, op.act, w_f32, op.w_off, mut out_buf.slice_mut(0, out_n),
+                )
+                put_slot_buf(sc, op.in2_slot, move b_buf)
+            } else {
+                op_elemwise_g(
+                    a_buf.view_of(), empty_f32, op.out_h * op.out_w, op.out_c,
+                    op.extra, op.flags, op.act, w_f32, op.w_off, mut out_buf.slice_mut(0, out_n),
+                )
+            }
+            put_slot_buf(sc, op.in_slot, move a_buf)
+            put_slot_buf(sc, op.out_slot, move out_buf)
+        }
+    } else if op.opcode == OP_PAD {
+        let in_buf = take_slot_buf(sc, op.in_slot)
+        let out_buf = take_slot_buf(sc, op.out_slot)
+        let out_n = out_buf.len()
+        let p_top = (op.stride_pad >> 24) & 255
+        let p_left = (op.stride_pad >> 16) & 255
+        let p_bot = (op.stride_pad >> 8) & 255
+        let p_right = op.stride_pad & 255
+        let p_val = if (op.flags & 1) != 0 { w_f32[op.s_off] } else { 0.0f32 }
+        op_pad_g(
+            in_buf.view_of(), op.in_h, op.in_w, op.in_c,
+            p_top, p_left, p_bot, p_right, p_val, mut out_buf.slice_mut(0, out_n),
+        )
+        put_slot_buf(sc, op.in_slot, move in_buf)
+        put_slot_buf(sc, op.out_slot, move out_buf)
     }
 }
 
@@ -6024,4 +7059,370 @@ test "aot_graph SparseYoloDetectScale matches dense 3x3->3x3->1x1 bit-for-bit" {
     )
     assert dense_cands.len() == 2 && sparse_cands.len() == 2
     assert dense_cands[0] == sparse_cands[0] && dense_cands[1] == sparse_cands[1]
+}
+
+test "aot_graph OP_TRANSPOSE, OP_SOFTMAX, OP_LAYERNORM, OP_ELEMWISE, OP_PAD, and GELU match f64 reference" {
+    // 1. OP_TRANSPOSE: both contiguous last-dim [1, 4, 3, 8] -> [1, 3, 4, 8] and general [1, 2, 5, 7] -> [1, 2, 7, 5]
+    let t_in = Vec.with_capacity<f32>(4 * 3 * 8)
+    for i in 0u64..(4 * 3 * 8) { t_in.push((i.to_f32() - 48.0f32) * 0.125f32) }
+    let t_out = alloc_zeros_f32(4 * 3 * 8)
+    let p_0213 = 0u64 | (2u64 << 8) | (1u64 << 16) | (3u64 << 24)
+    provide { std.tasks.PoolTasks } {
+        op_transpose_par_g(t_in.view_of(), 1, 4, 3, 8, p_0213, mut t_out.slice_mut(0, t_out.len()), 2)
+    }
+    for n in 0u64..4 {
+        for h in 0u64..3 {
+            for d in 0u64..8 {
+                assert t_out[(h * 4 + n) * 8 + d] == t_in[(n * 3 + h) * 8 + d]
+            }
+        }
+    }
+    let t2_in = Vec.with_capacity<f32>(2 * 5 * 7)
+    for i in 0u64..(2 * 5 * 7) { t2_in.push(i.to_f32() * 0.25f32) }
+    let t2_out = alloc_zeros_f32(2 * 5 * 7)
+    let p_0132 = 0u64 | (1u64 << 8) | (3u64 << 16) | (2u64 << 24)
+    provide { std.tasks.PoolTasks } {
+        op_transpose_par_g(t2_in.view_of(), 1, 2, 5, 7, p_0132, mut t2_out.slice_mut(0, t2_out.len()), 2)
+    }
+    for g in 0u64..2 {
+        for r in 0u64..5 {
+            for c in 0u64..7 {
+                assert t2_out[(g * 7 + c) * 5 + r] == t2_in[(g * 5 + r) * 7 + c]
+            }
+        }
+    }
+
+    // 2. OP_SOFTMAX: copy and in-place on rows=4, cols=11 (tests AVX2 + scalar tail)
+    let sm_in = Vec.with_capacity<f32>(4 * 11)
+    for i in 0u64..(4 * 11) { sm_in.push((((i * 13 + 5) % 29).to_i32() - 14).to_f32() * 0.3f32) }
+    let sm_out = alloc_zeros_f32(4 * 11)
+    let sm_ip = Vec.with_capacity<f32>(4 * 11)
+    for v in sm_in.view_of() { sm_ip.push(v) }
+    provide { std.tasks.PoolTasks } {
+        op_softmax_par_g(sm_in.view_of(), 4, 11, mut sm_out.slice_mut(0, sm_out.len()), 2)
+    }
+    op_softmax_inplace_g(4, 11, mut sm_ip.slice_mut(0, sm_ip.len()))
+    for r in 0u64..4 {
+        let mx = -1.0e30
+        for c in 0u64..11 {
+            let v = sm_in[r * 11 + c].to_f64()
+            if v > mx { mx = v }
+        }
+        let s = 0.0
+        for c in 0u64..11 { s += std.f64.exp(sm_in[r * 11 + c].to_f64() - mx) }
+        for c in 0u64..11 {
+            let ref_v = std.f64.exp(sm_in[r * 11 + c].to_f64() - mx) / s
+            let d1 = sm_out[r * 11 + c].to_f64() - ref_v
+            let d2 = sm_ip[r * 11 + c].to_f64() - ref_v
+            assert d1 > -0.00001 && d1 < 0.00001
+            assert d2 > -0.00001 && d2 < 0.00001
+        }
+    }
+
+    // 3. OP_LAYERNORM + GELU: rows=3, dim=19 (tests AVX2 + scalar tail + affine gamma/beta + GELU)
+    let ln_in = Vec.with_capacity<f32>(3 * 19)
+    for i in 0u64..(3 * 19) { ln_in.push((((i * 7 + 2) % 23).to_i32() - 11).to_f32() * 0.25f32) }
+    let wb = Vec.with_capacity<f32>(38)
+    for c in 0u64..19 { wb.push(0.8f32 + c.to_f32() * 0.03f32) }
+    for c in 0u64..19 { wb.push((c.to_i32() - 9).to_f32() * 0.04f32) }
+    let ln_out = alloc_zeros_f32(3 * 19)
+    provide { std.tasks.PoolTasks } {
+        op_layernorm_par_g(ln_in.view_of(), 3, 19, wb.view_of(), 0, 19, 1.0e-5f32, 0, GRAPH_ACT_GELU, mut ln_out.slice_mut(0, ln_out.len()), 2)
+    }
+    for r in 0u64..3 {
+        let sum = 0.0
+        for c in 0u64..19 { sum += ln_in[r * 19 + c].to_f64() }
+        let mean = sum / 19.0
+        let sq = 0.0
+        for c in 0u64..19 { let d = ln_in[r * 19 + c].to_f64() - mean; sq += d * d }
+        let inv = 1.0 / std.f64.sqrt(sq / 19.0 + 1.0e-5)
+        for c in 0u64..19 {
+            let y = (ln_in[r * 19 + c].to_f64() - mean) * inv * wb[c].to_f64() + wb[19 + c].to_f64()
+            let exact = 0.5 * y * (1.0 + std.f64.erf(y * 0.7071067811865475244))
+            let diff = ln_out[r * 19 + c].to_f64() - exact
+            assert diff > -0.00005 && diff < 0.00005
+        }
+    }
+
+    // 4. OP_ELEMWISE (Mul channel broadcast + Clamp + GELU) and OP_PAD
+    let ew_in = Vec.with_capacity<f32>(4 * 10)
+    for i in 0u64..(4 * 10) { ew_in.push((i.to_i32() - 20).to_f32() * 0.2f32) }
+    let ch_w = Vec.with_capacity<f32>(12)
+    for c in 0u64..10 { ch_w.push(0.5f32 + c.to_f32() * 0.1f32) }
+    ch_w.push(-1.0f32); ch_w.push(1.5f32)
+    let ew_out = alloc_zeros_f32(4 * 10)
+    let empty_f32: [f32; 1] = [0.0f32]
+    op_elemwise_g(ew_in.view_of(), empty_f32, 4, 10, ELEM_MUL, ELEM_BCAST_CHANNEL, GRAPH_ACT_NONE, ch_w.view_of(), 0, mut ew_out.slice_mut(0, ew_out.len()))
+    op_elemwise_inplace_g(4, 10, ELEM_CLAMP, ELEM_BCAST_SCALAR, GRAPH_ACT_NONE, ch_w.view_of(), 10, mut ew_out.slice_mut(0, ew_out.len()))
+    for p in 0u64..4 {
+        for c in 0u64..10 {
+            let v = ew_in[p * 10 + c].to_f64() * ch_w[c].to_f64()
+            let cl = if v < -1.0 { -1.0 } else if v > 1.5 { 1.5 } else { v }
+            let diff = ew_out[p * 10 + c].to_f64() - cl
+            assert diff > -0.00001 && diff < 0.00001
+        }
+    }
+
+    let pad_in = Vec.with_capacity<f32>(2 * 3 * 4)
+    for i in 0u64..(2 * 3 * 4) { pad_in.push((i + 1).to_f32()) }
+    let pad_out = alloc_zeros_f32(4 * 6 * 4)
+    op_pad_g(pad_in.view_of(), 2, 3, 4, 1, 2, 1, 1, -3.0f32, mut pad_out.slice_mut(0, pad_out.len()))
+    for y in 0u64..4 {
+        for x in 0u64..6 {
+            for c in 0u64..4 {
+                let got = pad_out[(y * 6 + x) * 4 + c]
+                let expected = if y >= 1 && y < 3 && x >= 2 && x < 5 {
+                    pad_in[((y - 1) * 3 + (x - 2)) * 4 + c]
+                } else {
+                    -3.0f32
+                }
+                assert got == expected
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_transformer_block_zero_alloc(
+    model: GraphModel,
+    sc: GraphScratch,
+    ts_pool: std.sync.Channel<GraphThreadScratch>,
+) needs { std.tasks.Tasks } {
+    graph_execute_core(model, sc, ts_pool, 1)
+}
+
+test "aot_graph Multi-Head Self-Attention + LayerNorm + GELU FFN Transformer block matches f64 reference and allocates zero heap" {
+    // Full Vision Transformer / YOLOv11-PSA style block:
+    //   N = 12 tokens, C = 24 dims, H = 3 heads, D = 8 per head, FFN hidden = 32
+    //   x [12, 24]
+    //     -> LayerNorm1(x) -> xn
+    //     -> Q = Gemm(xn, Wq, bq), K = Gemm(xn, Wk, bk), V = Gemm(xn, Wv, bv)
+    //     -> Transpose [1, 12, 3, 8] -> [1, 3, 12, 8] for Q, K, V
+    //     -> Scores = BatchedMatMul(Qh, Kh, trans_b=true, scale=1/sqrt(8)) -> [3, 12, 12]
+    //     -> Attn = Softmax(Scores) (in-place)
+    //     -> Ctx_h = BatchedMatMul(Attn, Vh) -> [3, 12, 8]
+    //     -> Ctx = Transpose [1, 3, 12, 8] -> [1, 12, 3, 8] (== [12, 24])
+    //     -> h1 = Gemm(Ctx, Wo, bo) + x (fused residual!)
+    //     -> LayerNorm2(h1) -> h1n
+    //     -> ffn1 = Gemm(h1n, W1, b1, act=GELU) -> [12, 32]
+    //     -> out = Gemm(ffn1, W2, b2) + h1 (fused residual!) -> [12, 24]
+    let seq_n = 12u64
+    let dim_c = 24u64
+    let heads = 3u64
+    let head_d = 8u64
+    let ffn_d = 32u64
+    let scale = (1.0 / std.f64.sqrt(head_d.to_f64())).to_f32()
+    let eps = 1.0e-5f32
+
+    let x_in = Vec.with_capacity<f32>(seq_n * dim_c)
+    for i in 0u64..(seq_n * dim_c) {
+        x_in.push((((i * 11 + 5) % 23).to_i32() - 11).to_f32() * 0.1f32)
+    }
+
+    // Build deterministic weights & biases in raw row-major [oc, ic] + packed data_f32
+    let data_f32 = Vec.with_capacity<f32>(8192)
+
+    // LayerNorm1 gamma, beta, eps
+    let g1 = Vec.with_capacity<f32>(dim_c)
+    let b1 = Vec.with_capacity<f32>(dim_c)
+    for c in 0u64..dim_c { g1.push(0.9f32 + (c % 5).to_f32() * 0.05f32); b1.push((c.to_i32() - 12).to_f32() * 0.01f32) }
+    let ln1_g_off = data_f32.len(); for v in g1.view_of() { data_f32.push(v) }
+    let ln1_b_off = data_f32.len(); for v in b1.view_of() { data_f32.push(v) }
+    let eps_off = data_f32.len(); data_f32.push(eps)
+    let scale_off = data_f32.len(); data_f32.push(scale)
+
+    // Q, K, V, O linear weights [24, 24] + biases [24]
+    let wq = Vec.with_capacity<f32>(dim_c * dim_c); let bq = Vec.with_capacity<f32>(dim_c)
+    let wk = Vec.with_capacity<f32>(dim_c * dim_c); let bk = Vec.with_capacity<f32>(dim_c)
+    let wv = Vec.with_capacity<f32>(dim_c * dim_c); let bv = Vec.with_capacity<f32>(dim_c)
+    let wo = Vec.with_capacity<f32>(dim_c * dim_c); let bo = Vec.with_capacity<f32>(dim_c)
+    for o in 0u64..dim_c {
+        bq.push(((o * 3 + 1) % 7).to_i32().to_f32() * 0.02f32 - 0.06f32)
+        bk.push(((o * 5 + 2) % 7).to_i32().to_f32() * 0.02f32 - 0.06f32)
+        bv.push(((o * 7 + 3) % 7).to_i32().to_f32() * 0.02f32 - 0.06f32)
+        bo.push(((o * 2 + 4) % 7).to_i32().to_f32() * 0.02f32 - 0.06f32)
+        for k in 0u64..dim_c {
+            wq.push((((o * 7 + k * 3 + 1) % 19).to_i32() - 9).to_f32() * 0.03f32)
+            wk.push((((o * 5 + k * 11 + 2) % 19).to_i32() - 9).to_f32() * 0.03f32)
+            wv.push((((o * 13 + k * 7 + 3) % 19).to_i32() - 9).to_f32() * 0.03f32)
+            wo.push((((o * 3 + k * 17 + 4) % 19).to_i32() - 9).to_f32() * 0.03f32)
+        }
+    }
+    let wq_off = data_f32.len(); for v in pack_24_test_g(wq.view_of(), dim_c, dim_c).view_of() { data_f32.push(v) }
+    let bq_off = data_f32.len(); for v in bq.view_of() { data_f32.push(v) }
+    let wk_off = data_f32.len(); for v in pack_24_test_g(wk.view_of(), dim_c, dim_c).view_of() { data_f32.push(v) }
+    let bk_off = data_f32.len(); for v in bk.view_of() { data_f32.push(v) }
+    let wv_off = data_f32.len(); for v in pack_24_test_g(wv.view_of(), dim_c, dim_c).view_of() { data_f32.push(v) }
+    let bv_off = data_f32.len(); for v in bv.view_of() { data_f32.push(v) }
+    let wo_off = data_f32.len(); for v in pack_24_test_g(wo.view_of(), dim_c, dim_c).view_of() { data_f32.push(v) }
+    let bo_off = data_f32.len(); for v in bo.view_of() { data_f32.push(v) }
+
+    // LayerNorm2 + FFN W1 [32, 24] + W2 [24, 32]
+    let g2 = Vec.with_capacity<f32>(dim_c)
+    let b2 = Vec.with_capacity<f32>(dim_c)
+    for c in 0u64..dim_c { g2.push(1.05f32 - (c % 4).to_f32() * 0.04f32); b2.push((c.to_i32() - 10).to_f32() * 0.015f32) }
+    let ln2_g_off = data_f32.len(); for v in g2.view_of() { data_f32.push(v) }
+    let ln2_b_off = data_f32.len(); for v in b2.view_of() { data_f32.push(v) }
+
+    let w1 = Vec.with_capacity<f32>(ffn_d * dim_c); let bf1 = Vec.with_capacity<f32>(ffn_d)
+    for o in 0u64..ffn_d {
+        bf1.push(((o * 3 + 2) % 9).to_i32().to_f32() * 0.02f32 - 0.08f32)
+        for k in 0u64..dim_c { w1.push((((o * 11 + k * 5 + 1) % 17).to_i32() - 8).to_f32() * 0.04f32) }
+    }
+    let w2 = Vec.with_capacity<f32>(dim_c * ffn_d); let bf2 = Vec.with_capacity<f32>(dim_c)
+    for o in 0u64..dim_c {
+        bf2.push(((o * 5 + 1) % 9).to_i32().to_f32() * 0.02f32 - 0.08f32)
+        for k in 0u64..ffn_d { w2.push((((o * 7 + k * 13 + 3) % 17).to_i32() - 8).to_f32() * 0.04f32) }
+    }
+    let w1_off = data_f32.len(); for v in pack_24_test_g(w1.view_of(), ffn_d, dim_c).view_of() { data_f32.push(v) }
+    let bf1_off = data_f32.len(); for v in bf1.view_of() { data_f32.push(v) }
+    let w2_off = data_f32.len(); for v in pack_24_test_g(w2.view_of(), dim_c, ffn_d).view_of() { data_f32.push(v) }
+    let bf2_off = data_f32.len(); for v in bf2.view_of() { data_f32.push(v) }
+
+    // Slots: 0=x/h1, 1=xn/h1n/ctx, 2=Q/ffn1, 3=Qh/ctx_h, 4=Kh/scores, 5=Vh, 6=out
+    let p_0213 = 0u64 | (2u64 << 8) | (1u64 << 16) | (3u64 << 24)
+    let ops: Vec<GraphOp> = [
+        // 0: xn (slot 1) = LayerNorm1(x slot 0)
+        GraphOp { opcode: OP_LAYERNORM, act: GRAPH_ACT_NONE, flags: 0, in_slot: 0, in2_slot: 0, in3_slot: 0, in4_slot: 0, out_slot: 1, in_h: 1, in_w: seq_n, in_c: dim_c, out_h: 1, out_w: seq_n, out_c: dim_c, oc_pad: dim_c, kh: 0, kw: 0, stride_pad: 0, w_off: ln1_g_off, b_off: ln1_b_off, s_off: eps_off, extra: 0 },
+        // 1: Q (slot 2) = Gemm(xn slot 1)
+        GraphOp { opcode: OP_GEMM, act: GRAPH_ACT_NONE, flags: 0, in_slot: 1, in2_slot: 0, in3_slot: 0, in4_slot: 0, out_slot: 2, in_h: 1, in_w: seq_n, in_c: dim_c, out_h: 1, out_w: seq_n, out_c: dim_c, oc_pad: dim_c, kh: 1, kw: 1, stride_pad: 0, w_off: wq_off, b_off: bq_off, s_off: 0, extra: 0 },
+        // 2: Qh (slot 3) = Transpose(Q slot 2, [0,2,1,3])
+        GraphOp { opcode: OP_TRANSPOSE, act: GRAPH_ACT_NONE, flags: 0, in_slot: 2, in2_slot: 0, in3_slot: 0, in4_slot: 0, out_slot: 3, in_h: 1, in_w: seq_n, in_c: heads, out_h: 1, out_w: heads, out_c: seq_n, oc_pad: 0, kh: head_d, kw: head_d, stride_pad: 0, w_off: 0, b_off: 0, s_off: 0, extra: p_0213 },
+        // 3: K (slot 2) = Gemm(xn slot 1)
+        GraphOp { opcode: OP_GEMM, act: GRAPH_ACT_NONE, flags: 0, in_slot: 1, in2_slot: 0, in3_slot: 0, in4_slot: 0, out_slot: 2, in_h: 1, in_w: seq_n, in_c: dim_c, out_h: 1, out_w: seq_n, out_c: dim_c, oc_pad: dim_c, kh: 1, kw: 1, stride_pad: 0, w_off: wk_off, b_off: bk_off, s_off: 0, extra: 0 },
+        // 4: Kh (slot 4) = Transpose(K slot 2, [0,2,1,3])
+        GraphOp { opcode: OP_TRANSPOSE, act: GRAPH_ACT_NONE, flags: 0, in_slot: 2, in2_slot: 0, in3_slot: 0, in4_slot: 0, out_slot: 4, in_h: 1, in_w: seq_n, in_c: heads, out_h: 1, out_w: heads, out_c: seq_n, oc_pad: 0, kh: head_d, kw: head_d, stride_pad: 0, w_off: 0, b_off: 0, s_off: 0, extra: p_0213 },
+        // 5: V (slot 2) = Gemm(xn slot 1)
+        GraphOp { opcode: OP_GEMM, act: GRAPH_ACT_NONE, flags: 0, in_slot: 1, in2_slot: 0, in3_slot: 0, in4_slot: 0, out_slot: 2, in_h: 1, in_w: seq_n, in_c: dim_c, out_h: 1, out_w: seq_n, out_c: dim_c, oc_pad: dim_c, kh: 1, kw: 1, stride_pad: 0, w_off: wv_off, b_off: bv_off, s_off: 0, extra: 0 },
+        // 6: Vh (slot 5) = Transpose(V slot 2, [0,2,1,3])
+        GraphOp { opcode: OP_TRANSPOSE, act: GRAPH_ACT_NONE, flags: 0, in_slot: 2, in2_slot: 0, in3_slot: 0, in4_slot: 0, out_slot: 5, in_h: 1, in_w: seq_n, in_c: heads, out_h: 1, out_w: heads, out_c: seq_n, oc_pad: 0, kh: head_d, kw: head_d, stride_pad: 0, w_off: 0, b_off: 0, s_off: 0, extra: p_0213 },
+        // 7: Scores (slot 2) = BatchedMatMul(Qh slot 3, Kh slot 4, trans_b | scale) -> [3, 12, 12]
+        GraphOp { opcode: OP_BATCHED_MATMUL, act: GRAPH_ACT_NONE, flags: BMM_FLAG_TRANS_B | BMM_FLAG_HAS_SCALE, in_slot: 3, in2_slot: 4, in3_slot: 0, in4_slot: 0, out_slot: 2, in_h: heads, in_w: seq_n, in_c: head_d, out_h: heads, out_w: seq_n, out_c: seq_n, oc_pad: seq_n, kh: 0, kw: 0, stride_pad: 0, w_off: 0, b_off: 0, s_off: scale_off, extra: 0 },
+        // 8: Attn (slot 2 in-place) = Softmax(Scores slot 2)
+        GraphOp { opcode: OP_SOFTMAX, act: GRAPH_ACT_NONE, flags: 0, in_slot: 2, in2_slot: 0, in3_slot: 0, in4_slot: 0, out_slot: 2, in_h: heads, in_w: seq_n, in_c: seq_n, out_h: heads, out_w: seq_n, out_c: seq_n, oc_pad: seq_n, kh: 0, kw: 0, stride_pad: 0, w_off: 0, b_off: 0, s_off: 0, extra: 0 },
+        // 9: Ctx_h (slot 3) = BatchedMatMul(Attn slot 2, Vh slot 5) -> [3, 12, 8]
+        GraphOp { opcode: OP_BATCHED_MATMUL, act: GRAPH_ACT_NONE, flags: 0, in_slot: 2, in2_slot: 5, in3_slot: 0, in4_slot: 0, out_slot: 3, in_h: heads, in_w: seq_n, in_c: seq_n, out_h: heads, out_w: seq_n, out_c: head_d, oc_pad: head_d, kh: 0, kw: 0, stride_pad: 0, w_off: 0, b_off: 0, s_off: 0, extra: 0 },
+        // 10: Ctx (slot 1) = Transpose(Ctx_h slot 3, [0,2,1,3]) -> [1, 12, 3, 8] == [12, 24]
+        GraphOp { opcode: OP_TRANSPOSE, act: GRAPH_ACT_NONE, flags: 0, in_slot: 3, in2_slot: 0, in3_slot: 0, in4_slot: 0, out_slot: 1, in_h: 1, in_w: heads, in_c: seq_n, out_h: 1, out_w: seq_n, out_c: heads, oc_pad: 0, kh: head_d, kw: head_d, stride_pad: 0, w_off: 0, b_off: 0, s_off: 0, extra: p_0213 },
+        // 11: h1 (slot 4) = Gemm(Ctx slot 1, Wo, bo) + x (slot 0)
+        GraphOp { opcode: OP_GEMM, act: GRAPH_ACT_NONE, flags: GRAPH_FLAG_POST_ACT_RES, in_slot: 1, in2_slot: 0, in3_slot: 0, in4_slot: 0, out_slot: 4, in_h: 1, in_w: seq_n, in_c: dim_c, out_h: 1, out_w: seq_n, out_c: dim_c, oc_pad: dim_c, kh: 1, kw: 1, stride_pad: 0, w_off: wo_off, b_off: bo_off, s_off: 0, extra: 0 },
+        // 12: h1n (slot 1) = LayerNorm2(h1 slot 4)
+        GraphOp { opcode: OP_LAYERNORM, act: GRAPH_ACT_NONE, flags: 0, in_slot: 4, in2_slot: 0, in3_slot: 0, in4_slot: 0, out_slot: 1, in_h: 1, in_w: seq_n, in_c: dim_c, out_h: 1, out_w: seq_n, out_c: dim_c, oc_pad: dim_c, kh: 0, kw: 0, stride_pad: 0, w_off: ln2_g_off, b_off: ln2_b_off, s_off: eps_off, extra: 0 },
+        // 13: ffn1 (slot 2) = Gemm(h1n slot 1, W1, b1, act=GELU) -> [12, 32]
+        GraphOp { opcode: OP_GEMM, act: GRAPH_ACT_GELU, flags: 0, in_slot: 1, in2_slot: 0, in3_slot: 0, in4_slot: 0, out_slot: 2, in_h: 1, in_w: seq_n, in_c: dim_c, out_h: 1, out_w: seq_n, out_c: ffn_d, oc_pad: ffn_d, kh: 1, kw: 1, stride_pad: 0, w_off: w1_off, b_off: bf1_off, s_off: 0, extra: 0 },
+        // 14: out (slot 6) = Gemm(ffn1 slot 2, W2, b2) + h1 (slot 4) -> [12, 24]
+        GraphOp { opcode: OP_GEMM, act: GRAPH_ACT_NONE, flags: GRAPH_FLAG_POST_ACT_RES, in_slot: 2, in2_slot: 4, in3_slot: 0, in4_slot: 0, out_slot: 6, in_h: 1, in_w: seq_n, in_c: ffn_d, out_h: 1, out_w: seq_n, out_c: dim_c, oc_pad: dim_c, kh: 1, kw: 1, stride_pad: 0, w_off: w2_off, b_off: bf2_off, s_off: 0, extra: 0 },
+    ]
+    let ng = [0.0f32; 256]
+    let max_slot = 512u64
+    let model = GraphModel {
+        in_h: 1, in_w: seq_n, in_c: dim_c, head_kind: 2, pre_mode: 0,
+        num_slots: 7, out_slot: 6, out_len: seq_n * dim_c, max_im2col: 64, max_wino: 64,
+        norm_r: ng, norm_g: ng, norm_b: ng, norm_gray: ng,
+        slot_elems: [max_slot, max_slot, max_slot, max_slot, max_slot, max_slot, max_slot],
+        ops, data_f32, data_i16: [], neg_scales: [],
+    }
+    let sc = GraphScratch.for_model(model)
+    defer GraphScratch.release(move sc)
+    let ts_pool = std.sync.Channel.new<GraphThreadScratch>(1)
+    defer std.sync.Channel.release(move ts_pool)
+    let _ = ts_pool.try_send(GraphThreadScratch.new(64, 64))
+    let in_buf = take_slot_buf(sc, 0)
+    for i in 0u64..(seq_n * dim_c) { in_buf[i] = x_in[i] }
+    put_slot_buf(sc, 0, move in_buf)
+
+    // Execute entire Transformer block under @budget(max_heap_allocs: 0)!
+    provide { std.tasks.PoolTasks } {
+        run_transformer_block_zero_alloc(model, sc, ts_pool)
+    }
+
+    // Independent exact f64 reference computation
+    let xn_ref = Vec.with_capacity<f64>(seq_n * dim_c)
+    for _ in 0u64..(seq_n * dim_c) { xn_ref.push(0.0) }
+    for r in 0u64..seq_n {
+        let m = 0.0
+        for c in 0u64..dim_c { m += x_in[r * dim_c + c].to_f64() }
+        m /= dim_c.to_f64()
+        let v = 0.0
+        for c in 0u64..dim_c { let d = x_in[r * dim_c + c].to_f64() - m; v += d * d }
+        let inv = 1.0 / std.f64.sqrt(v / dim_c.to_f64() + eps.to_f64())
+        for c in 0u64..dim_c { xn_ref[r * dim_c + c] = (x_in[r * dim_c + c].to_f64() - m) * inv * g1[c].to_f64() + b1[c].to_f64() }
+    }
+    let q_ref = Vec.with_capacity<f64>(seq_n * dim_c)
+    let k_ref = Vec.with_capacity<f64>(seq_n * dim_c)
+    let v_ref = Vec.with_capacity<f64>(seq_n * dim_c)
+    for r in 0u64..seq_n {
+        for o in 0u64..dim_c {
+            let sq = bq[o].to_f64(); let sk = bk[o].to_f64(); let sv = bv[o].to_f64()
+            for ki in 0u64..dim_c {
+                let xv = xn_ref[r * dim_c + ki]
+                sq += xv * wq[o * dim_c + ki].to_f64()
+                sk += xv * wk[o * dim_c + ki].to_f64()
+                sv += xv * wv[o * dim_c + ki].to_f64()
+            }
+            q_ref.push(sq); k_ref.push(sk); v_ref.push(sv)
+        }
+    }
+    let ctx_ref = Vec.with_capacity<f64>(seq_n * dim_c)
+    for _ in 0u64..(seq_n * dim_c) { ctx_ref.push(0.0) }
+    let inv_sd = 1.0 / std.f64.sqrt(head_d.to_f64())
+    for h in 0u64..heads {
+        for i in 0u64..seq_n {
+            let sc_row = [0.0f64; 12]
+            let mx = -1.0e30
+            for j in 0u64..seq_n {
+                let dot = 0.0
+                for d in 0u64..head_d {
+                    dot += q_ref[i * dim_c + h * head_d + d] * k_ref[j * dim_c + h * head_d + d]
+                }
+                sc_row[j] = dot * inv_sd
+                if sc_row[j] > mx { mx = sc_row[j] }
+            }
+            let sum_e = 0.0
+            for j in 0u64..seq_n { sc_row[j] = std.f64.exp(sc_row[j] - mx); sum_e += sc_row[j] }
+            for j in 0u64..seq_n { sc_row[j] /= sum_e }
+            for d in 0u64..head_d {
+                let acc = 0.0
+                for j in 0u64..seq_n { acc += sc_row[j] * v_ref[j * dim_c + h * head_d + d] }
+                ctx_ref[i * dim_c + h * head_d + d] = acc
+            }
+        }
+    }
+    let h1_ref = Vec.with_capacity<f64>(seq_n * dim_c)
+    for r in 0u64..seq_n {
+        for o in 0u64..dim_c {
+            let s = bo[o].to_f64() + x_in[r * dim_c + o].to_f64()
+            for ki in 0u64..dim_c { s += ctx_ref[r * dim_c + ki] * wo[o * dim_c + ki].to_f64() }
+            h1_ref.push(s)
+        }
+    }
+    let h1n_ref = Vec.with_capacity<f64>(seq_n * dim_c)
+    for _ in 0u64..(seq_n * dim_c) { h1n_ref.push(0.0) }
+    for r in 0u64..seq_n {
+        let m = 0.0
+        for c in 0u64..dim_c { m += h1_ref[r * dim_c + c] }
+        m /= dim_c.to_f64()
+        let v = 0.0
+        for c in 0u64..dim_c { let d = h1_ref[r * dim_c + c] - m; v += d * d }
+        let inv = 1.0 / std.f64.sqrt(v / dim_c.to_f64() + eps.to_f64())
+        for c in 0u64..dim_c { h1n_ref[r * dim_c + c] = (h1_ref[r * dim_c + c] - m) * inv * g2[c].to_f64() + b2[c].to_f64() }
+    }
+    let ffn1_ref = Vec.with_capacity<f64>(seq_n * ffn_d)
+    for r in 0u64..seq_n {
+        for o in 0u64..ffn_d {
+            let s = bf1[o].to_f64()
+            for ki in 0u64..dim_c { s += h1n_ref[r * dim_c + ki] * w1[o * dim_c + ki].to_f64() }
+            ffn1_ref.push(0.5 * s * (1.0 + std.f64.erf(s * 0.7071067811865475244)))
+        }
+    }
+    let out_buf = take_slot_buf(sc, 6)
+    for r in 0u64..seq_n {
+        for o in 0u64..dim_c {
+            let s = bf2[o].to_f64() + h1_ref[r * dim_c + o]
+            for ki in 0u64..ffn_d { s += ffn1_ref[r * ffn_d + ki] * w2[o * ffn_d + ki].to_f64() }
+            let diff = out_buf[r * dim_c + o].to_f64() - s
+            assert diff > -0.0001 && diff < 0.0001
+        }
+    }
+    put_slot_buf(sc, 6, move out_buf)
 }

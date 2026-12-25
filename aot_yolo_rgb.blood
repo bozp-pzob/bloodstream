@@ -824,13 +824,15 @@ pub fn run_aot_yolo_rgb_det_pool_bytes(
     )
 }
 
-// --- Gray8-Fallback Workers on `Video<Rgb24>` (`VNY80004` Turbo & `VNY80005` vpmaddwd) ---
+// --- Gray8-Fallback & Native `VNY80007` (`vpmadd-rgb`) Workers on `Video<Rgb24>` ---
 
 priv fn run_aot_yolo_gray_fallback_det_worker(
     use_vpmadd: bool,
+    use_rgb_stem: bool,
     w_f32: [f32],
     w_i16: [i16],
     neg_sw: [f32],
+    kinds: [u32; 63],
     w_off: [u64; 63],
     s_off: [u64; 63],
     b_off: [u64; 63],
@@ -844,8 +846,13 @@ priv fn run_aot_yolo_gray_fallback_det_worker(
     let pool_cap = if raw_cap > 8 { 8u64 } else { raw_cap }
     let ts_pool = std.sync.Channel.new<TurboThreadScratch>(pool_cap)
     defer std.sync.Channel.release(move ts_pool)
+    let stem_pool = std.sync.Channel.new<RgbStemScratch>(pool_cap)
+    defer std.sync.Channel.release(move stem_pool)
     for _ in 0u64..pool_cap {
         let _ = ts_pool.try_send(TurboThreadScratch.new(size))
+        if use_rgb_stem {
+            let _ = stem_pool.try_send(RgbStemScratch.new(size))
+        }
     }
     let tables = NormTables.imagenet()
     let gray_pool = FramePool.new(Gray8 {})
@@ -882,25 +889,38 @@ priv fn run_aot_yolo_gray_fallback_det_worker(
             lb_pad_y = (size - lb_new_h) / 2
             x_lut = build_resize_lut(fw, lb_new_w)
             y_lut = build_resize_lut(fh, lb_new_h)
-            FramePool.give(mut gray_pool, move gray_buf)
-            gray_buf = FramePool.take(mut gray_pool, fw, fh, 0)
+            if !use_rgb_stem {
+                FramePool.give(mut gray_pool, move gray_buf)
+                gray_buf = FramePool.take(mut gray_pool, fw, fh, 0)
+            }
             cached_w = fw
             cached_h = fh
         }
         let t0 = std.sys.Clock.now()
-        rgb24_to_gray8_into(frame, mut gray_buf)
-        let t1 = std.sys.Clock.now()
+        let t1 = t0
         let p2_len = scratch.p2.len()
-        fused_stem_m0_m1_turbo_gray8(
-            gray_buf.data.view_of(), gray_buf.stride, size,
-            lb_new_w, lb_new_h, lb_pad_x, lb_pad_y,
-            x_lut.view_of(), y_lut.view_of(), tables.gray,
-            w_f32, w_off, b_off, mut scratch.p2.slice_mut(0, p2_len),
-            ts_pool, threads,
-        )
+        if use_rgb_stem {
+            fused_stem_m0_m1_turbo_rgb24(
+                frame.data.view_of(), frame.stride, size,
+                lb_new_w, lb_new_h, lb_pad_x, lb_pad_y,
+                x_lut.view_of(), y_lut.view_of(), tables.gray,
+                w_f32, w_off, b_off, mut scratch.p2.slice_mut(0, p2_len),
+                stem_pool, threads,
+            )
+        } else {
+            rgb24_to_gray8_into(frame, mut gray_buf)
+            t1 = std.sys.Clock.now()
+            fused_stem_m0_m1_turbo_gray8(
+                gray_buf.data.view_of(), gray_buf.stride, size,
+                lb_new_w, lb_new_h, lb_pad_x, lb_pad_y,
+                x_lut.view_of(), y_lut.view_of(), tables.gray,
+                w_f32, w_off, b_off, mut scratch.p2.slice_mut(0, p2_len),
+                ts_pool, threads,
+            )
+        }
         let dets = if use_vpmadd {
-            yolov8_vpmadd_forward_detect_from_p2(
-                w_f32, w_i16, neg_sw, w_off, s_off, b_off, mut scratch, ts_pool,
+            yolov8_vpmadd_forward_detect_from_p2_kinds(
+                w_f32, w_i16, neg_sw, kinds, w_off, s_off, b_off, mut scratch, ts_pool,
                 fw, fh, lb_scale, lb_pad_x, lb_pad_y, threads,
             )
         } else {
@@ -925,9 +945,11 @@ priv fn run_aot_yolo_gray_fallback_det_worker(
 
 priv fn run_aot_yolo_gray_fallback_det_workers(
     use_vpmadd: bool,
+    use_rgb_stem: bool,
     w_f32: [f32],
     w_i16: [i16],
     neg_sw: [f32],
+    kinds: [u32; 63],
     w_off: [u64; 63],
     s_off: [u64; 63],
     b_off: [u64; 63],
@@ -938,21 +960,23 @@ priv fn run_aot_yolo_gray_fallback_det_workers(
     post_ready: std.sync.Channel<RgbDetResult>,
 ) needs { std.sys.Clock, std.tasks.Tasks } {
     if workers <= 1 {
-        run_aot_yolo_gray_fallback_det_worker(use_vpmadd, w_f32, w_i16, neg_sw, w_off, s_off, b_off, size, threads, det_ready, post_ready)
+        run_aot_yolo_gray_fallback_det_worker(use_vpmadd, use_rgb_stem, w_f32, w_i16, neg_sw, kinds, w_off, s_off, b_off, size, threads, det_ready, post_ready)
         return
     }
     scope {
-        let task = fork { run_aot_yolo_gray_fallback_det_worker(use_vpmadd, w_f32, w_i16, neg_sw, w_off, s_off, b_off, size, threads, det_ready, post_ready) }
-        run_aot_yolo_gray_fallback_det_workers(use_vpmadd, w_f32, w_i16, neg_sw, w_off, s_off, b_off, size, workers - 1, threads, det_ready, post_ready)
+        let task = fork { run_aot_yolo_gray_fallback_det_worker(use_vpmadd, use_rgb_stem, w_f32, w_i16, neg_sw, kinds, w_off, s_off, b_off, size, threads, det_ready, post_ready) }
+        run_aot_yolo_gray_fallback_det_workers(use_vpmadd, use_rgb_stem, w_f32, w_i16, neg_sw, kinds, w_off, s_off, b_off, size, workers - 1, threads, det_ready, post_ready)
         std.tasks.Task.join_ok(move task)
     }
 }
 
 priv fn run_aot_yolo_gray_fallback_worker(
     use_vpmadd: bool,
+    use_rgb_stem: bool,
     w_f32: [f32],
     w_i16: [i16],
     neg_sw: [f32],
+    kinds: [u32; 63],
     w_off: [u64; 63],
     s_off: [u64; 63],
     b_off: [u64; 63],
@@ -968,8 +992,13 @@ priv fn run_aot_yolo_gray_fallback_worker(
     let pool_cap = if raw_cap > 8 { 8u64 } else { raw_cap }
     let ts_pool = std.sync.Channel.new<TurboThreadScratch>(pool_cap)
     defer std.sync.Channel.release(move ts_pool)
+    let stem_pool = std.sync.Channel.new<RgbStemScratch>(pool_cap)
+    defer std.sync.Channel.release(move stem_pool)
     for _ in 0u64..pool_cap {
         let _ = ts_pool.try_send(TurboThreadScratch.new(size))
+        if use_rgb_stem {
+            let _ = stem_pool.try_send(RgbStemScratch.new(size))
+        }
     }
     let tables = NormTables.imagenet()
     let gray_pool = FramePool.new(Gray8 {})
@@ -1010,26 +1039,40 @@ priv fn run_aot_yolo_gray_fallback_worker(
             lb_pad_y = (size - lb_new_h) / 2
             x_lut = build_resize_lut(fw, lb_new_w)
             y_lut = build_resize_lut(fh, lb_new_h)
-            FramePool.give(mut gray_pool, move gray_buf)
-            gray_buf = FramePool.take(mut gray_pool, fw, fh, 0)
+            if !use_rgb_stem {
+                FramePool.give(mut gray_pool, move gray_buf)
+                gray_buf = FramePool.take(mut gray_pool, fw, fh, 0)
+            }
             cached_w = fw
             cached_h = fh
         }
         let t0 = std.sys.Clock.now()
-        rgb24_to_gray8_into(frame, mut gray_buf)
-        FrameEdge.recycle(free, move frame)
-        let t1 = std.sys.Clock.now()
+        let t1 = t0
         let p2_len = scratch.p2.len()
-        fused_stem_m0_m1_turbo_gray8(
-            gray_buf.data.view_of(), gray_buf.stride, size,
-            lb_new_w, lb_new_h, lb_pad_x, lb_pad_y,
-            x_lut.view_of(), y_lut.view_of(), tables.gray,
-            w_f32, w_off, b_off, mut scratch.p2.slice_mut(0, p2_len),
-            ts_pool, threads,
-        )
+        if use_rgb_stem {
+            fused_stem_m0_m1_turbo_rgb24(
+                frame.data.view_of(), frame.stride, size,
+                lb_new_w, lb_new_h, lb_pad_x, lb_pad_y,
+                x_lut.view_of(), y_lut.view_of(), tables.gray,
+                w_f32, w_off, b_off, mut scratch.p2.slice_mut(0, p2_len),
+                stem_pool, threads,
+            )
+            FrameEdge.recycle(free, move frame)
+        } else {
+            rgb24_to_gray8_into(frame, mut gray_buf)
+            FrameEdge.recycle(free, move frame)
+            t1 = std.sys.Clock.now()
+            fused_stem_m0_m1_turbo_gray8(
+                gray_buf.data.view_of(), gray_buf.stride, size,
+                lb_new_w, lb_new_h, lb_pad_x, lb_pad_y,
+                x_lut.view_of(), y_lut.view_of(), tables.gray,
+                w_f32, w_off, b_off, mut scratch.p2.slice_mut(0, p2_len),
+                ts_pool, threads,
+            )
+        }
         let dets = if use_vpmadd {
-            yolov8_vpmadd_forward_detect_from_p2(
-                w_f32, w_i16, neg_sw, w_off, s_off, b_off, mut scratch, ts_pool,
+            yolov8_vpmadd_forward_detect_from_p2_kinds(
+                w_f32, w_i16, neg_sw, kinds, w_off, s_off, b_off, mut scratch, ts_pool,
                 fw, fh, lb_scale, lb_pad_x, lb_pad_y, threads,
             )
         } else {
@@ -1062,9 +1105,11 @@ priv fn run_aot_yolo_gray_fallback_worker(
 
 priv fn run_aot_yolo_gray_fallback_workers(
     use_vpmadd: bool,
+    use_rgb_stem: bool,
     w_f32: [f32],
     w_i16: [i16],
     neg_sw: [f32],
+    kinds: [u32; 63],
     w_off: [u64; 63],
     s_off: [u64; 63],
     b_off: [u64; 63],
@@ -1078,17 +1123,17 @@ priv fn run_aot_yolo_gray_fallback_workers(
 ) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Clock, std.tasks.Tasks } {
     if workers <= 1 {
         return run_aot_yolo_gray_fallback_worker(
-            use_vpmadd, w_f32, w_i16, neg_sw, w_off, s_off, b_off, size, threads, metrics_enabled, log_enabled, ready, free,
+            use_vpmadd, use_rgb_stem, w_f32, w_i16, neg_sw, kinds, w_off, s_off, b_off, size, threads, metrics_enabled, log_enabled, ready, free,
         )
     }
     scope {
         let task = fork {
             run_aot_yolo_gray_fallback_worker(
-                use_vpmadd, w_f32, w_i16, neg_sw, w_off, s_off, b_off, size, threads, metrics_enabled, log_enabled, ready, free,
+                use_vpmadd, use_rgb_stem, w_f32, w_i16, neg_sw, kinds, w_off, s_off, b_off, size, threads, metrics_enabled, log_enabled, ready, free,
             )
         }
         let rest = run_aot_yolo_gray_fallback_workers(
-            use_vpmadd, w_f32, w_i16, neg_sw, w_off, s_off, b_off, size, workers - 1, threads, metrics_enabled, log_enabled, ready, free,
+            use_vpmadd, use_rgb_stem, w_f32, w_i16, neg_sw, kinds, w_off, s_off, b_off, size, workers - 1, threads, metrics_enabled, log_enabled, ready, free,
         )
         let first = std.tasks.Task.join_ok(move task)
         merge_infer_results(move first, move rest)
@@ -1097,6 +1142,7 @@ priv fn run_aot_yolo_gray_fallback_workers(
 
 /// Dispatches `--color --aot MODEL.veinsy` (with `--track`/`--osd`):
 /// - `VNY80006`: native 3-channel RGB24 fused stem + Turbo backbone/neck/head.
+/// - `VNY80007`: native 3-channel RGB24 fused stem + 41-layer `vpmaddwd` backbone/neck/head.
 /// - `VNY80004` / `VNY80005`: fast SIMD `rgb24_to_gray8` fallback into Turbo / vpmaddwd.
 pub fn run_aot_yolo_rgb_det_pool(
     weights_path: str,
@@ -1125,22 +1171,23 @@ pub fn run_aot_yolo_rgb_det_pool(
         let weights = YoloTurboWeights.from_bytes(raw.view_of())?
         let empty_i16: Vec<i16> = []
         let empty_f32: Vec<f32> = []
+        let zero_k = [0u32; 63]
         let zero_s = [0u64; 63]
         run_aot_yolo_gray_fallback_det_workers(
-            false, weights.data.view_of(), empty_i16.view_of(), empty_f32.view_of(),
-            weights.w_off, zero_s, weights.b_off, size, workers, eff_threads, det_ready, post_ready,
+            false, false, weights.data.view_of(), empty_i16.view_of(), empty_f32.view_of(),
+            zero_k, weights.w_off, zero_s, weights.b_off, size, workers, eff_threads, det_ready, post_ready,
         )
         return
     }
-    if raw.len() >= 8 && raw[7] == 53u8 {
+    if raw.len() >= 8 && (raw[7] == 53u8 || raw[7] == 55u8) {
         let weights = YoloVpmaddWeights.from_bytes(raw.view_of())?
         run_aot_yolo_gray_fallback_det_workers(
-            true, weights.data_f32.view_of(), weights.data_i16.view_of(), weights.neg_scales.view_of(),
-            weights.w_off, weights.s_off, weights.b_off, size, workers, eff_threads, det_ready, post_ready,
+            true, weights.is_rgb, weights.data_f32.view_of(), weights.data_i16.view_of(), weights.neg_scales.view_of(),
+            weights.kinds, weights.w_off, weights.s_off, weights.b_off, size, workers, eff_threads, det_ready, post_ready,
         )
         return
     }
-    std.sys.Stdio.eprintln("aot-yolo-rgb: unsupported .veinsy magic (expected VNY80006, VNY80004, or VNY80005)")
+    std.sys.Stdio.eprintln("aot-yolo-rgb: unsupported .veinsy magic (expected VNY80006, VNY80007, VNY80004, or VNY80005)")
     fail StreamError {}
 }
 
@@ -1174,24 +1221,25 @@ pub fn run_aot_yolo_rgb_pool(
         let weights = YoloTurboWeights.from_bytes(raw.view_of())?
         let empty_i16: Vec<i16> = []
         let empty_f32: Vec<f32> = []
+        let zero_k = [0u32; 63]
         let zero_s = [0u64; 63]
         let (stats, metrics, rows) = run_aot_yolo_gray_fallback_workers(
-            false, weights.data.view_of(), empty_i16.view_of(), empty_f32.view_of(),
-            weights.w_off, zero_s, weights.b_off, size, workers, eff_threads, metrics_enabled, log_enabled, ready, free,
+            false, false, weights.data.view_of(), empty_i16.view_of(), empty_f32.view_of(),
+            zero_k, weights.w_off, zero_s, weights.b_off, size, workers, eff_threads, metrics_enabled, log_enabled, ready, free,
         )
         write_infer_log(infer_log_path, move rows)?
         return (stats, metrics)
     }
-    if raw.len() >= 8 && raw[7] == 53u8 {
+    if raw.len() >= 8 && (raw[7] == 53u8 || raw[7] == 55u8) {
         let weights = YoloVpmaddWeights.from_bytes(raw.view_of())?
         let (stats, metrics, rows) = run_aot_yolo_gray_fallback_workers(
-            true, weights.data_f32.view_of(), weights.data_i16.view_of(), weights.neg_scales.view_of(),
-            weights.w_off, weights.s_off, weights.b_off, size, workers, eff_threads, metrics_enabled, log_enabled, ready, free,
+            true, weights.is_rgb, weights.data_f32.view_of(), weights.data_i16.view_of(), weights.neg_scales.view_of(),
+            weights.kinds, weights.w_off, weights.s_off, weights.b_off, size, workers, eff_threads, metrics_enabled, log_enabled, ready, free,
         )
         write_infer_log(infer_log_path, move rows)?
         return (stats, metrics)
     }
-    std.sys.Stdio.eprintln("aot-yolo-rgb: unsupported .veinsy magic (expected VNY80006, VNY80004, or VNY80005)")
+    std.sys.Stdio.eprintln("aot-yolo-rgb: unsupported .veinsy magic (expected VNY80006, VNY80007, VNY80004, or VNY80005)")
     fail StreamError {}
 }
 
