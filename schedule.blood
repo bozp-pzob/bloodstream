@@ -228,11 +228,15 @@ pub struct PipelineConfig {
     pub onnx_enabled: bool
     pub onnx_aot: bool
     pub onnx_model: str
+    pub sgie_model: str
     pub infer_log: str
     pub onnx_threads: u32
     pub onnx_workers: u32
     pub aot_size: u64
     pub motion_threshold: u64
+    pub infer_interval: u64
+    pub track: bool
+    pub osd: bool
     pub reconfigs: Vec<ReconfigRule>
 }
 
@@ -294,10 +298,11 @@ pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamE
         let onnx_enabled = false
         let onnx_aot = false
         let onnx_model = ""
+        let sgie_model = ""
         if root.opt_str("onnx")? is .Some(model) {
             if model.is_empty() { fail StreamError {} }
             onnx_enabled = true
-            onnx_aot = model.ends_with(".veinsw") || model.ends_with(".veinsy")
+            onnx_aot = model.ends_with(".veinsw") || model.ends_with(".veinsy") || model.ends_with(".veinsm")
             onnx_model = model
         }
         if root.opt_str("aot")? is .Some(model) {
@@ -305,6 +310,10 @@ pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamE
             onnx_enabled = true
             onnx_aot = true
             onnx_model = model
+        }
+        if root.opt_str("sgie")? is .Some(model) {
+            if model.is_empty() { fail StreamError {} }
+            sgie_model = model
         }
         let onnx_threads_u64 = root.u64_or("onnx_threads", 0)?
         if onnx_threads_u64 > 64 { fail StreamError {} }
@@ -316,6 +325,10 @@ pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamE
         if aot_size < 64 || aot_size > 2048 || aot_size % 32 != 0 { fail StreamError {} }
         let motion_threshold = root.u64_or("motion_threshold", 0)?
         if motion_threshold > 1000 { fail StreamError {} }
+        let infer_interval = root.u64_or("infer_interval", 1)?
+        if infer_interval == 0 || infer_interval > 64 { fail StreamError {} }
+        let track = root.bool_or("track", false)?
+        let osd = root.bool_or("osd", false)?
         let infer_log = ""
         if root.opt_str("infer_log")? is .Some(p) {
             if p.is_empty() { fail StreamError {} }
@@ -357,11 +370,15 @@ pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamE
             onnx_enabled,
             onnx_aot,
             onnx_model,
+            sgie_model,
             infer_log,
             onnx_threads,
             onnx_workers,
             aot_size,
             motion_threshold,
+            infer_interval,
+            track,
+            osd,
             reconfigs,
         }
     } catch {
@@ -421,6 +438,9 @@ test "pipeline json config parses full graph, metrics, and live reconfig rules" 
       "output": "out.ppm",
       "metrics": true,
       "av_sync": true,
+      "track": true,
+      "osd": true,
+      "infer_interval": 3,
       "filter": "brighten:20,invert",
       "tee": "threshold:100=mask.pgm",
       "reconfig": [
@@ -434,6 +454,7 @@ test "pipeline json config parses full graph, metrics, and live reconfig rules" 
     assert cfg.has_count && cfg.count == 45
     assert cfg.has_output && cfg.output == "out.ppm"
     assert cfg.metrics && cfg.av_sync && cfg.filter_set && cfg.filters.len() == 2
+    assert cfg.track && cfg.osd && cfg.infer_interval == 3
     assert cfg.tee_enabled && cfg.tee_output == "mask.pgm" && cfg.tee_filters.len() == 1
     assert cfg.reconfigs.len() == 2
     assert cfg.reconfigs[0].at_frame == 10 && cfg.reconfigs[0].filters[0] == .Darken { delta: 15 }
@@ -441,6 +462,8 @@ test "pipeline json config parses full graph, metrics, and live reconfig rules" 
 
     assert (try { parse_pipeline_config("[]")? }).is_err()
     assert (try { parse_pipeline_config("{\"count\": 0}")? }).is_err()
+    assert (try { parse_pipeline_config("{\"infer_interval\": 0}")? }).is_err()
+    assert (try { parse_pipeline_config("{\"infer_interval\": 65}")? }).is_err()
     assert (try { parse_pipeline_config("{\"reconfig\": [{\"at\": 0, \"filter\": \"invert\"}]}")? }).is_err()
     assert (try { parse_pipeline_config("{\"filter\": \"bogus\"}")? }).is_err()
 }

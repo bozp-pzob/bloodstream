@@ -1,0 +1,643 @@
+namespace veins
+
+/// Fixed ring-buffer length for per-track trajectory trail points.
+pub const TRACK_TRAIL_CAP: u64 = 16
+
+/// Tracked object bounding box with persistent ID, Kalman-smoothed geometry,
+/// lifecycle counters, and fixed-size trajectory trail ring buffer (zero heap allocs).
+@derive(Eq)
+pub struct TrackedBox {
+    pub track_id: u64
+    pub cls: u64
+    pub score_milli: i64
+    pub x1: i64
+    pub y1: i64
+    pub x2: i64
+    pub y2: i64
+    pub age: u64
+    pub hits: u64
+    pub time_since_update: u64
+    pub trail_len: u64
+    pub trail_head: u64
+    pub trail_x: [i32; 16]
+    pub trail_y: [i32; 16]
+}
+
+/// Wraps an untracked `DetBox` as a `TrackedBox` (`track_id = 0`) for OSD rendering
+/// when `--osd` is enabled without `--track`.
+pub fn TrackedBox.from_det(d: DetBox) -> TrackedBox {
+    TrackedBox {
+        track_id: 0,
+        cls: d.cls,
+        score_milli: d.score_milli,
+        x1: d.x1,
+        y1: d.y1,
+        x2: d.x2,
+        y2: d.y2,
+        age: 1,
+        hits: 1,
+        time_since_update: 0,
+        trail_len: 0,
+        trail_head: 0,
+        trail_x: [0i32; 16],
+        trail_y: [0i32; 16],
+    }
+}
+
+/// Clones a `TrackedBox` value without implicit `Copy` (zero heap allocations).
+pub fn TrackedBox.copy_box(b: TrackedBox) -> TrackedBox {
+    TrackedBox {
+        track_id: b.track_id,
+        cls: b.cls,
+        score_milli: b.score_milli,
+        x1: b.x1,
+        y1: b.y1,
+        x2: b.x2,
+        y2: b.y2,
+        age: b.age,
+        hits: b.hits,
+        time_since_update: b.time_since_update,
+        trail_len: b.trail_len,
+        trail_head: b.trail_head,
+        trail_x: b.trail_x,
+        trail_y: b.trail_y,
+    }
+}
+
+/// Returns the `idx`-th oldest trajectory point `(cx, cy)` (`0 <= idx < b.trail_len`).
+pub fn TrackedBox.trail_point(b: TrackedBox, idx: u64) -> (i64, i64) {
+    let start = if b.trail_len < TRACK_TRAIL_CAP { 0u64 } else { b.trail_head }
+    let pos = (start + idx) % TRACK_TRAIL_CAP
+    (b.trail_x[pos].to_i64(), b.trail_y[pos].to_i64())
+}
+
+/// Configuration for the ByteTrack + Constant-Velocity Kalman multi-object tracker.
+@derive(Copy)
+pub struct TrackerConfig {
+    pub high_thresh_milli: i64
+    pub low_thresh_milli: i64
+    pub iou_thresh_high: f64
+    pub iou_thresh_low: f64
+    pub max_age: u64
+    pub min_hits: u64
+    pub max_tracks: u64
+    pub max_dets: u64
+}
+
+pub fn TrackerConfig.default() -> TrackerConfig {
+    TrackerConfig {
+        high_thresh_milli: 450,
+        low_thresh_milli: 250,
+        iou_thresh_high: 0.25,
+        iou_thresh_low: 0.20,
+        max_age: 30,
+        min_hits: 1,
+        max_tracks: 128,
+        max_dets: 128,
+    }
+}
+
+/// Internal constant-velocity Kalman filter track state `(cx, cy, w, h, vx, vy)`.
+priv struct TrackState {
+    track_id: u64
+    cls: u64
+    score_milli: i64
+    cx: f64
+    cy: f64
+    w: f64
+    h: f64
+    vx: f64
+    vy: f64
+    px: f64
+    pv_x: f64
+    pxv: f64
+    py: f64
+    pv_y: f64
+    pyv: f64
+    pw: f64
+    ph: f64
+    age: u64
+    hits: u64
+    time_since_update: u64
+    visible: bool
+    trail_len: u64
+    trail_head: u64
+    trail_x: [i32; 16]
+    trail_y: [i32; 16]
+}
+
+priv fn push_trail_point(mut st: TrackState, cx: f64, cy: f64) {
+    let idx = st.trail_head
+    st.trail_x[idx] = (cx + 0.5).to_i32()
+    st.trail_y[idx] = (cy + 0.5).to_i32()
+    st.trail_head = (idx + 1) % TRACK_TRAIL_CAP
+    if st.trail_len < TRACK_TRAIL_CAP {
+        st.trail_len += 1
+    }
+}
+
+priv fn copy_track_state(src: TrackState) -> TrackState {
+    TrackState {
+        track_id: src.track_id,
+        cls: src.cls,
+        score_milli: src.score_milli,
+        cx: src.cx,
+        cy: src.cy,
+        w: src.w,
+        h: src.h,
+        vx: src.vx,
+        vy: src.vy,
+        px: src.px,
+        pv_x: src.pv_x,
+        pxv: src.pxv,
+        py: src.py,
+        pv_y: src.pv_y,
+        pyv: src.pyv,
+        pw: src.pw,
+        ph: src.ph,
+        age: src.age,
+        hits: src.hits,
+        time_since_update: src.time_since_update,
+        visible: src.visible,
+        trail_len: src.trail_len,
+        trail_head: src.trail_head,
+        trail_x: src.trail_x,
+        trail_y: src.trail_y,
+    }
+}
+
+priv fn track_state_from_det(track_id: u64, d: DetBox, min_hits: u64) -> TrackState {
+    let w = (d.x2 - d.x1).to_f64()
+    let h = (d.y2 - d.y1).to_f64()
+    let cx = d.x1.to_f64() + w * 0.5
+    let cy = d.y1.to_f64() + h * 0.5
+    let st = TrackState {
+        track_id,
+        cls: d.cls,
+        score_milli: d.score_milli,
+        cx,
+        cy,
+        w: if w < 2.0 { 2.0 } else { w },
+        h: if h < 2.0 { 2.0 } else { h },
+        vx: 0.0,
+        vy: 0.0,
+        px: 10.0,
+        pv_x: 100.0,
+        pxv: 0.0,
+        py: 10.0,
+        pv_y: 100.0,
+        pyv: 0.0,
+        pw: 25.0,
+        ph: 25.0,
+        age: 1,
+        hits: 1,
+        time_since_update: 0,
+        visible: 1 >= min_hits,
+        trail_len: 0,
+        trail_head: 0,
+        trail_x: [0i32; 16],
+        trail_y: [0i32; 16],
+    }
+    push_trail_point(mut st, cx, cy)
+    st
+}
+
+priv fn kalman_predict(mut st: TrackState) {
+    let q_pos = 1.0
+    let q_vel = 0.25
+    let q_size = 0.5
+
+    st.cx += st.vx
+    st.cy += st.vy
+
+    let px_new = st.px + 2.0 * st.pxv + st.pv_x + q_pos
+    let pxv_new = st.pxv + st.pv_x
+    let pv_x_new = st.pv_x + q_vel
+    st.px = px_new
+    st.pxv = pxv_new
+    st.pv_x = pv_x_new
+
+    let py_new = st.py + 2.0 * st.pyv + st.pv_y + q_pos
+    let pyv_new = st.pyv + st.pv_y
+    let pv_y_new = st.pv_y + q_vel
+    st.py = py_new
+    st.pyv = pyv_new
+    st.pv_y = pv_y_new
+
+    st.pw += q_size
+    st.ph += q_size
+    st.age += 1
+    st.time_since_update += 1
+}
+
+priv fn kalman_update(mut st: TrackState, d: DetBox, min_hits: u64) {
+    let r_pos = 4.0
+    let r_size = 9.0
+
+    let z_w = (d.x2 - d.x1).to_f64()
+    let z_h = (d.y2 - d.y1).to_f64()
+    let z_cx = d.x1.to_f64() + z_w * 0.5
+    let z_cy = d.y1.to_f64() + z_h * 0.5
+
+    // X axis update
+    let yx = z_cx - st.cx
+    let sx = st.px + r_pos
+    let kx0 = st.px / sx
+    let kx1 = st.pxv / sx
+    st.cx += kx0 * yx
+    st.vx += kx1 * yx
+    let old_pxv = st.pxv
+    st.px = (1.0 - kx0) * st.px
+    st.pxv = (1.0 - kx0) * old_pxv
+    let new_pv_x = st.pv_x - kx1 * old_pxv
+    st.pv_x = if new_pv_x < 0.0001 { 0.0001 } else { new_pv_x }
+
+    // Y axis update
+    let yy = z_cy - st.cy
+    let sy = st.py + r_pos
+    let ky0 = st.py / sy
+    let ky1 = st.pyv / sy
+    st.cy += ky0 * yy
+    st.vy += ky1 * yy
+    let old_pyv = st.pyv
+    st.py = (1.0 - ky0) * st.py
+    st.pyv = (1.0 - ky0) * old_pyv
+    let new_pv_y = st.pv_y - ky1 * old_pyv
+    st.pv_y = if new_pv_y < 0.0001 { 0.0001 } else { new_pv_y }
+
+    // Box size 1D Kalman smoothing
+    let kw = st.pw / (st.pw + r_size)
+    st.w += kw * (z_w - st.w)
+    if st.w < 2.0 { st.w = 2.0 }
+    st.pw = (1.0 - kw) * st.pw
+
+    let kh = st.ph / (st.ph + r_size)
+    st.h += kh * (z_h - st.h)
+    if st.h < 2.0 { st.h = 2.0 }
+    st.ph = (1.0 - kh) * st.ph
+
+    st.score_milli = d.score_milli
+    st.time_since_update = 0
+    st.hits += 1
+    st.visible = st.hits >= min_hits
+    push_trail_point(mut st, st.cx, st.cy)
+}
+
+priv fn round_i64(v: f64) -> i64 {
+    if v >= 0.0 { (v + 0.5).to_i64() } else { (v - 0.5).to_i64() }
+}
+
+priv fn track_to_box(st: TrackState) -> TrackedBox {
+    let half_w = st.w * 0.5
+    let half_h = st.h * 0.5
+    let x1 = round_i64(st.cx - half_w)
+    let y1 = round_i64(st.cy - half_h)
+    let x2 = round_i64(st.cx + half_w)
+    let y2 = round_i64(st.cy + half_h)
+    let clamped_x2 = if x2 <= x1 { x1 + 1 } else { x2 }
+    let clamped_y2 = if y2 <= y1 { y1 + 1 } else { y2 }
+    TrackedBox {
+        track_id: st.track_id,
+        cls: st.cls,
+        score_milli: st.score_milli,
+        x1,
+        y1,
+        x2: clamped_x2,
+        y2: clamped_y2,
+        age: st.age,
+        hits: st.hits,
+        time_since_update: st.time_since_update,
+        trail_len: st.trail_len,
+        trail_head: st.trail_head,
+        trail_x: st.trail_x,
+        trail_y: st.trail_y,
+    }
+}
+
+priv fn state_det_iou(st: TrackState, d: DetBox) -> f64 {
+    let half_w = st.w * 0.5
+    let half_h = st.h * 0.5
+    let ax1 = st.cx - half_w
+    let ay1 = st.cy - half_h
+    let ax2 = st.cx + half_w
+    let ay2 = st.cy + half_h
+    let bx1 = d.x1.to_f64()
+    let by1 = d.y1.to_f64()
+    let bx2 = d.x2.to_f64()
+    let by2 = d.y2.to_f64()
+    let ix1 = if ax1 > bx1 { ax1 } else { bx1 }
+    let iy1 = if ay1 > by1 { ay1 } else { by1 }
+    let ix2 = if ax2 < bx2 { ax2 } else { bx2 }
+    let iy2 = if ay2 < by2 { ay2 } else { by2 }
+    if ix2 <= ix1 || iy2 <= iy1 { return 0.0 }
+    let inter = (ix2 - ix1) * (iy2 - iy1)
+    let area_a = (ax2 - ax1) * (ay2 - ay1)
+    let area_b = (bx2 - bx1) * (by2 - by1)
+    let uni = area_a + area_b - inter
+    if uni <= 0.0 { 0.0 } else { inter / uni }
+}
+
+/// Pure-Blood ByteTrack-style multi-object tracker with constant-velocity Kalman
+/// state prediction and zero steady-state heap allocations.
+pub struct Tracker {
+    pub cfg: TrackerConfig
+    pub next_id: u64
+    priv tracks: Vec<TrackState>
+    priv track_matched: Vec<u8>
+    priv det_used: Vec<u8>
+    priv hi_dets: Vec<u64>
+    priv lo_dets: Vec<u64>
+}
+
+pub fn Tracker.with_config(cfg: TrackerConfig) -> Tracker {
+    let max_t = if cfg.max_tracks > 0 { cfg.max_tracks } else { 128u64 }
+    let max_d = if cfg.max_dets > 0 { cfg.max_dets } else { 128u64 }
+    let tracks = Vec.with_capacity<TrackState>(max_t)
+    let track_matched = Vec.with_capacity_u8(max_t)
+    let det_used = Vec.with_capacity_u8(max_d)
+    let hi_dets = Vec.with_capacity<u64>(max_d)
+    let lo_dets = Vec.with_capacity<u64>(max_d)
+    Tracker {
+        cfg,
+        next_id: 0,
+        tracks,
+        track_matched,
+        det_used,
+        hi_dets,
+        lo_dets,
+    }
+}
+
+pub fn Tracker.new() -> Tracker {
+    Tracker.with_config(TrackerConfig.default())
+}
+
+/// Greedily matches candidate detections (`cand_dets`) against unmatched tracks
+/// of the same class above `iou_thresh`. Zero heap allocations.
+priv fn associate_stage(
+    mut t: Tracker,
+    dets: [DetBox],
+    cand_dets: [u64],
+    iou_thresh: f64,
+) {
+    let n_tracks = t.tracks.len()
+    let n_cands = cand_dets.len()
+    if n_tracks == 0 || n_cands == 0 { return }
+
+    loop {
+        let best_iou = iou_thresh
+        let best_ti = n_tracks
+        let best_di = dets.len()
+        for ci in 0u64..n_cands {
+            let di = cand_dets[ci]
+            if t.det_used[di] != 0u8 { continue }
+            let det = dets[di]
+            for ti in 0u64..n_tracks {
+                if t.track_matched[ti] != 0u8 { continue }
+                if t.tracks[ti].cls != det.cls { continue }
+                let iou = state_det_iou(t.tracks[ti], det)
+                if iou >= best_iou && (best_ti == n_tracks || iou > best_iou) {
+                    best_iou = iou
+                    best_ti = ti
+                    best_di = di
+                }
+            }
+        }
+        if best_ti == n_tracks { break }
+        kalman_update(mut t.tracks[best_ti], dets[best_di], t.cfg.min_hits)
+        t.track_matched[best_ti] = 1u8
+        t.det_used[best_di] = 1u8
+    }
+}
+
+/// Advances all active tracks by 1 frame via constant-velocity Kalman prediction
+/// and writes currently visible tracks into `out`. Used on skipped
+/// `--infer-interval N` frames; allocates zero heap memory once `out` has capacity
+/// `>= cfg.max_tracks`.
+pub fn Tracker.predict_into(mut t: Tracker, mut out: Vec<TrackedBox>) {
+    out.clear()
+    let n = t.tracks.len()
+    for i in 0u64..n {
+        kalman_predict(mut t.tracks[i])
+        if t.tracks[i].visible {
+            let cx = t.tracks[i].cx
+            let cy = t.tracks[i].cy
+            push_trail_point(mut t.tracks[i], cx, cy)
+            out.push(track_to_box(t.tracks[i]))
+        }
+    }
+}
+
+/// Runs Kalman prediction, two-stage ByteTrack greedy IoU association (high-conf
+/// `>= high_thresh_milli` first, then low-conf `>= low_thresh_milli` against
+/// remaining unmatched tracks), birth/pruning, and writes visible `TrackedBox`es
+/// into `out`. Allocates zero heap memory once `out` has capacity `>= cfg.max_tracks`.
+pub fn Tracker.update_into(mut t: Tracker, dets: [DetBox], mut out: Vec<TrackedBox>) {
+    out.clear()
+
+    // 1. Predict all existing tracks forward by 1 frame.
+    let n_tracks = t.tracks.len()
+    t.track_matched.clear()
+    for i in 0u64..n_tracks {
+        kalman_predict(mut t.tracks[i])
+        t.track_matched.push(0u8)
+    }
+
+    // 2. Partition detections into high-conf and low-conf sets.
+    let n_dets = if dets.len() > t.cfg.max_dets { t.cfg.max_dets } else { dets.len() }
+    t.det_used.clear()
+    t.hi_dets.clear()
+    t.lo_dets.clear()
+    for i in 0u64..n_dets {
+        t.det_used.push(0u8)
+        let s = dets[i].score_milli
+        if s >= t.cfg.high_thresh_milli {
+            t.hi_dets.push(i)
+        } else if s >= t.cfg.low_thresh_milli {
+            t.lo_dets.push(i)
+        }
+    }
+
+    // 3. Stage 1: match high-confidence detections against all active tracks.
+    let hi_count = t.hi_dets.len()
+    if hi_count > 0 && n_tracks > 0 {
+        let hi_arr = [0u64; 128]
+        let lim = if hi_count > 128 { 128u64 } else { hi_count }
+        for i in 0u64..lim { hi_arr[i] = t.hi_dets[i] }
+        associate_stage(mut t, dets, hi_arr[0..lim], t.cfg.iou_thresh_high)
+    }
+
+    // 4. Stage 2: match low-confidence detections against remaining unmatched tracks.
+    let lo_count = t.lo_dets.len()
+    if lo_count > 0 && n_tracks > 0 {
+        let lo_arr = [0u64; 128]
+        let lim = if lo_count > 128 { 128u64 } else { lo_count }
+        for i in 0u64..lim { lo_arr[i] = t.lo_dets[i] }
+        associate_stage(mut t, dets, lo_arr[0..lim], t.cfg.iou_thresh_low)
+    }
+
+    // 5. Mark unmatched tracks hidden (still alive for occlusion recovery) and prune expired tracks.
+    let write = 0u64
+    for i in 0u64..n_tracks {
+        if t.track_matched[i] == 0u8 {
+            t.tracks[i].visible = false
+        }
+        if t.tracks[i].time_since_update <= t.cfg.max_age {
+            if write != i {
+                t.tracks[write] = copy_track_state(t.tracks[i])
+            }
+            write += 1
+        }
+    }
+    while t.tracks.len() > write {
+        let _ = t.tracks.try_pop()
+    }
+
+    // 6. Spawn new tracks for unmatched high-confidence detections.
+    for ci in 0u64..hi_count {
+        let di = t.hi_dets[ci]
+        if t.det_used[di] != 0u8 { continue }
+        if t.tracks.len() >= t.cfg.max_tracks { break }
+        t.next_id += 1
+        let fresh = track_state_from_det(t.next_id, dets[di], t.cfg.min_hits)
+        t.tracks.push(move fresh)
+    }
+
+    // 7. Emit visible tracks.
+    for i in 0u64..t.tracks.len() {
+        if t.tracks[i].visible {
+            out.push(track_to_box(t.tracks[i]))
+        }
+    }
+}
+
+/// Formats one JSONL inference log line including persistent `track_id` fields.
+pub fn format_tracked_log_line(
+    pts_us: i64,
+    src_w: u64,
+    src_h: u64,
+    pre_us: u64,
+    inf_us: u64,
+    tracks: [TrackedBox],
+) -> str {
+    let out = "{\"pts_us\":${pts_us},\"w\":${src_w},\"h\":${src_h},\"preprocess_us\":${pre_us},\"infer_us\":${inf_us},\"tracks\":["
+    for i in 0u64..tracks.len() {
+        let b = tracks[i]
+        let sep = if i == 0 { "" } else { "," }
+        out = "${out}${sep}{\"track_id\":${b.track_id},\"cls\":${b.cls},\"score_milli\":${b.score_milli},\"x1\":${b.x1},\"y1\":${b.y1},\"x2\":${b.x2},\"y2\":${b.y2}}"
+    }
+    "${out}]}\n"
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "tracker preserves track ID across smooth motion and records trail" {
+    let tr = Tracker.new()
+    let out = Vec.with_capacity<TrackedBox>(16)
+    let id0 = 0u64
+    for step in 0u64..10 {
+        let x = 100i64 + (step * 10).to_i64()
+        let y = 200i64 + (step * 4).to_i64()
+        let dets: [DetBox; 1] = [DetBox { cls: 2, score_milli: 850, x1: x, y1: y, x2: x + 80, y2: y + 60 }]
+        tr.update_into(dets, mut out)
+        assert out.len() == 1
+        if step == 0 {
+            id0 = out[0].track_id
+            assert id0 == 1
+        } else {
+            assert out[0].track_id == id0
+        }
+        assert out[0].hits == step + 1
+        assert out[0].trail_len == step + 1
+    }
+}
+
+test "tracker recovers original track ID after brief occlusion and low-conf reappearance" {
+    let tr = Tracker.new()
+    let out = Vec.with_capacity<TrackedBox>(16)
+    // Frames 0..4: steady rightward motion (+8 px/frame)
+    for step in 0u64..5 {
+        let x = 50i64 + (step * 8).to_i64()
+        let dets: [DetBox; 1] = [DetBox { cls: 0, score_milli: 900, x1: x, y1: 100, x2: x + 60, y2: 220 }]
+        tr.update_into(dets, mut out)
+        assert out.len() == 1 && out[0].track_id == 1
+    }
+    // Frames 5..6: full occlusion (zero detections)
+    let empty: [DetBox; 0] = []
+    tr.update_into(empty, mut out)
+    assert out.len() == 0
+    tr.update_into(empty, mut out)
+    assert out.len() == 0
+    assert tr.tracks.len() == 1
+
+    // Frame 7: object reappears at predicted location with LOW confidence (320 milli -> ByteTrack stage 2!)
+    let x7 = 50i64 + 7 * 8
+    let low_dets: [DetBox; 1] = [DetBox { cls: 0, score_milli: 320, x1: x7, y1: 100, x2: x7 + 60, y2: 220 }]
+    tr.update_into(low_dets, mut out)
+    assert out.len() == 1
+    assert out[0].track_id == 1
+    assert out[0].score_milli == 320
+    assert out[0].time_since_update == 0
+}
+
+test "tracker kalman predict accurately extrapolates skipped interval frames" {
+    let tr = Tracker.new()
+    let out = Vec.with_capacity<TrackedBox>(16)
+    // Train velocity: +12 px/frame in X, +6 px/frame in Y over 6 frames.
+    for step in 0u64..6 {
+        let x = 100i64 + (step * 12).to_i64()
+        let y = 50i64 + (step * 6).to_i64()
+        let dets: [DetBox; 1] = [DetBox { cls: 2, score_milli: 880, x1: x, y1: y, x2: x + 100, y2: y + 80 }]
+        tr.update_into(dets, mut out)
+        assert out.len() == 1 && out[0].track_id == 1
+    }
+    // Predict 3 skipped frames (steps 6, 7, 8) without running detector.
+    tr.predict_into(mut out)
+    assert out.len() == 1
+    tr.predict_into(mut out)
+    assert out.len() == 1
+    tr.predict_into(mut out)
+    assert out.len() == 1 && out[0].track_id == 1
+    // True x1 at step 8 is 100 + 8 * 12 = 196; true y1 is 50 + 8 * 6 = 98.
+    let dx = if out[0].x1 > 196 { out[0].x1 - 196 } else { 196 - out[0].x1 }
+    let dy = if out[0].y1 > 98 { out[0].y1 - 98 } else { 98 - out[0].y1 }
+    assert dx <= 4 && dy <= 3
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_tracker_steady_state(
+    mut tr: Tracker,
+    dets_a: [DetBox],
+    dets_b: [DetBox],
+    mut out: Vec<TrackedBox>,
+) {
+    tr.update_into(dets_a, mut out)
+    tr.predict_into(mut out)
+    tr.predict_into(mut out)
+    tr.update_into(dets_b, mut out)
+}
+
+test "tracker update_into and predict_into allocate zero heap in steady state" {
+    let tr = Tracker.new()
+    let out = Vec.with_capacity<TrackedBox>(128)
+    let dets0: [DetBox; 2] = [
+        DetBox { cls: 0, score_milli: 820, x1: 20, y1: 30, x2: 80, y2: 150 },
+        DetBox { cls: 2, score_milli: 760, x1: 200, y1: 120, x2: 340, y2: 220 },
+    ]
+    let dets1: [DetBox; 2] = [
+        DetBox { cls: 0, score_milli: 830, x1: 26, y1: 32, x2: 86, y2: 152 },
+        DetBox { cls: 2, score_milli: 770, x1: 212, y1: 120, x2: 352, y2: 220 },
+    ]
+    let dets2: [DetBox; 2] = [
+        DetBox { cls: 0, score_milli: 810, x1: 44, y1: 38, x2: 104, y2: 158 },
+        DetBox { cls: 2, score_milli: 750, x1: 248, y1: 120, x2: 388, y2: 220 },
+    ]
+    // Warm up tracks on frame 0, then verify steady-state update + 2x predict + update is 0 heap allocs.
+    tr.update_into(dets0, mut out)
+    assert out.len() == 2
+    run_tracker_steady_state(mut tr, dets1, dets2, mut out)
+    assert out.len() == 2
+    assert out[0].track_id == 1 && out[1].track_id == 2
+}

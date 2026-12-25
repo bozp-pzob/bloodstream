@@ -1,0 +1,751 @@
+namespace veins
+
+/// RGB color triplet used by the Pure-Blood SIMD On-Screen Display (`osd.blood`).
+@derive(Copy, Eq)
+pub struct Rgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+/// Companion namespace for the Pure-Blood SIMD On-Screen Display (`nvdsosd` equivalent).
+/// Renders crisp 2px bounding boxes, embedded 5x7 ASCII bitmap labels, trajectory
+/// trail dots, and a translucent HUD bar in-place on `Video<Gray8>` and `Video<RGBA>`
+/// with zero heap allocations.
+@derive(Copy)
+pub struct Osd {}
+
+/// High-contrast 16-color palette indexed by COCO class ID.
+pub fn osd_class_color(cls: u64) -> Rgb {
+    match cls % 16 {
+        0 => Rgb { r: 46, g: 230, b: 112 },   // person: emerald
+        1 => Rgb { r: 30, g: 215, b: 250 },   // bicycle: cyan
+        2 => Rgb { r: 255, g: 168, b: 24 },   // car: amber
+        3 => Rgb { r: 255, g: 72, b: 168 },   // motorcycle: hot pink
+        4 => Rgb { r: 120, g: 185, b: 255 },  // airplane: sky
+        5 => Rgb { r: 210, g: 82, b: 255 },   // bus: magenta
+        6 => Rgb { r: 255, g: 224, b: 48 },   // train: yellow
+        7 => Rgb { r: 255, g: 78, b: 64 },    // truck: coral red
+        8 => Rgb { r: 64, g: 170, b: 255 },   // boat: azure
+        9 => Rgb { r: 255, g: 120, b: 40 },   // traffic light: orange
+        10 => Rgb { r: 150, g: 240, b: 60 },  // lime
+        11 => Rgb { r: 255, g: 100, b: 210 }, // rose
+        12 => Rgb { r: 70, g: 235, b: 195 },  // mint
+        13 => Rgb { r: 245, g: 195, b: 85 },  // gold
+        14 => Rgb { r: 115, g: 145, b: 255 }, // bird: periwinkle
+        _ => Rgb { r: 200, g: 225, b: 255 },  // default: ice
+    }
+}
+
+/// Compact COCO 80-class name table (zero heap allocations).
+pub fn coco_class_name(cls: u64) -> str {
+    match cls {
+        0 => "person",
+        1 => "bicycle",
+        2 => "car",
+        3 => "moto",
+        4 => "airplane",
+        5 => "bus",
+        6 => "train",
+        7 => "truck",
+        8 => "boat",
+        9 => "light",
+        10 => "hydrant",
+        11 => "stop",
+        12 => "meter",
+        13 => "bench",
+        14 => "bird",
+        15 => "cat",
+        16 => "dog",
+        17 => "horse",
+        18 => "sheep",
+        19 => "cow",
+        20 => "elephant",
+        21 => "bear",
+        22 => "zebra",
+        23 => "giraffe",
+        24 => "backpack",
+        25 => "umbrella",
+        26 => "handbag",
+        27 => "tie",
+        28 => "suitcase",
+        29 => "frisbee",
+        30 => "skis",
+        31 => "sboard",
+        32 => "ball",
+        33 => "kite",
+        34 => "bat",
+        35 => "glove",
+        36 => "skate",
+        37 => "surf",
+        38 => "racket",
+        39 => "bottle",
+        40 => "wine",
+        41 => "cup",
+        42 => "fork",
+        43 => "knife",
+        44 => "spoon",
+        45 => "bowl",
+        46 => "banana",
+        47 => "apple",
+        48 => "sandwich",
+        49 => "orange",
+        50 => "broccoli",
+        51 => "carrot",
+        52 => "hotdog",
+        53 => "pizza",
+        54 => "donut",
+        55 => "cake",
+        56 => "chair",
+        57 => "couch",
+        58 => "plant",
+        59 => "bed",
+        60 => "table",
+        61 => "toilet",
+        62 => "tv",
+        63 => "laptop",
+        64 => "mouse",
+        65 => "remote",
+        66 => "keyboard",
+        67 => "phone",
+        68 => "micro",
+        69 => "oven",
+        70 => "toaster",
+        71 => "sink",
+        72 => "fridge",
+        73 => "book",
+        74 => "clock",
+        75 => "vase",
+        76 => "scissors",
+        77 => "teddy",
+        78 => "dryer",
+        79 => "brush",
+        _ => "obj",
+    }
+}
+
+/// Packs 7 rows of 5-bit glyph bitmaps into a single `u64` (row 0 in bits 0..4,
+/// bit 4 = left-most pixel, bit 0 = right-most pixel).
+priv fn pack5x7(r0: u64, r1: u64, r2: u64, r3: u64, r4: u64, r5: u64, r6: u64) -> u64 {
+    r0 | (r1 << 5) | (r2 << 10) | (r3 << 15) | (r4 << 20) | (r5 << 25) | (r6 << 30)
+}
+
+/// Pure-Blood 5x7 bitmap ASCII font (digits `0-9`, `A-Z`, `#`, `%`, `:`, `.`, `-`, `|`, `/`, space).
+priv fn glyph_5x7(raw_ch: u8) -> u64 {
+    let ch = if raw_ch >= 97u8 && raw_ch <= 122u8 { raw_ch - 32u8 } else { raw_ch }
+    match ch {
+        // ' '
+        32u8 => 0u64,
+        // '#'
+        35u8 => pack5x7(10, 31, 10, 10, 10, 31, 10),
+        // '%'
+        37u8 => pack5x7(25, 25, 2, 4, 8, 19, 19),
+        // '-'
+        45u8 => pack5x7(0, 0, 0, 31, 0, 0, 0),
+        // '.'
+        46u8 => pack5x7(0, 0, 0, 0, 0, 12, 12),
+        // '/'
+        47u8 => pack5x7(1, 1, 2, 4, 8, 16, 16),
+        // '0'..'9'
+        48u8 => pack5x7(14, 17, 19, 21, 25, 17, 14),
+        49u8 => pack5x7(4, 12, 4, 4, 4, 4, 14),
+        50u8 => pack5x7(14, 17, 1, 6, 8, 16, 31),
+        51u8 => pack5x7(14, 17, 1, 6, 1, 17, 14),
+        52u8 => pack5x7(2, 6, 10, 18, 31, 2, 2),
+        53u8 => pack5x7(31, 16, 30, 1, 1, 17, 14),
+        54u8 => pack5x7(6, 8, 16, 30, 17, 17, 14),
+        55u8 => pack5x7(31, 1, 2, 4, 8, 8, 8),
+        56u8 => pack5x7(14, 17, 17, 14, 17, 17, 14),
+        57u8 => pack5x7(14, 17, 17, 15, 1, 2, 12),
+        // ':'
+        58u8 => pack5x7(0, 12, 12, 0, 12, 12, 0),
+        // 'A'..'Z'
+        65u8 => pack5x7(14, 17, 17, 31, 17, 17, 17),
+        66u8 => pack5x7(30, 17, 17, 30, 17, 17, 30),
+        67u8 => pack5x7(14, 17, 16, 16, 16, 17, 14),
+        68u8 => pack5x7(28, 18, 17, 17, 17, 18, 28),
+        69u8 => pack5x7(31, 16, 16, 30, 16, 16, 31),
+        70u8 => pack5x7(31, 16, 16, 30, 16, 16, 16),
+        71u8 => pack5x7(14, 17, 16, 23, 17, 17, 15),
+        72u8 => pack5x7(17, 17, 17, 31, 17, 17, 17),
+        73u8 => pack5x7(14, 4, 4, 4, 4, 4, 14),
+        74u8 => pack5x7(7, 2, 2, 2, 2, 18, 12),
+        75u8 => pack5x7(17, 18, 20, 24, 20, 18, 17),
+        76u8 => pack5x7(16, 16, 16, 16, 16, 16, 31),
+        77u8 => pack5x7(17, 27, 21, 21, 17, 17, 17),
+        78u8 => pack5x7(17, 25, 21, 19, 17, 17, 17),
+        79u8 => pack5x7(14, 17, 17, 17, 17, 17, 14),
+        80u8 => pack5x7(30, 17, 17, 30, 16, 16, 16),
+        81u8 => pack5x7(14, 17, 17, 17, 21, 18, 13),
+        82u8 => pack5x7(30, 17, 17, 30, 20, 18, 17),
+        83u8 => pack5x7(15, 16, 16, 14, 1, 1, 30),
+        84u8 => pack5x7(31, 4, 4, 4, 4, 4, 4),
+        85u8 => pack5x7(17, 17, 17, 17, 17, 17, 14),
+        86u8 => pack5x7(17, 17, 17, 17, 17, 10, 4),
+        87u8 => pack5x7(17, 17, 17, 21, 21, 27, 17),
+        88u8 => pack5x7(17, 17, 10, 4, 10, 17, 17),
+        89u8 => pack5x7(17, 17, 10, 4, 4, 4, 4),
+        90u8 => pack5x7(31, 1, 2, 4, 8, 16, 31),
+        // '_'
+        95u8 => pack5x7(0, 0, 0, 0, 0, 0, 31),
+        // '|'
+        124u8 => pack5x7(4, 4, 4, 4, 4, 4, 4),
+        _ => 0u64,
+    }
+}
+
+// ============================================================================
+// Stack-Buffered Zero-Alloc Text Formatting Helpers
+// ============================================================================
+
+priv fn buf_push_byte(mut buf: [u8; 64], mut len: u64, b: u8) {
+    if len < 64 {
+        buf[len] = b
+        len += 1
+    }
+}
+
+priv fn buf_push_str(mut buf: [u8; 64], mut len: u64, s: str) {
+    for i in 0u64..s.len() {
+        if len >= 64 { break }
+        buf[len] = s.byte(i)
+        len += 1
+    }
+}
+
+priv fn buf_push_u64(mut buf: [u8; 64], mut len: u64, val: u64) {
+    if val == 0 {
+        buf_push_byte(mut buf, mut len, 48u8)
+        return
+    }
+    let digits = [0u8; 20]
+    let dlen = 0u64
+    let v = val
+    while v > 0 && dlen < 20 {
+        digits[dlen] = (48u64 + (v % 10)).to_u8()
+        v /= 10
+        dlen += 1
+    }
+    while dlen > 0 {
+        dlen -= 1
+        buf_push_byte(mut buf, mut len, digits[dlen])
+    }
+}
+
+priv fn format_track_label(b: TrackedBox, mut buf: [u8; 64]) -> u64 {
+    let len = 0u64
+    buf_push_str(mut buf, mut len, coco_class_name(b.cls))
+    if b.track_id > 0 {
+        buf_push_byte(mut buf, mut len, 32u8) // ' '
+        buf_push_byte(mut buf, mut len, 35u8) // '#'
+        buf_push_u64(mut buf, mut len, b.track_id)
+    }
+    buf_push_byte(mut buf, mut len, 32u8) // ' '
+    let pct_i = if b.score_milli <= 0 { 0i64 } else if b.score_milli >= 1000 { 100i64 } else { (b.score_milli + 5) / 10 }
+    buf_push_u64(mut buf, mut len, pct_i.to_u64())
+    buf_push_byte(mut buf, mut len, 37u8) // '%'
+    len
+}
+
+priv fn format_hud_text(fps_tenths: u64, obj_count: u64, mut buf: [u8; 64]) -> u64 {
+    let len = 0u64
+    buf_push_str(mut buf, mut len, "VEINS | ")
+    if fps_tenths > 0 {
+        buf_push_u64(mut buf, mut len, fps_tenths / 10)
+        buf_push_byte(mut buf, mut len, 46u8) // '.'
+        buf_push_u64(mut buf, mut len, fps_tenths % 10)
+    } else {
+        buf_push_str(mut buf, mut len, "0.0")
+    }
+    buf_push_str(mut buf, mut len, " FPS | ")
+    buf_push_u64(mut buf, mut len, obj_count)
+    buf_push_str(mut buf, mut len, " OBJ")
+    len
+}
+
+// ============================================================================
+// SIMD Span Primitives (Gray8 & RGBA, Zero Heap Allocations)
+// ============================================================================
+
+priv fn simd_fill_gray8_span(mut data: [u8], off: u64, len: u64, val: u8) {
+    let vec = std.simd.u8x32.splat(val)
+    let i = 0u64
+    while len - i >= 32 {
+        std.simd.u8x32.store_slice(vec, mut data, off + i)
+        i += 32
+    }
+    while i < len {
+        data[off + i] = val
+        i += 1
+    }
+}
+
+priv fn simd_darken_gray8_span(mut data: [u8], off: u64, len: u64, amount: u8) {
+    let sub = std.simd.u8x32.splat(amount)
+    let i = 0u64
+    while len - i >= 32 {
+        let block = std.simd.u8x32.load_slice(data, off + i)
+        std.simd.u8x32.store_slice(std.simd.u8x32.sat_sub(block, sub), mut data, off + i)
+        i += 32
+    }
+    while i < len {
+        let px = data[off + i]
+        data[off + i] = if px > amount { px - amount } else { 0u8 }
+        i += 1
+    }
+}
+
+priv fn simd_fill_rgba_span(mut data: [u8], off: u64, px_len: u64, c: Rgb) {
+    let r = c.r
+    let g = c.g
+    let b = c.b
+    let vec = std.simd.u8x32.from_array([
+        r, g, b, 255u8, r, g, b, 255u8, r, g, b, 255u8, r, g, b, 255u8,
+        r, g, b, 255u8, r, g, b, 255u8, r, g, b, 255u8, r, g, b, 255u8,
+    ])
+    let i = 0u64
+    while px_len - i >= 8 {
+        std.simd.u8x32.store_slice(vec, mut data, off + i * 4)
+        i += 8
+    }
+    while i < px_len {
+        let p = off + i * 4
+        data[p] = r
+        data[p + 1] = g
+        data[p + 2] = b
+        data[p + 3] = 255u8
+        i += 1
+    }
+}
+
+priv fn simd_darken_rgba_span(mut data: [u8], off: u64, px_len: u64, amount: u8) {
+    let a = amount
+    let sub = std.simd.u8x32.from_array([
+        a, a, a, 0u8, a, a, a, 0u8, a, a, a, 0u8, a, a, a, 0u8,
+        a, a, a, 0u8, a, a, a, 0u8, a, a, a, 0u8, a, a, a, 0u8,
+    ])
+    let i = 0u64
+    while px_len - i >= 8 {
+        let p = off + i * 4
+        let block = std.simd.u8x32.load_slice(data, p)
+        std.simd.u8x32.store_slice(std.simd.u8x32.sat_sub(block, sub), mut data, p)
+        i += 8
+    }
+    while i < px_len {
+        let p = off + i * 4
+        data[p] = if data[p] > a { data[p] - a } else { 0u8 }
+        data[p + 1] = if data[p + 1] > a { data[p + 1] - a } else { 0u8 }
+        data[p + 2] = if data[p + 2] > a { data[p + 2] - a } else { 0u8 }
+        i += 1
+    }
+}
+
+priv fn clamp_coord(v: i64, limit: u64) -> u64 {
+    if v <= 0 { 0u64 }
+    else if v.to_u64() >= limit { limit }
+    else { v.to_u64() }
+}
+
+// ============================================================================
+// Gray8 Drawing Primitives
+// ============================================================================
+
+priv fn gray8_fill_rect(mut frame: Video<Gray8>, x1: u64, y1: u64, x2: u64, y2: u64, val: u8) {
+    let cx1 = if x1 > frame.width { frame.width } else { x1 }
+    let cy1 = if y1 > frame.height { frame.height } else { y1 }
+    let cx2 = if x2 > frame.width { frame.width } else { x2 }
+    let cy2 = if y2 > frame.height { frame.height } else { y2 }
+    if cx2 <= cx1 || cy2 <= cy1 { return }
+    let span = cx2 - cx1
+    let dlen = frame.data.len()
+    for y in cy1..cy2 {
+        simd_fill_gray8_span(mut frame.data.slice_mut(0, dlen), y * frame.stride + cx1, span, val)
+    }
+}
+
+priv fn gray8_darken_rect(mut frame: Video<Gray8>, x1: u64, y1: u64, x2: u64, y2: u64, amount: u8) {
+    let cx1 = if x1 > frame.width { frame.width } else { x1 }
+    let cy1 = if y1 > frame.height { frame.height } else { y1 }
+    let cx2 = if x2 > frame.width { frame.width } else { x2 }
+    let cy2 = if y2 > frame.height { frame.height } else { y2 }
+    if cx2 <= cx1 || cy2 <= cy1 { return }
+    let span = cx2 - cx1
+    let dlen = frame.data.len()
+    for y in cy1..cy2 {
+        simd_darken_gray8_span(mut frame.data.slice_mut(0, dlen), y * frame.stride + cx1, span, amount)
+    }
+}
+
+priv fn gray8_draw_rect_outline(mut frame: Video<Gray8>, x1: u64, y1: u64, x2: u64, y2: u64, thickness: u64, val: u8) {
+    if x2 <= x1 || y2 <= y1 || thickness == 0 { return }
+    let t = thickness
+    let top_y2 = if y1 + t < y2 { y1 + t } else { y2 }
+    let bot_y1 = if y2 > y1 + t { y2 - t } else { y1 }
+    let left_x2 = if x1 + t < x2 { x1 + t } else { x2 }
+    let right_x1 = if x2 > x1 + t { x2 - t } else { x1 }
+    gray8_fill_rect(mut frame, x1, y1, x2, top_y2, val)
+    gray8_fill_rect(mut frame, x1, bot_y1, x2, y2, val)
+    gray8_fill_rect(mut frame, x1, top_y2, left_x2, bot_y1, val)
+    gray8_fill_rect(mut frame, right_x1, top_y2, x2, bot_y1, val)
+}
+
+priv fn gray8_draw_text(mut frame: Video<Gray8>, x0: u64, y0: u64, text: [u8], val: u8) {
+    for ci in 0u64..text.len() {
+        let gx = x0 + ci * 6
+        if gx >= frame.width { break }
+        let bits = glyph_5x7(text[ci])
+        if bits == 0 { continue }
+        for r in 0u64..7 {
+            let py = y0 + r
+            if py >= frame.height { break }
+            let row_bits = (bits >> (r * 5)) & 31u64
+            if row_bits == 0 { continue }
+            let row_off = py * frame.stride
+            for c in 0u64..5 {
+                let px = gx + c
+                if px >= frame.width { break }
+                if ((row_bits >> (4 - c)) & 1u64) != 0 {
+                    frame.data[row_off + px] = val
+                }
+            }
+        }
+    }
+}
+
+/// Renders live OSD annotations (high-contrast black-outlined 2px white boxes,
+/// 5x7 ASCII label pills, trajectory trail dots, and translucent top-left HUD)
+/// in-place on `Video<Gray8>` with zero heap allocations.
+pub fn Osd.draw_gray8(mut frame: Video<Gray8>, tracks: [TrackedBox], fps_tenths: u64) {
+    let w = frame.width
+    let h = frame.height
+    if w == 0 || h == 0 || frame.data.len() < h * frame.stride { return }
+
+    let label_buf = [0u8; 64]
+    let valid_objs = 0u64
+    for ti in 0u64..tracks.len() {
+        let b = tracks[ti]
+        if b.x2 <= b.x1 || b.y2 <= b.y1 { continue }
+        let x1 = clamp_coord(b.x1, w)
+        let y1 = clamp_coord(b.y1, h)
+        let x2 = clamp_coord(b.x2, w)
+        let y2 = clamp_coord(b.y2, h)
+        if x2 <= x1 || y2 <= y1 { continue }
+        valid_objs += 1
+
+        // 1. Trajectory trail dots (3x3 dark-outlined white center dot)
+        if b.trail_len > 1 {
+            for pi in 0u64..b.trail_len {
+                let (px_i, py_i) = TrackedBox.trail_point(b, pi)
+                if px_i < 0 || py_i < 0 { continue }
+                let px = px_i.to_u64()
+                let py = py_i.to_u64()
+                if px >= w || py >= h { continue }
+                let dx1 = if px > 0 { px - 1 } else { 0u64 }
+                let dy1 = if py > 0 { py - 1 } else { 0u64 }
+                let dx2 = if px + 2 <= w { px + 2 } else { w }
+                let dy2 = if py + 2 <= h { py + 2 } else { h }
+                gray8_fill_rect(mut frame, dx1, dy1, dx2, dy2, 20u8)
+                frame.data[py * frame.stride + px] = 255u8
+            }
+        }
+
+        // 2. High-contrast 1px dark outer outline + crisp 2px white box border
+        let ox1 = if x1 > 0 { x1 - 1 } else { 0u64 }
+        let oy1 = if y1 > 0 { y1 - 1 } else { 0u64 }
+        let ox2 = if x2 < w { x2 + 1 } else { w }
+        let oy2 = if y2 < h { y2 + 1 } else { h }
+        gray8_draw_rect_outline(mut frame, ox1, oy1, ox2, oy2, 1, 16u8)
+        gray8_draw_rect_outline(mut frame, x1, y1, x2, y2, 2, 255u8)
+
+        // 3. Label pill header clamped cleanly to frame bounds
+        let label_len = format_track_label(b, mut label_buf)
+        let pill_w = label_len * 6 + 4
+        let pill_h = 11u64
+        let pill_x = if x1 + pill_w <= w { x1 } else if pill_w <= w { w - pill_w } else { 0u64 }
+        let pill_y = if y1 >= pill_h { y1 - pill_h } else if y1 + pill_h <= h { y1 } else { 0u64 }
+        let pill_x2 = if pill_x + pill_w <= w { pill_x + pill_w } else { w }
+        let pill_y2 = if pill_y + pill_h <= h { pill_y + pill_h } else { h }
+        gray8_fill_rect(mut frame, pill_x, pill_y, pill_x2, pill_y2, 20u8)
+        gray8_draw_text(mut frame, pill_x + 2, pill_y + 2, label_buf[0..label_len], 255u8)
+    }
+
+    // 4. Top-left translucent dark HUD bar: "VEINS | 42.3 FPS | 5 OBJ"
+    let hud_buf = [0u8; 64]
+    let hud_len = format_hud_text(fps_tenths, valid_objs, mut hud_buf)
+    let hud_w = hud_len * 6 + 12
+    let hud_x2 = if hud_w <= w { hud_w } else { w }
+    let hud_y2 = if 15u64 <= h { 15u64 } else { h }
+    gray8_darken_rect(mut frame, 0, 0, hud_x2, hud_y2, 175u8)
+    gray8_draw_text(mut frame, 6, 4, hud_buf[0..hud_len], 255u8)
+}
+
+// ============================================================================
+// RGBA Drawing Primitives
+// ============================================================================
+
+priv fn rgba_fill_rect(mut frame: Video<RGBA>, x1: u64, y1: u64, x2: u64, y2: u64, c: Rgb) {
+    let cx1 = if x1 > frame.width { frame.width } else { x1 }
+    let cy1 = if y1 > frame.height { frame.height } else { y1 }
+    let cx2 = if x2 > frame.width { frame.width } else { x2 }
+    let cy2 = if y2 > frame.height { frame.height } else { y2 }
+    if cx2 <= cx1 || cy2 <= cy1 { return }
+    let px_span = cx2 - cx1
+    let dlen = frame.data.len()
+    for y in cy1..cy2 {
+        simd_fill_rgba_span(mut frame.data.slice_mut(0, dlen), y * frame.stride + cx1 * 4, px_span, c)
+    }
+}
+
+priv fn rgba_darken_rect(mut frame: Video<RGBA>, x1: u64, y1: u64, x2: u64, y2: u64, amount: u8) {
+    let cx1 = if x1 > frame.width { frame.width } else { x1 }
+    let cy1 = if y1 > frame.height { frame.height } else { y1 }
+    let cx2 = if x2 > frame.width { frame.width } else { x2 }
+    let cy2 = if y2 > frame.height { frame.height } else { y2 }
+    if cx2 <= cx1 || cy2 <= cy1 { return }
+    let px_span = cx2 - cx1
+    let dlen = frame.data.len()
+    for y in cy1..cy2 {
+        simd_darken_rgba_span(mut frame.data.slice_mut(0, dlen), y * frame.stride + cx1 * 4, px_span, amount)
+    }
+}
+
+priv fn rgba_draw_rect_outline(mut frame: Video<RGBA>, x1: u64, y1: u64, x2: u64, y2: u64, thickness: u64, c: Rgb) {
+    if x2 <= x1 || y2 <= y1 || thickness == 0 { return }
+    let t = thickness
+    let top_y2 = if y1 + t < y2 { y1 + t } else { y2 }
+    let bot_y1 = if y2 > y1 + t { y2 - t } else { y1 }
+    let left_x2 = if x1 + t < x2 { x1 + t } else { x2 }
+    let right_x1 = if x2 > x1 + t { x2 - t } else { x1 }
+    rgba_fill_rect(mut frame, x1, y1, x2, top_y2, c)
+    rgba_fill_rect(mut frame, x1, bot_y1, x2, y2, c)
+    rgba_fill_rect(mut frame, x1, top_y2, left_x2, bot_y1, c)
+    rgba_fill_rect(mut frame, right_x1, top_y2, x2, bot_y1, c)
+}
+
+priv fn rgba_draw_text(mut frame: Video<RGBA>, x0: u64, y0: u64, text: [u8], c: Rgb) {
+    for ci in 0u64..text.len() {
+        let gx = x0 + ci * 6
+        if gx >= frame.width { break }
+        let bits = glyph_5x7(text[ci])
+        if bits == 0 { continue }
+        for r in 0u64..7 {
+            let py = y0 + r
+            if py >= frame.height { break }
+            let row_bits = (bits >> (r * 5)) & 31u64
+            if row_bits == 0 { continue }
+            let row_off = py * frame.stride
+            for col in 0u64..5 {
+                let px = gx + col
+                if px >= frame.width { break }
+                if ((row_bits >> (4 - col)) & 1u64) != 0 {
+                    let p = row_off + px * 4
+                    frame.data[p] = c.r
+                    frame.data[p + 1] = c.g
+                    frame.data[p + 2] = c.b
+                    frame.data[p + 3] = 255u8
+                }
+            }
+        }
+    }
+}
+
+/// Renders live OSD annotations (per-class vivid 2px color boxes, colored label
+/// pills with adaptive contrast text, trajectory trail dots, and translucent
+/// top-left HUD) in-place on `Video<RGBA>` with zero heap allocations.
+pub fn Osd.draw_rgba(mut frame: Video<RGBA>, tracks: [TrackedBox], fps_tenths: u64) {
+    let w = frame.width
+    let h = frame.height
+    if w == 0 || h == 0 || frame.data.len() < h * frame.stride { return }
+
+    let dark = Rgb { r: 16, g: 16, b: 18 }
+    let white = Rgb { r: 250, g: 250, b: 252 }
+    let label_buf = [0u8; 64]
+    let valid_objs = 0u64
+    for ti in 0u64..tracks.len() {
+        let b = tracks[ti]
+        if b.x2 <= b.x1 || b.y2 <= b.y1 { continue }
+        let x1 = clamp_coord(b.x1, w)
+        let y1 = clamp_coord(b.y1, h)
+        let x2 = clamp_coord(b.x2, w)
+        let y2 = clamp_coord(b.y2, h)
+        if x2 <= x1 || y2 <= y1 { continue }
+        valid_objs += 1
+
+        let color = osd_class_color(b.cls)
+
+        // 1. Trajectory trail dots (3x3 class-colored dots)
+        if b.trail_len > 1 {
+            for pi in 0u64..b.trail_len {
+                let (px_i, py_i) = TrackedBox.trail_point(b, pi)
+                if px_i < 0 || py_i < 0 { continue }
+                let px = px_i.to_u64()
+                let py = py_i.to_u64()
+                if px >= w || py >= h { continue }
+                let dx1 = if px > 0 { px - 1 } else { 0u64 }
+                let dy1 = if py > 0 { py - 1 } else { 0u64 }
+                let dx2 = if px + 2 <= w { px + 2 } else { w }
+                let dy2 = if py + 2 <= h { py + 2 } else { h }
+                rgba_fill_rect(mut frame, dx1, dy1, dx2, dy2, color)
+            }
+        }
+
+        // 2. Crisp 2px class-colored bounding box border with 1px dark outer hairline
+        let ox1 = if x1 > 0 { x1 - 1 } else { 0u64 }
+        let oy1 = if y1 > 0 { y1 - 1 } else { 0u64 }
+        let ox2 = if x2 < w { x2 + 1 } else { w }
+        let oy2 = if y2 < h { y2 + 1 } else { h }
+        rgba_draw_rect_outline(mut frame, ox1, oy1, ox2, oy2, 1, dark)
+        rgba_draw_rect_outline(mut frame, x1, y1, x2, y2, 2, color)
+
+        // 3. Colored label pill above box with adaptive black/white text contrast
+        let label_len = format_track_label(b, mut label_buf)
+        let pill_w = label_len * 6 + 4
+        let pill_h = 11u64
+        let pill_x = if x1 + pill_w <= w { x1 } else if pill_w <= w { w - pill_w } else { 0u64 }
+        let pill_y = if y1 >= pill_h { y1 - pill_h } else if y1 + pill_h <= h { y1 } else { 0u64 }
+        let pill_x2 = if pill_x + pill_w <= w { pill_x + pill_w } else { w }
+        let pill_y2 = if pill_y + pill_h <= h { pill_y + pill_h } else { h }
+        rgba_fill_rect(mut frame, pill_x, pill_y, pill_x2, pill_y2, color)
+        let luma = color.r.to_u64() * 77 + color.g.to_u64() * 150 + color.b.to_u64() * 29
+        let fg = if luma > 34000 { dark } else { white }
+        rgba_draw_text(mut frame, pill_x + 2, pill_y + 2, label_buf[0..label_len], fg)
+    }
+
+    // 4. Top-left translucent dark HUD bar
+    let hud_buf = [0u8; 64]
+    let hud_len = format_hud_text(fps_tenths, valid_objs, mut hud_buf)
+    let hud_w = hud_len * 6 + 12
+    let hud_x2 = if hud_w <= w { hud_w } else { w }
+    let hud_y2 = if 15u64 <= h { 15u64 } else { h }
+    rgba_darken_rect(mut frame, 0, 0, hud_x2, hud_y2, 175u8)
+    rgba_draw_text(mut frame, 6, 4, hud_buf[0..hud_len], white)
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "osd renders boxes, label pills, trails, and hud on gray8 and rgba frames" {
+    let gpool = FramePool.new(Gray8 {})
+    let gframe = FramePool.take(mut gpool, 200, 120, 0)
+    for i in 0u64..gframe.data.len() { gframe.data[i] = 100u8 }
+
+    let box1 = TrackedBox {
+        track_id: 3,
+        cls: 2,
+        score_milli: 870,
+        x1: 40,
+        y1: 30,
+        x2: 120,
+        y2: 90,
+        age: 5,
+        hits: 5,
+        time_since_update: 0,
+        trail_len: 2,
+        trail_head: 2,
+        trail_x: [70, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        trail_y: [55, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }
+    let tracks: Vec<TrackedBox> = [move box1]
+    Osd.draw_gray8(mut gframe, tracks.view_of(), 423)
+
+    // Verify 2px white box border at top-left (40, 30) and dark 1px outer outline at (39, 29).
+    assert gframe.data[30 * 200 + 40] == 255u8
+    assert gframe.data[31 * 200 + 41] == 255u8
+    assert gframe.data[29 * 200 + 39] == 16u8
+    // Verify label pill above box (y = 19..30) was painted dark (20) with white text (255).
+    assert gframe.data[19 * 200 + 40] == 20u8
+    // Verify trail dot center at (80, 60) is white (255).
+    assert gframe.data[60 * 200 + 80] == 255u8
+    // Verify HUD bar darkened top-left background (100 -> 0 via sat_sub 175).
+    assert gframe.data[0] == 0u8
+
+    // Verify RGBA color drawing.
+    let rpool = FramePool.new(RGBA {})
+    let rframe = FramePool.take(mut rpool, 200, 120, 0)
+    for i in 0u64..rframe.data.len() { rframe.data[i] = 180u8 }
+    Osd.draw_rgba(mut rframe, tracks.view_of(), 423)
+    let c = osd_class_color(2)
+    let p = (30 * 200 + 40) * 4
+    assert rframe.data[p] == c.r && rframe.data[p + 1] == c.g && rframe.data[p + 2] == c.b && rframe.data[p + 3] == 255u8
+    // Verify HUD bar darkened RGBA (180 - 175 = 5) while preserving alpha.
+    assert rframe.data[0] == 5u8 && rframe.data[1] == 5u8 && rframe.data[2] == 5u8 && rframe.data[3] == 180u8
+}
+
+test "osd clips zero-width, inverted, and out-of-frame boxes safely without panicking" {
+    let gpool = FramePool.new(Gray8 {})
+    let gframe = FramePool.take(mut gpool, 32, 24, 0)
+    let rpool = FramePool.new(RGBA {})
+    let rframe = FramePool.take(mut rpool, 32, 24, 0)
+    let boxes: Vec<TrackedBox> = [
+        TrackedBox.from_det(DetBox { cls: 0, score_milli: 900, x1: 10, y1: 10, x2: 10, y2: 20 }),
+        TrackedBox.from_det(DetBox { cls: 1, score_milli: 800, x1: 20, y1: 15, x2: 5, y2: 10 }),
+        TrackedBox.from_det(DetBox { cls: 2, score_milli: 750, x1: -50, y1: -40, x2: -10, y2: -5 }),
+        TrackedBox.from_det(DetBox { cls: 3, score_milli: 600, x1: 100, y1: 100, x2: 150, y2: 150 }),
+        TrackedBox.from_det(DetBox { cls: 99, score_milli: 500, x1: -10, y1: -5, x2: 12, y2: 10 }),
+        TrackedBox.from_det(DetBox { cls: 7, score_milli: 999, x1: 25, y1: 18, x2: 80, y2: 60 }),
+    ]
+    Osd.draw_gray8(mut gframe, boxes.view_of(), 300)
+    Osd.draw_rgba(mut rframe, boxes.view_of(), 300)
+    // Partially overlapping bottom-right box (25,18)-(80,60) clipped to (25,18)-(32,24) drew border at (25, 18).
+    assert gframe.data[18 * 32 + 25] == 255u8
+    let c7 = osd_class_color(7)
+    let p7 = (18 * 32 + 25) * 4
+    assert rframe.data[p7] == c7.r && rframe.data[p7 + 1] == c7.g && rframe.data[p7 + 2] == c7.b
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_osd_zero_alloc(
+    mut gframe: Video<Gray8>,
+    mut rframe: Video<RGBA>,
+    tracks: [TrackedBox],
+) {
+    Osd.draw_gray8(mut gframe, tracks, 600)
+    Osd.draw_rgba(mut rframe, tracks, 600)
+}
+
+test "osd draw_gray8 and draw_rgba allocate zero heap memory" {
+    let gpool = FramePool.new(Gray8 {})
+    let gframe = FramePool.take(mut gpool, 160, 96, 0)
+    let rpool = FramePool.new(RGBA {})
+    let rframe = FramePool.take(mut rpool, 160, 96, 0)
+    let tracks: Vec<TrackedBox> = [
+        TrackedBox {
+            track_id: 1,
+            cls: 0,
+            score_milli: 910,
+            x1: 12,
+            y1: 20,
+            x2: 64,
+            y2: 88,
+            age: 4,
+            hits: 4,
+            time_since_update: 0,
+            trail_len: 3,
+            trail_head: 3,
+            trail_x: [34, 36, 38, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            trail_y: [50, 52, 54, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        },
+        TrackedBox {
+            track_id: 2,
+            cls: 2,
+            score_milli: 780,
+            x1: 80,
+            y1: 28,
+            x2: 148,
+            y2: 76,
+            age: 2,
+            hits: 2,
+            time_since_update: 0,
+            trail_len: 1,
+            trail_head: 1,
+            trail_x: [114, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            trail_y: [52, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        },
+    ]
+    run_osd_zero_alloc(mut gframe, mut rframe, tracks.view_of())
+    assert gframe.data[20 * 160 + 12] == 255u8
+    let c0 = osd_class_color(0)
+    let p0 = (20 * 160 + 12) * 4
+    assert rframe.data[p0] == c0.r && rframe.data[p0 + 1] == c0.g && rframe.data[p0 + 2] == c0.b
+}

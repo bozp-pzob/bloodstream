@@ -55,12 +55,22 @@ priv struct Options {
     onnx_enabled: bool
     onnx_aot: bool
     onnx_model: str
+    sgie_model: str
     infer_log: str
     onnx_threads: u32
     onnx_workers: u32
     aot_size: u64
     motion_threshold: u64
+    infer_interval: u64
+    track: bool
+    osd: bool
     reconfigs: Vec<ReconfigRule>
+    multi_inputs: Vec<str>
+    batch_size: u64
+    batch_timeout_us: u64
+    tile_enabled: bool
+    tile_w: u64
+    tile_h: u64
 }
 
 priv struct StreamMeta {
@@ -85,12 +95,21 @@ priv struct StreamMeta {
     onnx_workers: u32
     aot_size: u64
     motion_threshold: u64
+    infer_interval: u64
+    track: bool
+    osd: bool
+    osd_ppm_clean: bool
     retries: u64
 }
 
 priv struct Output {
     pool: FramePool<Gray8>
     last_frame: Option<Video<Gray8>>
+    clean_last_frame: Option<Video<Gray8>>
+    last_tracks: Vec<TrackedBox>
+    last_fps_tenths: u64
+    total_tracks: u64
+    active_tracks_last: u64
     tee_frame: Option<Video<Gray8>>
     active_filters: Vec<FilterOp>
     next_rule: u64
@@ -147,6 +166,21 @@ priv fn write_image(path: str, frame: Video<Gray8>) -> u64 needs { std.sys.Fs } 
         return n
     }
     let bytes = encode_pgm(frame)
+    let n = bytes.len()
+    std.sys.Fs.write(path, bytes)?
+    n
+}
+
+priv fn write_image_rgba_osd(
+    path: str,
+    frame: Video<Gray8>,
+    tracks: [TrackedBox],
+    fps_tenths: u64,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rgba_pool = FramePool.new(RGBA {})
+    let rgba = convert_frame(ConvertPlan.new(Gray8 {}, RGBA {}), frame, mut rgba_pool)
+    Osd.draw_rgba(mut rgba, tracks, fps_tenths)
+    let bytes = encode_ppm(rgba)
     let n = bytes.len()
     std.sys.Fs.write(path, bytes)?
     n
@@ -243,12 +277,17 @@ priv fn consume(
     sink_free: std.sync.Channel<Video<Gray8>>,
     infer_ready: std.sync.Channel<Video<Gray8>>,
     infer_free: std.sync.Channel<Video<Gray8>>,
+    det_ready: std.sync.Channel<InferJob>,
+    post_ready: std.sync.Channel<DetResult>,
+    frame_free: std.sync.Channel<Video<Gray8>>,
 ) -> Output needs { Decoder, std.sys.Clock, std.sys.Stdio }
     fails { StreamError, std.sys.IoError } {
+    let det_pipeline = s.onnx_enabled && (s.track || s.osd)
     defer SlotEdge.close_all(free, ready)
-    defer FrameEdge.close_ready(tee_ready)
-    defer FrameEdge.close_ready(sink_ready)
+    defer if !det_pipeline { FrameEdge.close_ready(tee_ready) }
+    defer if !det_pipeline { FrameEdge.close_ready(sink_ready) }
     defer FrameEdge.close_ready(infer_ready)
+    defer std.sync.Channel.close(det_ready)
     errdefer Decoder.cancel(s.ctx)
     let width = s.width
     let height = s.height
@@ -256,13 +295,14 @@ priv fn consume(
     let active_filters = initial_filters
     let (first_kernel, first_param) = resolve_first_kernel(active_filters[0])
     let use_device_invert = can_use_device_invert(s, active_filters.view_of())
-    let last_frame: Option<Video<Gray8>> = if !s.decode_only && !use_device_invert {
+    let last_frame: Option<Video<Gray8>> = if !s.decode_only && !use_device_invert && !det_pipeline {
         .Some(FramePool.take(mut pool, width, height, 0))
     } else {
         .None
     }
     let motion_ref: Option<Video<Gray8>> = .None
     let infer_skipped = 0u64
+    let infer_seq = 0u64
     let filter_metrics = StageMetrics.new(s.metrics, 4096)
     let fake_sink = FakeSink.new()
     let sync = SyncClock.new(40_000, 100_000)
@@ -323,6 +363,63 @@ priv fn consume(
                     fake_sink.frames += 1
                     fake_sink.bytes += pixels
                 }
+            } else if det_pipeline {
+                let .Some(target) = FrameEdge.recv(frame_free) else {
+                    Slot.retire(move slot)
+                    break
+                }
+                let filter_before = std.sys.Clock.now()
+                if Decoder.render(s.ctx, index, first_kernel, first_param, mut target.data.slice_mut(0, pixels)) < 0 {
+                    Slot.retire(move slot)
+                    FramePool.give(mut pool, move target)
+                    fail StreamError {}
+                }
+                target.pts_us = stamp
+                for i in 1u64..active_filters.len() {
+                    target = apply_chained_op(active_filters[i], move target, mut pool)
+                }
+                let elapsed = std.sys.Clock.now() - filter_before
+                processing += elapsed
+                filter_metrics.record(elapsed)
+                let seq = infer_seq
+                infer_seq += 1
+                let should_infer = (seq % s.infer_interval) == 0
+                if !should_infer {
+                    infer_skipped += 1
+                } else if s.motion_threshold > 0 {
+                    let mref = match move motion_ref {
+                        .Some(prev) => {
+                            let changed = simd_changed_pixels(target.data, prev.data, 16)
+                            if changed * 1000 < pixels * s.motion_threshold {
+                                should_infer = false
+                                infer_skipped += 1
+                            } else {
+                                copy_bytes(target.data, mut prev.data)
+                            }
+                            prev
+                        }
+                        .None => {
+                            let fresh = FramePool.take(mut pool, width, height, stamp)
+                            copy_bytes(target.data, mut fresh.data)
+                            fresh
+                        }
+                    }
+                    motion_ref = .Some(mref)
+                }
+                if should_infer {
+                    sink_ok = det_ready.send(InferJob { seq, frame: target }) is .Ok(_)
+                } else {
+                    let empty_dets: Vec<DetBox> = []
+                    let skip_res = DetResult {
+                        seq,
+                        frame: target,
+                        has_dets: false,
+                        dets: empty_dets,
+                        pre_ns: 0,
+                        inf_ns: 0,
+                    }
+                    sink_ok = post_ready.send(move skip_res) is .Ok(_)
+                }
             } else {
                 let target = match move last_frame {
                     .Some(f) => f,
@@ -350,8 +447,12 @@ priv fn consume(
                     sink_ok = FrameEdge.dispatch(sink_ready, sink_free, target)
                 }
                 if s.onnx_enabled && sink_ok {
-                    let should_infer = true
-                    if s.motion_threshold > 0 {
+                    let seq = infer_seq
+                    infer_seq += 1
+                    let should_infer = (seq % s.infer_interval) == 0
+                    if !should_infer {
+                        infer_skipped += 1
+                    } else if s.motion_threshold > 0 {
                         let mref = match move motion_ref {
                             .Some(prev) => {
                                 let changed = simd_changed_pixels(target.data, prev.data, 16)
@@ -390,9 +491,15 @@ priv fn consume(
     if move motion_ref is .Some(mref) {
         FramePool.give(mut pool, move mref)
     }
+    let empty_tracks: Vec<TrackedBox> = []
     Output {
         pool,
         last_frame,
+        clean_last_frame: .None,
+        last_tracks: empty_tracks,
+        last_fps_tenths: 0,
+        total_tracks: 0,
+        active_tracks_last: 0,
         tee_frame: .None,
         active_filters,
         next_rule,
@@ -415,8 +522,228 @@ priv fn consume(
     }
 }
 
+priv struct PostResult {
+    infer_stats: InferStats
+    infer_metrics: StageMetrics
+    sink_stats: SinkStats
+    last_frame: Option<Video<Gray8>>
+    clean_last_frame: Option<Video<Gray8>>
+    last_tracks: Vec<TrackedBox>
+    last_fps_tenths: u64
+    total_tracks: u64
+    active_tracks_last: u64
+}
+
+priv fn take_matching_seq(
+    mut pending: Vec<DetResult>,
+    mut stash: Vec<DetResult>,
+    target_seq: u64,
+) -> Option<DetResult> {
+    let found: Option<DetResult> = .None
+    while move pending.try_pop() is .Some(item) {
+        if found is .None && item.seq == target_seq {
+            found = .Some(item)
+        } else {
+            stash.push(move item)
+        }
+    }
+    while move stash.try_pop() is .Some(item) {
+        pending.push(move item)
+    }
+    found
+}
+
+priv fn run_infer_det_backend(
+    model: str,
+    aot: bool,
+    aot_size: u64,
+    workers: u32,
+    threads: u32,
+    det_ready: std.sync.Channel<InferJob>,
+    post_ready: std.sync.Channel<DetResult>,
+) needs { OnnxInfer, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    if aot {
+        if model.ends_with(".veinsy") {
+            run_aot_yolo_det_pool(model, aot_size, workers, threads, det_ready, post_ready)?
+        } else {
+            std.sync.Channel.close(det_ready)
+            std.sync.Channel.close(post_ready)
+            std.sys.Stdio.eprintln("--track/--osd requires a YOLO detection model (.veinsy or YOLOv8 .onnx)")
+            fail StreamError {}
+        }
+    } else {
+        run_onnx_det_pool(model, workers, threads, det_ready, post_ready)?
+    }
+}
+
+priv fn run_track_osd_stage(
+    s: StreamMeta,
+    infer_log: str,
+    pool_size: u64,
+    post_ready: std.sync.Channel<DetResult>,
+    frame_free: std.sync.Channel<Video<Gray8>>,
+    tee_ready: std.sync.Channel<Video<Gray8>>,
+    tee_free: std.sync.Channel<Video<Gray8>>,
+    sink_ready: std.sync.Channel<Video<Gray8>>,
+    sink_free: std.sync.Channel<Video<Gray8>>,
+) -> PostResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { StreamError } {
+    defer std.sync.Channel.close(frame_free)
+    defer FrameEdge.close_ready(tee_ready)
+    defer FrameEdge.close_ready(sink_ready)
+
+    let tracker = Tracker.new()
+    let active_tracks = Vec.with_capacity<TrackedBox>(128)
+    let pending = Vec.with_capacity<DetResult>(pool_size + 4)
+    let stash = Vec.with_capacity<DetResult>(pool_size + 4)
+    let metrics = StageMetrics.new(s.metrics, 4096)
+    let log_enabled = !infer_log.is_empty()
+    let log_rows: Vec<InferLogRow> = []
+    let fake_sink = FakeSink.new()
+
+    let next_seq = 0u64
+    let processed_frames = 0u64
+    let infer_frames = 0u64
+    let last_class = 0u64
+    let last_score_milli = 0i64
+    let preprocess_ns_total = 0u64
+    let infer_ns_total = 0u64
+    let last_fps_tenths = 0u64
+    let last_frame: Option<Video<Gray8>> = .None
+    let clean_last_frame: Option<Video<Gray8>> = .None
+    let clean_pool = FramePool.new(Gray8 {})
+    let stage_start = std.sys.Clock.now()
+    let sink_ok = true
+
+    loop {
+        let item = match move take_matching_seq(mut pending, mut stash, next_seq) {
+            .Some(it) => it,
+            .None => {
+                let incoming = match move (try post_ready.recv()) {
+                    .Ok(r) => r,
+                    .Err(_) => break,
+                }
+                if incoming.seq != next_seq {
+                    pending.push(move incoming)
+                    continue
+                }
+                incoming
+            }
+        }
+        let fw = item.frame.width
+        let fh = item.frame.height
+        let fpts = item.frame.pts_us
+        if item.has_dets {
+            infer_frames += 1
+            preprocess_ns_total += item.pre_ns
+            infer_ns_total += item.inf_ns
+            if item.dets.len() > 0 {
+                last_class = item.dets[0].cls
+                last_score_milli = item.dets[0].score_milli
+            }
+            if s.metrics {
+                metrics.record(item.pre_ns + item.inf_ns)
+            }
+            if s.track {
+                tracker.update_into(item.dets.view_of(), mut active_tracks)
+            } else {
+                active_tracks.clear()
+                for d in item.dets.view_of() {
+                    active_tracks.push(TrackedBox.from_det(d))
+                }
+            }
+            if log_enabled {
+                let line = if s.track {
+                    format_tracked_log_line(fpts, fw, fh, item.pre_ns / 1000, item.inf_ns / 1000, active_tracks.view_of())
+                } else {
+                    format_det_log_line(fpts, fw, fh, item.pre_ns / 1000, item.inf_ns / 1000, item.dets.view_of())
+                }
+                log_rows.push(InferLogRow { pts_us: fpts, line })
+            }
+        } else {
+            if s.track {
+                tracker.predict_into(mut active_tracks)
+                if log_enabled {
+                    log_rows.push(InferLogRow {
+                        pts_us: fpts,
+                        line: format_tracked_log_line(fpts, fw, fh, 0, 0, active_tracks.view_of()),
+                    })
+                }
+            }
+        }
+
+        processed_frames += 1
+        let elapsed_ns = std.sys.Clock.now() - stage_start
+        last_fps_tenths = if elapsed_ns > 0 {
+            (processed_frames * 10_000_000_000) / elapsed_ns
+        } else {
+            0u64
+        }
+
+        if s.osd {
+            if s.osd_ppm_clean {
+                let clean = match move clean_last_frame {
+                    .Some(prev) => {
+                        prev.pts_us = fpts
+                        prev
+                    }
+                    .None => FramePool.take(mut clean_pool, fw, fh, fpts),
+                }
+                copy_bytes(item.frame.data, mut clean.data)
+                clean_last_frame = .Some(clean)
+            }
+            Osd.draw_gray8(mut item.frame, active_tracks.view_of(), last_fps_tenths)
+        }
+
+        if s.sink_fake {
+            fake_sink.push(item.frame)
+        }
+        if s.tee_enabled {
+            let _ = FrameEdge.dispatch(tee_ready, tee_free, item.frame)
+        }
+        if s.sink_stream && sink_ok {
+            sink_ok = FrameEdge.dispatch(sink_ready, sink_free, item.frame)
+        }
+
+        if move last_frame is .Some(prev) {
+            FrameEdge.recycle(frame_free, move prev)
+        }
+        last_frame = .Some(item.frame)
+        next_seq += 1
+        if !sink_ok { break }
+    }
+
+    // Snapshot last frame's tracks for optional color `.ppm` OSD export.
+    let last_tracks = Vec.with_capacity<TrackedBox>(active_tracks.len())
+    for i in 0u64..active_tracks.len() {
+        last_tracks.push(TrackedBox.copy_box(active_tracks[i]))
+    }
+
+    if log_enabled {
+        write_infer_log(infer_log, move log_rows)?
+    }
+
+    PostResult {
+        infer_stats: InferStats {
+            frames: infer_frames,
+            last_class,
+            last_score_milli,
+            preprocess_ns_total,
+            infer_ns_total,
+        },
+        infer_metrics: metrics,
+        sink_stats: fake_sink.stats(),
+        last_frame,
+        clean_last_frame,
+        last_tracks,
+        last_fps_tenths,
+        total_tracks: tracker.next_id,
+        active_tracks_last: active_tracks.len(),
+    }
+}
+
 priv fn run_infer_backend(
     model: str,
+    sgie_model: str,
     infer_log: str,
     aot: bool,
     aot_size: u64,
@@ -427,8 +754,14 @@ priv fn run_infer_backend(
     free: std.sync.Channel<Video<Gray8>>,
 ) -> (InferStats, StageMetrics) needs { OnnxInfer, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
     if aot {
-        if model.ends_with(".veinsy") {
-            run_aot_yolo_pool(model, infer_log, aot_size, workers, threads, metrics_enabled, ready, free)?
+        if model.ends_with(".veinsm") {
+            run_aot_graph_pool(model, sgie_model, infer_log, workers, threads, metrics_enabled, ready, free)?
+        } else if model.ends_with(".veinsy") {
+            if !sgie_model.is_empty() {
+                run_aot_yolo_sgie_pool(model, sgie_model, infer_log, aot_size, workers, threads, metrics_enabled, ready, free)?
+            } else {
+                run_aot_yolo_pool(model, infer_log, aot_size, workers, threads, metrics_enabled, ready, free)?
+            }
         } else {
             run_aot_pool(model, infer_log, workers, metrics_enabled, ready, free)?
         }
@@ -445,6 +778,7 @@ priv fn session(
     tee_ops: [FilterOp],
     sink_kind: SinkKind,
     onnx_model: str,
+    sgie_model: str,
     infer_log: str,
     offset: u64,
     move pool: FramePool<Gray8>,
@@ -462,21 +796,125 @@ priv fn session(
     let infer_cap = if s.onnx_workers > 1 { s.onnx_workers.to_u64() * 2 } else { 2u64 }
     let (infer_ready, infer_free) = FrameEdge.open<Gray8>(infer_cap)
     defer FrameEdge.release(move infer_ready, move infer_free)
+    let det_pipeline = s.onnx_enabled && (s.track || s.osd)
+    let pool_size = if det_pipeline { s.onnx_workers.to_u64() * 2 + s.infer_interval * 2 + 6 } else { 1u64 }
+    let det_ready = std.sync.Channel.new<InferJob>(pool_size + 4)
+    defer std.sync.Channel.release(move det_ready)
+    let post_ready = std.sync.Channel.new<DetResult>(pool_size + 4)
+    defer std.sync.Channel.release(move post_ready)
+    let frame_free = std.sync.Channel.new<Video<Gray8>>(pool_size + 4)
+    defer std.sync.Channel.release(move frame_free)
+    if det_pipeline {
+        for _ in 0u64..pool_size {
+            let f = FramePool.take(mut pool, s.width, s.height, 0)
+            let _ = frame_free.try_send(move f)
+        }
+    } else {
+        std.sync.Channel.close(det_ready)
+        std.sync.Channel.close(post_ready)
+        std.sync.Channel.close(frame_free)
+    }
+
     let ctrl = ControlBus.open(8)
     defer ControlBus.release(move ctrl)
     if !s.tee_enabled { FrameEdge.close_all(tee_ready, tee_free) }
     if !s.sink_stream { FrameEdge.close_all(sink_ready, sink_free) }
-    if !s.onnx_enabled { FrameEdge.close_all(infer_ready, infer_free) }
+    if !s.onnx_enabled || det_pipeline { FrameEdge.close_all(infer_ready, infer_free) }
 
-    if s.onnx_enabled && !s.sink_stream {
+    if det_pipeline {
         let model = onnx_model.clone()
         let ilog = infer_log.clone()
         return scope {
             let producer = fork { produce(s, offset, free, ready)? }
-            let infer_worker = fork { run_infer_backend(model, ilog, s.onnx_aot, s.aot_size, s.onnx_workers, s.onnx_threads, s.metrics, infer_ready, infer_free)? }
+            let det_worker = fork {
+                run_infer_det_backend(model, s.onnx_aot, s.aot_size, s.onnx_workers, s.onnx_threads, det_ready, post_ready)?
+            }
+            let post_worker = fork {
+                run_track_osd_stage(s, ilog, pool_size, post_ready, frame_free, tee_ready, tee_free, sink_ready, sink_free)?
+            }
+            let tee_worker = fork { run_tee_branch(tee_ops, s.metrics, tee_ready, tee_free) }
+            let sink_worker = fork {
+                match sink_kind {
+                    .Rtsp { url } => run_rtsp_sink(url.clone(), s.width, s.height, s.metrics, sink_ready, sink_free)?,
+                    .Preview { cols, rows } => {
+                        try {
+                            run_preview_sink(cols, rows, s.metrics, sink_ready, sink_free)?
+                        } catch {
+                            std.sys.IoError { .. } => fail StreamError {},
+                        }
+                    }
+                    _ => (SinkStats { frames: 0, bytes: 0 }, StageMetrics.new(false, 0)),
+                }
+            }
+            let out = try {
+                consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
+            } catch {
+                StreamError { .. } => {
+                    std.tasks.Task.cancel(move producer)
+                    let _ = std.tasks.Task.join(move det_worker)
+                    let _ = std.tasks.Task.join(move post_worker)
+                    let _ = std.tasks.Task.join(move sink_worker)
+                    let _ = std.tasks.Task.join_ok(move tee_worker)
+                    fail StreamError {}
+                }
+                std.sys.IoError { kind, path } => {
+                    std.tasks.Task.cancel(move producer)
+                    let _ = std.tasks.Task.join(move det_worker)
+                    let _ = std.tasks.Task.join(move post_worker)
+                    let _ = std.tasks.Task.join(move sink_worker)
+                    let _ = std.tasks.Task.join_ok(move tee_worker)
+                    fail std.sys.IoError { kind, path }
+                }
+            }
+            let det_res = std.tasks.Task.join(move det_worker)
+            let post_res = std.tasks.Task.join(move post_worker)
+            let sink_res = std.tasks.Task.join(move sink_worker)
+            let (tee_count, tee_frame, tee_metrics) = std.tasks.Task.join_ok(move tee_worker)
+            let prod_res = std.tasks.Task.join(move producer)
+            match move det_res {
+                .Ok(_) => {}
+                .Err(err) => fail err,
+            }
+            let post = match move post_res {
+                .Ok(res) => res,
+                .Err(err) => fail err,
+            }
+            let (stream_sink_stats, sink_metrics) = match move sink_res {
+                .Ok(res) => res,
+                .Err(err) => fail err,
+            }
+            let (total, decode_metrics) = match move prod_res {
+                .Ok(res) => res,
+                .Err(err) => fail err,
+            }
+            out.decode_metrics = decode_metrics
+            out.infer_stats = post.infer_stats
+            out.infer_metrics = post.infer_metrics
+            out.sink_stats = if s.sink_stream { stream_sink_stats } else { post.sink_stats }
+            out.sink_metrics = sink_metrics
+            out.last_frame = post.last_frame
+            out.clean_last_frame = post.clean_last_frame
+            out.last_tracks = post.last_tracks
+            out.last_fps_tenths = post.last_fps_tenths
+            out.total_tracks = post.total_tracks
+            out.active_tracks_last = post.active_tracks_last
+            out.tee_count = tee_count
+            out.tee_frame = tee_frame
+            out.tee_metrics = tee_metrics
+            (total, out)
+        }
+    }
+
+    if s.onnx_enabled && !s.sink_stream {
+        let model = onnx_model.clone()
+        let sgie = sgie_model.clone()
+        let ilog = infer_log.clone()
+        return scope {
+            let producer = fork { produce(s, offset, free, ready)? }
+            let infer_worker = fork { run_infer_backend(model, sgie, ilog, s.onnx_aot, s.aot_size, s.onnx_workers, s.onnx_threads, s.metrics, infer_ready, infer_free)? }
             let tee_worker = fork { run_tee_branch(tee_ops, s.metrics, tee_ready, tee_free) }
             let out = try {
-                consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free)?
+                consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
             } catch {
                 StreamError { .. } => {
                     std.tasks.Task.cancel(move producer)
@@ -515,20 +953,21 @@ priv fn session(
     if sink_kind is .Rtsp { url } {
         let rtsp_url = url.clone()
         let model = onnx_model.clone()
+        let sgie = sgie_model.clone()
         let ilog = infer_log.clone()
         return scope {
             let producer = fork { produce(s, offset, free, ready)? }
             let sink_worker = fork { run_rtsp_sink(rtsp_url, s.width, s.height, s.metrics, sink_ready, sink_free)? }
             let infer_worker = fork {
                 if s.onnx_enabled {
-                    run_infer_backend(model, ilog, s.onnx_aot, s.aot_size, s.onnx_workers, s.onnx_threads, s.metrics, infer_ready, infer_free)?
+                    run_infer_backend(model, sgie, ilog, s.onnx_aot, s.aot_size, s.onnx_workers, s.onnx_threads, s.metrics, infer_ready, infer_free)?
                 } else {
                     (InferStats.empty(), StageMetrics.new(false, 0))
                 }
             }
             let tee_worker = fork { run_tee_branch(tee_ops, s.metrics, tee_ready, tee_free) }
             let out = try {
-                consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free)?
+                consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
             } catch {
                 StreamError { .. } => {
                     std.tasks.Task.cancel(move producer)
@@ -575,20 +1014,21 @@ priv fn session(
 
     if sink_kind is .Preview { cols, rows } {
         let model = onnx_model.clone()
+        let sgie = sgie_model.clone()
         let ilog = infer_log.clone()
         return scope {
             let producer = fork { produce(s, offset, free, ready)? }
             let sink_worker = fork { run_preview_sink(cols, rows, s.metrics, sink_ready, sink_free)? }
             let infer_worker = fork {
                 if s.onnx_enabled {
-                    run_infer_backend(model, ilog, s.onnx_aot, s.aot_size, s.onnx_workers, s.onnx_threads, s.metrics, infer_ready, infer_free)?
+                    run_infer_backend(model, sgie, ilog, s.onnx_aot, s.aot_size, s.onnx_workers, s.onnx_threads, s.metrics, infer_ready, infer_free)?
                 } else {
                     (InferStats.empty(), StageMetrics.new(false, 0))
                 }
             }
             let tee_worker = fork { run_tee_branch(tee_ops, s.metrics, tee_ready, tee_free) }
             let out = try {
-                consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free)?
+                consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
             } catch {
                 StreamError { .. } => {
                     std.tasks.Task.cancel(move producer)
@@ -637,7 +1077,7 @@ priv fn session(
         return scope {
             let producer = fork { produce(s, offset, free, ready)? }
             let out = try {
-                consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free)?
+                consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
             } catch {
                 StreamError { .. } => {
                     std.tasks.Task.cancel(move producer)
@@ -661,7 +1101,7 @@ priv fn session(
         let producer = fork { produce(s, offset, free, ready)? }
         let tee_worker = fork { run_tee_branch(tee_ops, s.metrics, tee_ready, tee_free) }
         let out = try {
-            consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free)?
+            consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
         } catch {
             StreamError { .. } => {
                 std.tasks.Task.cancel(move producer)
@@ -722,6 +1162,9 @@ priv fn apply_config_file(mut opts: Options, path: str) needs { std.sys.Fs, std.
         opts.onnx_aot = cfg.onnx_aot
         opts.onnx_model = cfg.onnx_model
     }
+    if !cfg.sgie_model.is_empty() {
+        opts.sgie_model = cfg.sgie_model
+    }
     if cfg.onnx_threads > 0 {
         opts.onnx_threads = cfg.onnx_threads
     }
@@ -734,6 +1177,11 @@ priv fn apply_config_file(mut opts: Options, path: str) needs { std.sys.Fs, std.
     if cfg.motion_threshold > 0 {
         opts.motion_threshold = cfg.motion_threshold
     }
+    if cfg.infer_interval > 1 {
+        opts.infer_interval = cfg.infer_interval
+    }
+    if cfg.track { opts.track = true }
+    if cfg.osd { opts.osd = true }
     if !cfg.infer_log.is_empty() {
         opts.infer_log = cfg.infer_log
     }
@@ -750,6 +1198,7 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio
     let filters: Vec<FilterOp> = [.Invert]
     let tee_filters: Vec<FilterOp> = []
     let reconfigs: Vec<ReconfigRule> = []
+    let multi_inputs: Vec<str> = []
     let opts = Options {
         has_input: false,
         input: "",
@@ -773,12 +1222,22 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio
         onnx_enabled: false,
         onnx_aot: false,
         onnx_model: "",
+        sgie_model: "",
         infer_log: "",
         onnx_threads: 0,
         onnx_workers: 1,
         aot_size: 640,
         motion_threshold: 0,
+        infer_interval: 1,
+        track: false,
+        osd: false,
         reconfigs,
+        multi_inputs,
+        batch_size: 4,
+        batch_timeout_us: 20_000,
+        tile_enabled: false,
+        tile_w: 0,
+        tile_h: 0,
     }
     while args.len() > 0 && args[0].starts_with("--") {
         let flag = args[0].clone()
@@ -790,6 +1249,8 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio
         else if flag == "--latest" { opts.latest = true }
         else if flag == "--av-sync" { opts.av_sync = true }
         else if flag == "--metrics" { opts.metrics = true }
+        else if flag == "--track" { opts.track = true }
+        else if flag == "--osd" { opts.osd = true }
         else if flag == "--fakesink" { opts.sink = .Fake }
         else if flag == "--preview" { opts.sink = .Preview { cols: 64, rows: 18 } }
         else if flag == "--rtsp-sink" {
@@ -829,11 +1290,11 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio
                 fail StreamError {}
             }
             opts.onnx_enabled = true
-            opts.onnx_aot = model.ends_with(".veinsw") || model.ends_with(".veinsy")
+            opts.onnx_aot = model.ends_with(".veinsw") || model.ends_with(".veinsy") || model.ends_with(".veinsm")
             opts.onnx_model = model
         } else if flag == "--aot" {
             if args.len() == 0 {
-                std.sys.Stdio.eprintln("--aot requires a .veinsw model path")
+                std.sys.Stdio.eprintln("--aot requires a .veinsw, .veinsy, or .veinsm model path")
                 fail StreamError {}
             }
             let model = args[0].clone()
@@ -845,6 +1306,18 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio
             opts.onnx_enabled = true
             opts.onnx_aot = true
             opts.onnx_model = model
+        } else if flag == "--sgie" {
+            if args.len() == 0 {
+                std.sys.Stdio.eprintln("--sgie requires a .veinsm classifier model path")
+                fail StreamError {}
+            }
+            let model = args[0].clone()
+            args.drop_front(1)
+            if model.is_empty() {
+                std.sys.Stdio.eprintln("--sgie requires a non-empty model path")
+                fail StreamError {}
+            }
+            opts.sgie_model = model
         } else if flag == "--aot-size" {
             let n = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 0 } else { 0u64 }
             if n < 64 || n > 2048 || n % 32 != 0 {
@@ -876,6 +1349,14 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio
                 fail StreamError {}
             }
             opts.motion_threshold = n
+            args.drop_front(1)
+        } else if flag == "--infer-interval" {
+            let n = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 0 } else { 0u64 }
+            if n == 0 || n > 64 {
+                std.sys.Stdio.eprintln("--infer-interval requires 1 to 64")
+                fail StreamError {}
+            }
+            opts.infer_interval = n
             args.drop_front(1)
         } else if flag == "--infer-log" {
             if args.len() == 0 {
@@ -949,6 +1430,68 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio
             }
             opts.retries = n
             args.drop_front(1)
+        } else if flag == "--in" {
+            if args.len() == 0 {
+                std.sys.Stdio.eprintln("--in requires an input URL or file path")
+                fail StreamError {}
+            }
+            let url = args[0].clone()
+            args.drop_front(1)
+            if url.is_empty() {
+                std.sys.Stdio.eprintln("--in requires a non-empty URL or path")
+                fail StreamError {}
+            }
+            opts.multi_inputs.push(move url)
+        } else if flag == "--multi-in" {
+            if args.len() == 0 {
+                std.sys.Stdio.eprintln("--multi-in requires comma-separated URLs or paths")
+                fail StreamError {}
+            }
+            let spec = args[0].clone()
+            args.drop_front(1)
+            if spec.is_empty() {
+                std.sys.Stdio.eprintln("--multi-in requires at least one input")
+                fail StreamError {}
+            }
+            for part in spec.split(",") {
+                if part.is_empty() {
+                    std.sys.Stdio.eprintln("--multi-in contains an empty stream entry")
+                    fail StreamError {}
+                }
+                opts.multi_inputs.push(part.clone())
+            }
+        } else if flag == "--batch-size" {
+            let n = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 0 } else { 0u64 }
+            if n == 0 || n > 8 {
+                std.sys.Stdio.eprintln("--batch-size requires 1 to 8 frames")
+                fail StreamError {}
+            }
+            opts.batch_size = n
+            args.drop_front(1)
+        } else if flag == "--batch-timeout-us" {
+            let n = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 5_000_001 } else { 5_000_001u64 }
+            if n > 5_000_000 {
+                std.sys.Stdio.eprintln("--batch-timeout-us requires 0 to 5000000 microseconds")
+                fail StreamError {}
+            }
+            opts.batch_timeout_us = n
+            args.drop_front(1)
+        } else if flag == "--tile" {
+            if args.len() == 0 {
+                std.sys.Stdio.eprintln("--tile requires WxH (e.g. 1280x720)")
+                fail StreamError {}
+            }
+            let spec = args[0].clone()
+            args.drop_front(1)
+            let (tw, th) = try { parse_tile_spec(spec)? } catch {
+                StreamError { .. } => {
+                    std.sys.Stdio.eprintln("invalid --tile (expected WxH between 32x32 and 7680x4320)")
+                    fail StreamError {}
+                }
+            }
+            opts.tile_enabled = true
+            opts.tile_w = tw
+            opts.tile_h = th
         } else {
             std.sys.Stdio.eprintln("unknown option")
             fail StreamError {}
@@ -958,9 +1501,332 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio
     opts
 }
 
+priv fn run_multi_tiler_stage(
+    num_streams: u64,
+    tile_w: u64,
+    tile_h: u64,
+    sink_fake: bool,
+    sink_stream: bool,
+    forward_infer: bool,
+    mux_ready: std.sync.Channel<FrameBatch<Gray8>>,
+    infer_ready: std.sync.Channel<FrameBatch<Gray8>>,
+    in_free: std.sync.Channel<Video<Gray8>>,
+    sink_ready: std.sync.Channel<Video<Gray8>>,
+    sink_free: std.sync.Channel<Video<Gray8>>,
+) -> (SinkStats, Video<Gray8>) {
+    defer std.sync.Channel.close(infer_ready)
+    defer FrameEdge.close_ready(sink_ready)
+    let tiler = StreamTiler.new(num_streams, tile_w, tile_h)
+    let fake_sink = FakeSink.new()
+    loop {
+        let batch = match move (try mux_ready.recv()) {
+            .Ok(b) => b,
+            .Err(_) => break,
+        }
+        tiler.compose_batch(batch)
+        if sink_fake {
+            fake_sink.push(tiler.canvas)
+        }
+        if sink_stream {
+            let _ = FrameEdge.dispatch(sink_ready, sink_free, tiler.canvas)
+        }
+        if forward_infer {
+            match move infer_ready.send(move batch) {
+                .Ok(_) => {}
+                .Err(_) => {
+                    break
+                }
+            }
+        } else {
+            FrameBatch.recycle(in_free, move batch)
+        }
+    }
+    (fake_sink.stats(), tiler.canvas)
+}
+
+priv fn drain_batches_no_infer(
+    sink_fake: bool,
+    batch_ready: std.sync.Channel<FrameBatch<Gray8>>,
+    in_free: std.sync.Channel<Video<Gray8>>,
+) -> (u64, SinkStats) {
+    let fake_sink = FakeSink.new()
+    let frames = 0u64
+    loop {
+        let batch = match move (try batch_ready.recv()) {
+            .Ok(b) => b,
+            .Err(_) => break,
+        }
+        for item in batch.items.view_of() {
+            if sink_fake {
+                fake_sink.push(item.frame)
+            }
+            frames += 1
+        }
+        FrameBatch.recycle(in_free, move batch)
+    }
+    (frames, fake_sink.stats())
+}
+
+priv fn run_multi_stream(mut opts: Options, args: [str])
+    needs { Decoder, RtspOut, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+    fails { StreamError, std.sys.IoError } {
+    if args.len() > 2 {
+        std.sys.Stdio.eprintln("usage: veins --multi-in URL1,URL2,... [--batch-size B] [--batch-timeout-us US] [--tile WxH] [--aot MODEL.veinsy] [--aot-size N] [--onnx-workers W] [--onnx-threads T] [--sink SPEC] [COUNT [OUTPUT.pgm|.ppm]]")
+        fail StreamError {}
+    }
+    if args.len() >= 1 {
+        let parsed = std.num.parse_u64(args[0]) ?? 0u64
+        if parsed == 0 {
+            std.sys.Stdio.eprintln("frame count must be a positive integer")
+            fail StreamError {}
+        }
+        opts.has_count = true
+        opts.count = parsed
+    }
+    if args.len() == 2 {
+        opts.has_output = true
+        opts.output = args[1].clone()
+    }
+    if opts.sink is .File { path } {
+        if opts.has_output {
+            std.sys.Stdio.eprintln("--sink file:PATH cannot be combined with a positional output file")
+            fail StreamError {}
+        }
+        opts.has_output = true
+        opts.output = path.clone()
+    }
+    if opts.sink is .Fake && opts.has_output {
+        std.sys.Stdio.eprintln("--sink fake cannot be combined with an output file")
+        fail StreamError {}
+    }
+    if opts.has_output && !opts.tile_enabled {
+        std.sys.Stdio.eprintln("multi-stream file output requires --tile WxH")
+        fail StreamError {}
+    }
+    if opts.onnx_enabled && (!opts.onnx_aot || !opts.onnx_model.ends_with(".veinsy")) {
+        std.sys.Stdio.eprintln("multi-stream batched inference requires a pure-Blood .veinsy model (--aot)")
+        fail StreamError {}
+    }
+
+    let num_streams = opts.multi_inputs.len()
+    let max_b = opts.batch_size
+    let limit = opts.count
+    let sink_fake = opts.sink is .Fake
+    let sink_stream = opts.sink is .Rtsp { .. } || opts.sink is .Preview { .. }
+    let sink_explicit = !(opts.sink is .Default)
+    let active_filters = if opts.filter_set {
+        opts.filters
+    } else if opts.onnx_enabled || opts.tile_enabled {
+        let raw_copy: Vec<FilterOp> = [FilterOp.Brighten { delta: 0 }]
+        raw_copy
+    } else {
+        opts.filters
+    }
+
+    let in_cap = max_b * 4 + num_streams * 2
+    let in_ready = std.sync.Channel.new<MuxItem<Gray8>>(in_cap)
+    let in_free = std.sync.Channel.new<Video<Gray8>>(in_cap + max_b * 2)
+    let mux_ready = std.sync.Channel.new<FrameBatch<Gray8>>(4)
+    let infer_ready = std.sync.Channel.new<FrameBatch<Gray8>>(4)
+    let (sink_ready, sink_free) = FrameEdge.open<Gray8>(2)
+    defer std.sync.Channel.release(move in_ready)
+    defer std.sync.Channel.release(move in_free)
+    defer std.sync.Channel.release(move mux_ready)
+    defer std.sync.Channel.release(move infer_ready)
+    defer FrameEdge.release(move sink_ready, move sink_free)
+    if !opts.tile_enabled || !opts.onnx_enabled {
+        std.sync.Channel.close(infer_ready)
+    }
+    if !opts.tile_enabled || !sink_stream {
+        FrameEdge.close_all(sink_ready, sink_free)
+    }
+
+    let start = std.sys.Clock.now()
+    let mux_cfg = StreamMuxConfig.new(max_b, opts.batch_timeout_us)
+    let urls = opts.multi_inputs.view_of()
+    let fops = active_filters.view_of()
+    let model = opts.onnx_model.clone()
+    let ilog = opts.infer_log.clone()
+    let aot_size = opts.aot_size
+    let workers = opts.onnx_workers
+    let threads = opts.onnx_threads
+    let metrics_enabled = opts.metrics
+    let tile_enabled = opts.tile_enabled
+    let tile_w = opts.tile_w
+    let tile_h = opts.tile_h
+    let onnx_enabled = opts.onnx_enabled
+    let rtsp_url = match opts.sink {
+        .Rtsp { url } => url.clone(),
+        _ => "",
+    }
+
+    let (decoded_total, mux_stats, infer_stats, infer_metrics, sink_stats, sink_metrics, last_canvas) = scope {
+        let decoders_task = fork { run_multi_stream_decoders(urls, limit, fops, in_ready, in_free)? }
+        let mux_task = fork { run_stream_mux(mux_cfg, in_ready, mux_ready) }
+
+        let stage_res = try {
+            if tile_enabled {
+                let tiler_task = fork {
+                    run_multi_tiler_stage(
+                        num_streams, tile_w, tile_h, sink_fake, sink_stream, onnx_enabled,
+                        mux_ready, infer_ready, in_free, sink_ready, sink_free,
+                    )
+                }
+                let infer_res = if opts.sink is .Rtsp { .. } {
+                    let sink_task = fork { run_rtsp_sink(rtsp_url, tile_w, tile_h, metrics_enabled, sink_ready, sink_free)? }
+                    let i_res = try {
+                        if onnx_enabled {
+                            run_aot_yolo_batch_pool(model, ilog, aot_size, max_b, workers, threads, metrics_enabled, infer_ready, in_free)?
+                        } else {
+                            (InferStats.empty(), StageMetrics.new(false, 0))
+                        }
+                    } catch {
+                        StreamError { .. } => {
+                            std.sync.Channel.close(in_ready)
+                            std.sync.Channel.close(mux_ready)
+                            std.sync.Channel.close(infer_ready)
+                            FrameEdge.close_all(sink_ready, sink_free)
+                            let _ = std.tasks.Task.join(move sink_task)
+                            let _ = std.tasks.Task.join_ok(move tiler_task)
+                            fail StreamError {}
+                        }
+                    }
+                    let s_join = std.tasks.Task.join(move sink_task)
+                    let (fake_st, canvas) = std.tasks.Task.join_ok(move tiler_task)
+                    let _ = fake_st
+                    let (ss0, sm0) = match move s_join {
+                        .Ok(res) => res,
+                        .Err(err) => fail err,
+                    }
+                    (i_res.0, i_res.1, ss0, sm0, Option<Video<Gray8>>.Some(canvas))
+                } else if opts.sink is .Preview { cols, rows } {
+                    let sink_task = fork { run_preview_sink(cols, rows, metrics_enabled, sink_ready, sink_free)? }
+                    let i_res = try {
+                        if onnx_enabled {
+                            run_aot_yolo_batch_pool(model, ilog, aot_size, max_b, workers, threads, metrics_enabled, infer_ready, in_free)?
+                        } else {
+                            (InferStats.empty(), StageMetrics.new(false, 0))
+                        }
+                    } catch {
+                        StreamError { .. } => {
+                            std.sync.Channel.close(in_ready)
+                            std.sync.Channel.close(mux_ready)
+                            std.sync.Channel.close(infer_ready)
+                            FrameEdge.close_all(sink_ready, sink_free)
+                            let _ = std.tasks.Task.join(move sink_task)
+                            let _ = std.tasks.Task.join_ok(move tiler_task)
+                            fail StreamError {}
+                        }
+                    }
+                    let s_join = std.tasks.Task.join(move sink_task)
+                    let (fake_st, canvas) = std.tasks.Task.join_ok(move tiler_task)
+                    let _ = fake_st
+                    let (ss0, sm0) = match move s_join {
+                        .Ok(res) => res,
+                        .Err(err) => fail err,
+                    }
+                    (i_res.0, i_res.1, ss0, sm0, Option<Video<Gray8>>.Some(canvas))
+                } else {
+                    let i_res = try {
+                        if onnx_enabled {
+                            run_aot_yolo_batch_pool(model, ilog, aot_size, max_b, workers, threads, metrics_enabled, infer_ready, in_free)?
+                        } else {
+                            (InferStats.empty(), StageMetrics.new(false, 0))
+                        }
+                    } catch {
+                        StreamError { .. } => {
+                            std.sync.Channel.close(in_ready)
+                            std.sync.Channel.close(mux_ready)
+                            std.sync.Channel.close(infer_ready)
+                            let _ = std.tasks.Task.join_ok(move tiler_task)
+                            fail StreamError {}
+                        }
+                    }
+                    let (fake_st, canvas) = std.tasks.Task.join_ok(move tiler_task)
+                    (i_res.0, i_res.1, fake_st, StageMetrics.new(false, 0), Option<Video<Gray8>>.Some(canvas))
+                }
+                infer_res
+            } else if onnx_enabled {
+                let (is0, im0) = run_aot_yolo_batch_pool(model, ilog, aot_size, max_b, workers, threads, metrics_enabled, mux_ready, in_free)?
+                let fake_st = if sink_fake {
+                    SinkStats { frames: is0.frames, bytes: 0 }
+                } else {
+                    SinkStats { frames: 0, bytes: 0 }
+                }
+                (is0, im0, fake_st, StageMetrics.new(false, 0), Option<Video<Gray8>>.None)
+            } else {
+                let (_, fake_st) = drain_batches_no_infer(sink_fake, mux_ready, in_free)
+                (InferStats.empty(), StageMetrics.new(false, 0), fake_st, StageMetrics.new(false, 0), Option<Video<Gray8>>.None)
+            }
+        } catch {
+            StreamError { .. } => {
+                std.sync.Channel.close(in_ready)
+                std.sync.Channel.close(mux_ready)
+                let _ = std.tasks.Task.join_ok(move mux_task)
+                let _ = std.tasks.Task.join(move decoders_task)
+                fail StreamError {}
+            }
+            std.sys.IoError { kind, path } => {
+                std.sync.Channel.close(in_ready)
+                std.sync.Channel.close(mux_ready)
+                let _ = std.tasks.Task.join_ok(move mux_task)
+                let _ = std.tasks.Task.join(move decoders_task)
+                fail std.sys.IoError { kind, path }
+            }
+        }
+
+        let mstats = std.tasks.Task.join_ok(move mux_task)
+        let dec = match move std.tasks.Task.join(move decoders_task) {
+            .Ok(n) => n,
+            .Err(err) => fail err,
+        }
+        (dec, mstats, stage_res.0, stage_res.1, stage_res.2, stage_res.3, stage_res.4)
+    }
+
+    let finish = std.sys.Clock.now()
+    let wall_us = (finish - start) / 1000
+    let final_sink_frames = sink_stats.frames
+    let final_sink_bytes = sink_stats.bytes
+    if opts.has_output {
+        if move last_canvas is .Some(canvas) {
+            let written = write_image(opts.output, canvas)?
+            if opts.sink is .File { .. } && written > 0 {
+                final_sink_frames = 1
+                final_sink_bytes = written
+            }
+        }
+    }
+    let line = "streams=$num_streams frames=${mux_stats.frames} decoded=$decoded_total batches=${mux_stats.batches} full_batches=${mux_stats.full_batches} timeout_batches=${mux_stats.timeout_batches} eof_batches=${mux_stats.eof_batches} batch_size=$max_b wall_us=$wall_us"
+    if tile_enabled {
+        line.push(" tile=${tile_w}x${tile_h}")
+    }
+    if sink_explicit {
+        let sname = sink_kind_name(opts.sink)
+        line.push(" sink=$sname sink_frames=$final_sink_frames sink_bytes=$final_sink_bytes")
+    }
+    if onnx_enabled {
+        let run_us = if infer_stats.frames > 0 { (infer_stats.infer_ns_total / infer_stats.frames) / 1000 } else { 0u64 }
+        line.push(" infer_frames=${infer_stats.frames} infer_top1=${infer_stats.last_class} infer_score_milli=${infer_stats.last_score_milli} infer_us=$run_us")
+    }
+    line.push("\n")
+    std.sys.Stdio.write_out(line)?
+    if metrics_enabled {
+        if sink_stream {
+            std.sys.Stdio.write_out(StageMetrics.format_line("sink", sink_metrics))?
+        }
+        if onnx_enabled {
+            std.sys.Stdio.write_out(StageMetrics.format_line("infer", infer_metrics))?
+        }
+    }
+}
+
 priv fn run(move args: Vec<str>) needs { Decoder, RtspOut, OnnxInfer, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
     fails { StreamError, std.sys.IoError } {
     let opts = options(mut args)?
+    if opts.multi_inputs.len() > 0 {
+        run_multi_stream(mut opts, args.view_of())?
+        return
+    }
     if args.len() > 3 {
         std.sys.Stdio.eprintln("usage: veins [--config FILE.json] [--cuda [--host-filter]] [--filter SPEC] [--reconfig N=SPEC] [--tee SPEC=OUT] [--sink fake|preview[:WxH]|rtsp://URL|file:PATH] [--av-sync] [--metrics] [--latest] [--reconnect N] [--decode-only] [INPUT [COUNT [LAST_FRAME.pgm|.ppm]]]")
         fail StreamError {}
@@ -1018,6 +1884,18 @@ priv fn run(move args: Vec<str>) needs { Decoder, RtspOut, OnnxInfer, std.sys.Cl
         std.sys.Stdio.eprintln("--onnx cannot be combined with --decode-only")
         fail StreamError {}
     }
+    if (opts.track || opts.osd) && opts.decode_only {
+        std.sys.Stdio.eprintln("--track/--osd cannot be combined with --decode-only")
+        fail StreamError {}
+    }
+    if (opts.track || opts.osd) && !opts.onnx_enabled {
+        std.sys.Stdio.eprintln("--track/--osd requires --onnx or --aot")
+        fail StreamError {}
+    }
+    if !opts.sgie_model.is_empty() && (!opts.onnx_enabled || !opts.onnx_aot) {
+        std.sys.Stdio.eprintln("--sgie requires a primary --aot detector model")
+        fail StreamError {}
+    }
     if !opts.has_input || (opts.decode_only && opts.has_output) || opts.count == 0 {
         std.sys.Stdio.eprintln("usage: veins [--config FILE.json] [--cuda [--host-filter]] [--filter SPEC] [--reconfig N=SPEC] [--tee SPEC=OUT] [--sink fake|preview[:WxH]|rtsp://URL|file:PATH] [--av-sync] [--metrics] [--latest] [--reconnect N] [--decode-only] [INPUT [COUNT [LAST_FRAME.pgm|.ppm]]]")
         fail StreamError {}
@@ -1059,6 +1937,8 @@ priv fn run(move args: Vec<str>) needs { Decoder, RtspOut, OnnxInfer, std.sys.Cl
     let infer_last_score = 0i64
     let infer_pre_ns = 0u64
     let infer_run_ns = 0u64
+    let total_tracks = 0u64
+    let active_tracks_last = 0u64
     let av_dropped = 0u64
     let reconfigs = 0u64
     let retries = 0u64
@@ -1095,9 +1975,13 @@ priv fn run(move args: Vec<str>) needs { Decoder, RtspOut, OnnxInfer, std.sys.Cl
                 onnx_workers: opts.onnx_workers,
                 aot_size: opts.aot_size,
                 motion_threshold: opts.motion_threshold,
+                infer_interval: opts.infer_interval,
+                track: opts.track,
+                osd: opts.osd,
+                osd_ppm_clean: opts.osd && opts.has_output && opts.output.ends_with(".ppm"),
                 retries: opts.retries,
             }
-            let (total, out) = session(s, move active_filters, rules, next_rule, tee_ops, opts.sink, opts.onnx_model, opts.infer_log, decoded, move pool)?
+            let (total, out) = session(s, move active_filters, rules, next_rule, tee_ops, opts.sink, opts.onnx_model, opts.sgie_model, opts.infer_log, decoded, move pool)?
             pool = out.pool
             active_filters = out.active_filters
             next_rule = out.next_rule
@@ -1115,6 +1999,8 @@ priv fn run(move args: Vec<str>) needs { Decoder, RtspOut, OnnxInfer, std.sys.Cl
                 infer_pre_ns += out.infer_stats.preprocess_ns_total
                 infer_run_ns += out.infer_stats.infer_ns_total
             }
+            total_tracks += out.total_tracks
+            active_tracks_last = out.active_tracks_last
             av_dropped += out.av_dropped
             reconfigs += out.reconfigs
             processing += out.processing
@@ -1142,6 +2028,17 @@ priv fn run(move args: Vec<str>) needs { Decoder, RtspOut, OnnxInfer, std.sys.Cl
                         downloads += 1
                         written = write_image(opts.output, snap)?
                         FramePool.give(mut pool, move snap)
+                    } else if opts.osd && opts.output.ends_with(".ppm") {
+                        if move out.clean_last_frame is .Some(clean_frame) {
+                            written = write_image_rgba_osd(opts.output, clean_frame, out.last_tracks.view_of(), out.last_fps_tenths)?
+                            FramePool.give(mut pool, move clean_frame)
+                            if move out.last_frame is .Some(frame) {
+                                FramePool.give(mut pool, move frame)
+                            }
+                        } else if move out.last_frame is .Some(frame) {
+                            written = write_image_rgba_osd(opts.output, frame, out.last_tracks.view_of(), out.last_fps_tenths)?
+                            FramePool.give(mut pool, move frame)
+                        }
                     } else if move out.last_frame is .Some(frame) {
                         written = write_image(opts.output, frame)?
                         FramePool.give(mut pool, move frame)
@@ -1174,6 +2071,9 @@ priv fn run(move args: Vec<str>) needs { Decoder, RtspOut, OnnxInfer, std.sys.Cl
                     let pre_us = if infer_frames > 0 { (infer_pre_ns / infer_frames) / 1000 } else { 0u64 }
                     let run_us = if infer_frames > 0 { (infer_run_ns / infer_frames) / 1000 } else { 0u64 }
                     line.push(" infer_frames=$infer_frames infer_skipped=$infer_skipped infer_top1=$infer_last_class infer_score_milli=$infer_last_score preprocess_us=$pre_us infer_us=$run_us")
+                    if opts.track {
+                        line.push(" tracked_ids=$total_tracks active_tracks=$active_tracks_last")
+                    }
                 }
                 line.push("\n")
                 std.sys.Stdio.write_out(line)?

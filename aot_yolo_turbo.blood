@@ -3464,6 +3464,124 @@ pub fn run_aot_yolo_turbo_pool_bytes(
     (stats, metrics)
 }
 
+priv fn run_aot_yolo_turbo_det_worker(
+    w24: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    size: u64,
+    threads: u32,
+    det_ready: std.sync.Channel<InferJob>,
+    post_ready: std.sync.Channel<DetResult>,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    let scratch = YoloTurboScratch.new(size)
+    let raw_cap = if threads <= 1 { 1u64 } else if threads >= 4 { threads.to_u64() * 2 } else { threads.to_u64() }
+    let pool_cap = if raw_cap > 8 { 8u64 } else { raw_cap }
+    let ts_pool = std.sync.Channel.new<TurboThreadScratch>(pool_cap)
+    defer std.sync.Channel.release(move ts_pool)
+    for _ in 0u64..pool_cap {
+        let _ = ts_pool.try_send(TurboThreadScratch.new(size))
+    }
+    let tables = NormTables.imagenet()
+    let cached_w = 0u64
+    let cached_h = 0u64
+    let lb_new_w = 0u64
+    let lb_new_h = 0u64
+    let lb_pad_x = 0u64
+    let lb_pad_y = 0u64
+    let lb_scale = 1.0
+    let x_lut: Vec<u64> = []
+    let y_lut: Vec<u64> = []
+
+    loop {
+        let job = match move (try det_ready.recv()) {
+            .Ok(j) => j,
+            .Err(_) => break,
+        }
+        let seq = job.seq
+        let frame = job.frame
+        let fw = frame.width
+        let fh = frame.height
+        if fw != cached_w || fh != cached_h {
+            let sw = fw.to_f64()
+            let sh = fh.to_f64()
+            let s_f = size.to_f64()
+            let sx = s_f / sw
+            let sy = s_f / sh
+            lb_scale = if sx < sy { sx } else { sy }
+            lb_new_w = (sw * lb_scale + 0.5).to_u64()
+            lb_new_h = (sh * lb_scale + 0.5).to_u64()
+            lb_pad_x = (size - lb_new_w) / 2
+            lb_pad_y = (size - lb_new_h) / 2
+            x_lut = build_resize_lut(fw, lb_new_w)
+            y_lut = build_resize_lut(fh, lb_new_h)
+            cached_w = fw
+            cached_h = fh
+        }
+        let t0 = std.sys.Clock.now()
+        let p2_len = scratch.p2.len()
+        fused_stem_m0_m1_turbo_gray8(
+            frame.data.view_of(), frame.stride, size,
+            lb_new_w, lb_new_h, lb_pad_x, lb_pad_y,
+            x_lut.view_of(), y_lut.view_of(), tables.gray,
+            w24, w_off, b_off, mut scratch.p2.slice_mut(0, p2_len),
+            ts_pool, threads,
+        )
+        let dets = yolov8_turbo_forward_detect_from_p2(
+            w24, w_off, b_off, mut scratch, ts_pool,
+            fw, fh, lb_scale, lb_pad_x, lb_pad_y, threads,
+        )
+        let t2 = std.sys.Clock.now()
+        let res = DetResult {
+            seq,
+            frame,
+            has_dets: true,
+            dets,
+            pre_ns: 0u64,
+            inf_ns: t2 - t0,
+        }
+        if !(post_ready.send(move res) is .Ok(_)) { break }
+    }
+}
+
+priv fn run_aot_yolo_turbo_det_workers(
+    w24: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    size: u64,
+    workers: u32,
+    threads: u32,
+    det_ready: std.sync.Channel<InferJob>,
+    post_ready: std.sync.Channel<DetResult>,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    if workers <= 1 {
+        run_aot_yolo_turbo_det_worker(w24, w_off, b_off, size, threads, det_ready, post_ready)
+        return
+    }
+    scope {
+        let task = fork { run_aot_yolo_turbo_det_worker(w24, w_off, b_off, size, threads, det_ready, post_ready) }
+        run_aot_yolo_turbo_det_workers(w24, w_off, b_off, size, workers - 1, threads, det_ready, post_ready)
+        std.tasks.Task.join_ok(move task)
+    }
+}
+
+/// Runs Pure-Blood Turbo YOLOv8n (`VNY80004`) forwarding owned frames and
+/// `DetBox`es to `post_ready` for ordered tracking and OSD rendering.
+pub fn run_aot_yolo_turbo_det_pool_bytes(
+    raw_bytes: [u8],
+    size: u64,
+    workers: u32,
+    threads: u32,
+    det_ready: std.sync.Channel<InferJob>,
+    post_ready: std.sync.Channel<DetResult>,
+) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    let weights = YoloTurboWeights.from_bytes(raw_bytes)?
+    let eff_threads = if threads == 0 { 1u32 } else { threads }
+    run_aot_yolo_turbo_det_workers(
+        weights.data.view_of(), weights.w_off, weights.b_off,
+        size, workers, eff_threads, det_ready, post_ready,
+    )
+}
+
 test "aot_yolo_turbo silu_pw66 matches exact SiLU within 1e-4" {
     let xs: [f32; 8] = [-12.0f32, -3.5f32, -1.2f32, -0.25f32, 0.0f32, 0.8f32, 3.4f32, 9.0f32]
     let got = std.simd.f32x8.to_array(silu_pw66(std.simd.f32x8.from_array(xs)))

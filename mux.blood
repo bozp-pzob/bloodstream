@@ -1,0 +1,445 @@
+namespace veins
+
+// Pure-Blood Multi-Stream Batching Multiplexer (`StreamMux`, `nvstreammux` equivalent).
+//
+// Decodes `N` concurrent video / RTSP streams on concurrent Blood tasks into
+// recycled `Video<Gray8>` buffers and assembles time-bounded `FrameBatch<Gray8>`
+// micro-batches:
+//   - Flushes immediately when `batch.len() == max_batch`
+//   - Flushes early when `batch_timeout_us` elapses after the first item arrives
+//   - Drains all in-flight frames with zero frame loss on upstream EOF
+
+/// Single frame tagged with its source stream ID and per-stream sequence number.
+pub struct MuxItem<F> {
+    pub stream_id: u32
+    pub seq: u64
+    pub frame: Video<F>
+}
+
+/// Time-bounded micro-batch of frames collected across `N` concurrent streams.
+pub struct FrameBatch<F> {
+    pub batch_id: u64
+    pub items: Vec<MuxItem<F>>
+}
+
+pub fn FrameBatch.new<F>(batch_id: u64, cap: u64) -> FrameBatch<F> {
+    FrameBatch<F> {
+        batch_id,
+        items: Vec.with_capacity<MuxItem<F>>(cap),
+    }
+}
+
+pub fn FrameBatch.len<F>(batch: FrameBatch<F>) -> u64 {
+    batch.items.len()
+}
+
+pub fn FrameBatch.is_empty<F>(batch: FrameBatch<F>) -> bool {
+    batch.items.is_empty()
+}
+
+pub fn FrameBatch.push<F>(mut batch: FrameBatch<F>, move item: MuxItem<F>) {
+    batch.items.push(move item)
+}
+
+/// Recycles every frame buffer in `batch` back to the shared free-buffer channel
+/// so steady-state multi-stream decoding performs zero heap allocations.
+pub fn FrameBatch.recycle<F: Pix + std.Portable>(
+    free: std.sync.Channel<Video<F>>,
+    move batch: FrameBatch<F>,
+) {
+    for item in move batch.items {
+        let _ = free.try_send(move item.frame)
+    }
+}
+
+/// Configuration for `StreamMux` micro-batch assembly.
+@derive(Copy, Eq)
+pub struct StreamMuxConfig {
+    pub max_batch: u64
+    pub batch_timeout_us: u64
+}
+
+pub fn StreamMuxConfig.new(max_batch: u64, batch_timeout_us: u64) -> StreamMuxConfig {
+    let eff = if max_batch == 0 { 1u64 } else { max_batch }
+    StreamMuxConfig {
+        max_batch: eff,
+        batch_timeout_us,
+    }
+}
+
+/// Summary counters produced by `run_stream_mux`.
+@derive(Copy, Eq)
+pub struct StreamMuxStats {
+    pub batches: u64
+    pub frames: u64
+    pub full_batches: u64
+    pub timeout_batches: u64
+    pub eof_batches: u64
+}
+
+pub fn StreamMuxStats.empty() -> StreamMuxStats {
+    StreamMuxStats {
+        batches: 0,
+        frames: 0,
+        full_batches: 0,
+        timeout_batches: 0,
+        eof_batches: 0,
+    }
+}
+
+/// Acquires a recycled `Video<Gray8>` from `free` (resizing only if geometry
+/// changed), or allocates a fresh buffer if `free` is currently empty.
+pub fn acquire_pooled_gray8(
+    free: std.sync.Channel<Video<Gray8>>,
+    width: u64,
+    height: u64,
+    pts_us: i64,
+) -> Video<Gray8> {
+    let needed = Gray8.frame_bytes(width, height)
+    match move free.try_recv() {
+        .Ok(existing) => {
+            if existing.data.len() != needed {
+                std.Vec.resize_u8(mut existing.data, needed, 0)
+            }
+            existing.width = width
+            existing.height = height
+            existing.stride = Gray8.row_stride(width)
+            existing.pts_us = pts_us
+            existing
+        }
+        .Err(_) => {
+            let buf = Vec.with_capacity_u8(needed)
+            std.Vec.resize_u8(mut buf, needed, 0)
+            Video<Gray8> {
+                fmt: Gray8 {},
+                width,
+                height,
+                stride: Gray8.row_stride(width),
+                pts_us,
+                data: buf,
+            }
+        }
+    }
+}
+
+/// Pure-Blood `StreamMux` stage: reads `MuxItem<F>` from `in_ready` and emits
+/// `FrameBatch<F>` to `out_ready`.
+///
+/// Flushes a batch as soon as `items.len() == cfg.max_batch`, OR when
+/// `cfg.batch_timeout_us` elapses after the first item enters the batch, OR
+/// immediately upon upstream EOF without losing a single frame.
+pub fn run_stream_mux<F: Pix + std.Portable>(
+    cfg: StreamMuxConfig,
+    in_ready: std.sync.Channel<MuxItem<F>>,
+    out_ready: std.sync.Channel<FrameBatch<F>>,
+) -> StreamMuxStats needs { std.sys.Clock } {
+    defer std.sync.Channel.close(out_ready)
+    let max_b = if cfg.max_batch == 0 { 1u64 } else { cfg.max_batch }
+    let timeout_ns = cfg.batch_timeout_us * 1000
+    let batch_id = 0u64
+    let stats = StreamMuxStats.empty()
+
+    loop {
+        let first = match move (try in_ready.recv()) {
+            .Ok(item) => item,
+            .Err(_) => break,
+        }
+        let batch = FrameBatch.new<F>(batch_id, max_b)
+        batch.push(move first)
+
+        let hit_timeout = false
+        let hit_eof = false
+        let deadline_ns = if max_b > 1 && timeout_ns > 0 {
+            std.sys.Clock.now() + timeout_ns
+        } else {
+            0u64
+        }
+
+        while batch.len() < max_b {
+            if timeout_ns == 0 {
+                match move in_ready.try_recv() {
+                    .Ok(item) => batch.push(move item),
+                    .Err(err) => {
+                        if err == .Closed {
+                            hit_eof = true
+                        } else {
+                            hit_timeout = true
+                        }
+                        break
+                    }
+                }
+            } else {
+                let now = std.sys.Clock.now()
+                if now >= deadline_ns {
+                    hit_timeout = true
+                    break
+                }
+                match move in_ready.recv_timeout(deadline_ns - now) {
+                    .Ok(item) => batch.push(move item),
+                    .Err(err) => {
+                        if err == .Closed {
+                            hit_eof = true
+                        } else {
+                            hit_timeout = true
+                        }
+                        break
+                    }
+                }
+            }
+        }
+
+        let n_items = batch.len()
+        stats.batches += 1
+        stats.frames += n_items
+        if n_items == max_b {
+            stats.full_batches += 1
+        } else if hit_eof {
+            stats.eof_batches += 1
+        } else if hit_timeout {
+            stats.timeout_batches += 1
+        }
+
+        match move out_ready.send(move batch) {
+            .Ok(_) => {}
+            .Err(_) => break,
+        }
+        batch_id += 1
+        if hit_eof { break }
+    }
+    stats
+}
+
+/// Decodes a single stream (`url`, `stream_id`) up to `limit` frames into
+/// recycled `Video<Gray8>` buffers and publishes `MuxItem<Gray8>` to `in_ready`.
+priv fn decode_one_stream_into_mux(
+    stream_id: u32,
+    url: str,
+    limit: u64,
+    filters: [FilterOp],
+    in_ready: std.sync.Channel<MuxItem<Gray8>>,
+    in_free: std.sync.Channel<Video<Gray8>>,
+) -> u64 needs { Decoder } fails { StreamError } {
+    let .Some(ctx) = Decoder.open(url, 0u32) else { fail StreamError {} }
+    defer Decoder.close(ctx)
+    let width = Decoder.width(ctx)
+    let height = Decoder.height(ctx)
+    let pixels = width * height
+    let first_op = if filters.len() > 0 { filters[0] } else { FilterOp.Brighten { delta: 0 } }
+    let (first_kernel, first_param) = resolve_first_kernel(first_op)
+    let local_pool = FramePool.new(Gray8 {})
+    let seq = 0u64
+
+    while seq < limit {
+        let rc = Decoder.next(ctx, 0u32)
+        if rc == 0 { break }
+        if rc < 0 { fail StreamError {} }
+        let stamp = Decoder.pts(ctx, 0u32)
+        let target = acquire_pooled_gray8(in_free, width, height, stamp)
+        if Decoder.render(ctx, 0u32, first_kernel, first_param, mut target.data.slice_mut(0, pixels)) < 0 {
+            let _ = in_free.try_send(move target)
+            fail StreamError {}
+        }
+        for i in 1u64..filters.len() {
+            target = apply_chained_op(filters[i], move target, mut local_pool)
+        }
+        seq += 1
+        let item = MuxItem<Gray8> {
+            stream_id,
+            seq,
+            frame: target,
+        }
+        match move in_ready.send(move item) {
+            .Ok(_) => {}
+            .Err(_) => break,
+        }
+    }
+    seq
+}
+
+priv fn spawn_mux_decoders_from(
+    urls: [str],
+    idx: u64,
+    limit: u64,
+    filters: [FilterOp],
+    in_ready: std.sync.Channel<MuxItem<Gray8>>,
+    in_free: std.sync.Channel<Video<Gray8>>,
+) -> u64 needs { Decoder, std.tasks.Tasks } fails { StreamError } {
+    if idx >= urls.len() {
+        return 0u64
+    }
+    let url = urls[idx].clone()
+    let sid = idx.to_u32()
+    if idx + 1 == urls.len() {
+        return decode_one_stream_into_mux(sid, url, limit, filters, in_ready, in_free)?
+    }
+    scope {
+        let task = fork { decode_one_stream_into_mux(sid, url, limit, filters, in_ready, in_free)? }
+        let rest = try {
+            spawn_mux_decoders_from(urls, idx + 1, limit, filters, in_ready, in_free)?
+        } catch {
+            StreamError { .. } => {
+                let _ = std.tasks.Task.join(move task)
+                fail StreamError {}
+            }
+        }
+        let first = match move std.tasks.Task.join(move task) {
+            .Ok(n) => n,
+            .Err(err) => fail err,
+        }
+        first + rest
+    }
+}
+
+/// Runs `N` concurrent decoder tasks feeding `in_ready` and closes `in_ready`
+/// only after all `N` streams reach their frame limit or EOF (zero frame loss).
+pub fn run_multi_stream_decoders(
+    urls: [str],
+    limit_per_stream: u64,
+    filters: [FilterOp],
+    in_ready: std.sync.Channel<MuxItem<Gray8>>,
+    in_free: std.sync.Channel<Video<Gray8>>,
+) -> u64 needs { Decoder, std.tasks.Tasks } fails { StreamError } {
+    defer std.sync.Channel.close(in_ready)
+    spawn_mux_decoders_from(urls, 0, limit_per_stream, filters, in_ready, in_free)?
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+priv fn run_test_mux_stream(
+    sid: u32,
+    fill_val: u8,
+    count: u64,
+    in_ready: std.sync.Channel<MuxItem<Gray8>>,
+    in_free: std.sync.Channel<Video<Gray8>>,
+) {
+    for s in 1u64..=count {
+        let f = acquire_pooled_gray8(in_free, 16, 8, (s * 1000).to_i64())
+        f.data[0] = fill_val
+        let _ = in_ready.send(MuxItem<Gray8> { stream_id: sid, seq: s, frame: f })
+    }
+}
+
+priv fn run_test_mux_producers(
+    in_ready: std.sync.Channel<MuxItem<Gray8>>,
+    in_free: std.sync.Channel<Video<Gray8>>,
+) needs { std.tasks.Tasks } {
+    defer std.sync.Channel.close(in_ready)
+    scope {
+        let p0 = fork { run_test_mux_stream(0u32, 10u8, 5, in_ready, in_free) }
+        let p1 = fork { run_test_mux_stream(1u32, 20u8, 5, in_ready, in_free) }
+        let p2 = fork { run_test_mux_stream(2u32, 30u8, 5, in_ready, in_free) }
+        std.tasks.Task.join_ok(move p0)
+        std.tasks.Task.join_ok(move p1)
+        std.tasks.Task.join_ok(move p2)
+    }
+}
+
+test "stream mux assembles full multi-stream batches, drains eof with zero loss, and recycles" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let in_ready = std.sync.Channel.new<MuxItem<Gray8>>(16)
+        let in_free = std.sync.Channel.new<Video<Gray8>>(16)
+        let out_ready = std.sync.Channel.new<FrameBatch<Gray8>>(8)
+        defer std.sync.Channel.release(move in_ready)
+        defer std.sync.Channel.release(move in_free)
+        defer std.sync.Channel.release(move out_ready)
+
+        // Pre-seed 8 pooled buffers to verify steady-state recycling.
+        let seed_pool = FramePool.new(Gray8 {})
+        for _ in 0u64..8 {
+            let f = FramePool.take(mut seed_pool, 16, 8, 0)
+            let _ = in_free.try_send(move f)
+        }
+
+        let cfg = StreamMuxConfig.new(4, 50_000)
+        scope {
+            let mux_task = fork { run_stream_mux(cfg, in_ready, out_ready) }
+
+            // 3 concurrent producers emitting 5 frames each = 15 frames total (not divisible by 4!).
+            // Expect full batches + a final partial EOF batch with ZERO frame loss.
+            let prod_task = fork { run_test_mux_producers(in_ready, in_free) }
+
+            let per_stream = [0u64; 3]
+            let total_rx = 0u64
+            let batch_count = 0u64
+            loop {
+                let batch = match move (try out_ready.recv()) {
+                    .Ok(b) => b,
+                    .Err(_) => break,
+                }
+                assert batch.len() >= 1 && batch.len() <= 4
+                for item in batch.items.view_of() {
+                    let sid = item.stream_id.to_u64()
+                    assert sid < 3
+                    assert item.frame.data[0] == ((sid + 1) * 10).to_u8()
+                    per_stream[sid] += 1
+                    total_rx += 1
+                }
+                FrameBatch.recycle(in_free, move batch)
+                batch_count += 1
+            }
+
+            std.tasks.Task.join_ok(move prod_task)
+            let stats = std.tasks.Task.join_ok(move mux_task)
+
+            assert total_rx == 15
+            assert per_stream[0] == 5 && per_stream[1] == 5 && per_stream[2] == 5
+            assert stats.frames == 15 && stats.batches == batch_count
+            assert stats.full_batches >= 1
+            // Recycled buffers are back in `in_free`.
+            let recycled = 0u64
+            while in_free.try_recv() is .Ok(_) {
+                recycled += 1
+            }
+            assert recycled >= 8
+        }
+    }
+}
+
+test "stream mux flushes partial batch promptly on batch_timeout_us" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let in_ready = std.sync.Channel.new<MuxItem<Gray8>>(8)
+        let in_free = std.sync.Channel.new<Video<Gray8>>(8)
+        let out_ready = std.sync.Channel.new<FrameBatch<Gray8>>(8)
+        defer std.sync.Channel.release(move in_ready)
+        defer std.sync.Channel.release(move in_free)
+        defer std.sync.Channel.release(move out_ready)
+
+        // max_batch = 4, batch_timeout_us = 15_000 (15 ms)
+        let cfg = StreamMuxConfig.new(4, 15_000)
+        scope {
+            let mux_task = fork { run_stream_mux(cfg, in_ready, out_ready) }
+
+            // Send only 2 items, wait for timeout flush, then send 2 more and close.
+            let f0 = acquire_pooled_gray8(in_free, 8, 8, 100)
+            let f1 = acquire_pooled_gray8(in_free, 8, 8, 200)
+            assert in_ready.send(MuxItem<Gray8> { stream_id: 0u32, seq: 1, frame: f0 }) is .Ok(_)
+            assert in_ready.send(MuxItem<Gray8> { stream_id: 1u32, seq: 1, frame: f1 }) is .Ok(_)
+
+            let b0 = match move (try out_ready.recv()) {
+                .Ok(b) => b,
+                .Err(_) => { assert false; return }
+            }
+            assert b0.batch_id == 0 && b0.len() == 2
+            FrameBatch.recycle(in_free, move b0)
+
+            let f2 = acquire_pooled_gray8(in_free, 8, 8, 300)
+            let f3 = acquire_pooled_gray8(in_free, 8, 8, 400)
+            assert in_ready.send(MuxItem<Gray8> { stream_id: 0u32, seq: 2, frame: f2 }) is .Ok(_)
+            assert in_ready.send(MuxItem<Gray8> { stream_id: 1u32, seq: 2, frame: f3 }) is .Ok(_)
+            std.sync.Channel.close(in_ready)
+
+            let b1 = match move (try out_ready.recv()) {
+                .Ok(b) => b,
+                .Err(_) => { assert false; return }
+            }
+            assert b1.batch_id == 1 && b1.len() == 2
+            FrameBatch.recycle(in_free, move b1)
+
+            let stats = std.tasks.Task.join_ok(move mux_task)
+            assert stats.batches == 2 && stats.frames == 4
+            assert stats.timeout_batches >= 1 && stats.eof_batches == 1
+        }
+    }
+}

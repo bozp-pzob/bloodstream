@@ -1,0 +1,2538 @@
+namespace veins
+
+// Pure-Blood True `B`-Frame Cross-Stream Batched YOLOv8n Engine
+// for both `VNY80004` (FP32 `4x24`) and `VNY80005` (`vpmaddwd` `2x16_d2`).
+//
+// Zero C wrapper / zero ONNX Runtime / 100% bit-exact parity with `B = 1`:
+//   - Stacks `B` concurrent streams along the batch/M dimension so ALL cores
+//     execute the same layer simultaneously against 1 shared L3-resident weight
+//     tensor instead of `N` independent workers thrashing `N` separate layers.
+//   - Keeps a single L3-hot `p2` buffer by fusing `stem(b) -> p2 -> m2_m3 -> p3[b]`
+//     per frame (saves `(B - 1) * 9.47 MB` RSS at 1088x1088 while keeping all
+//     176 KB of stem/m2/m3 weights L2-hot).
+//   - Batched Winograd F(4x4, 3x3) stacks tiles across all `B` frames up to
+//     L2-resident `batch_cap` (24/16/12) so each of the 36 plane weight blocks
+//     is loaded ONCE into L1/L2 and multiplied against all stacked tiles via
+//     `gemm_4x24_raw` (V4) or `quantize_rows_magic_q12 + gemm_w16a16_2x16_d2_raw` (V5).
+//   - Batched direct `3x3 s=2` (`conv3x3_s2_direct_4x24_batch_par`), batched
+//     `1x1` / `concat2` / `upsample2x_concat` / separable `SPPF` / batched
+//     `Detect` class branch + per-frame exact sparse box branch & NMS.
+//   - Handles flexible `B` (`1..=8`, including partial final EOF/timeout batches).
+
+// ============================================================================
+// Local `@inline` SIMD micro-helpers (same LLVM unit as batched Winograd loops)
+// ============================================================================
+
+@inline
+priv fn silu_pw66_b(x: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let a = std.simd.f32x8.min(std.simd.f32x8.abs(x), std.simd.f32x8.splat(14.0f32))
+    let h1 = std.simd.f32x8.fma(a, std.simd.f32x8.splat(0.00060464494f32), std.simd.f32x8.splat(-0.007279547f32))
+    h1 = std.simd.f32x8.fma(a, h1, std.simd.f32x8.splat(0.027805628f32))
+    h1 = std.simd.f32x8.fma(a, h1, std.simd.f32x8.splat(-0.000258019f32))
+    h1 = std.simd.f32x8.fma(a, h1, std.simd.f32x8.splat(-0.2531764f32))
+    h1 = std.simd.f32x8.fma(a, h1, std.simd.f32x8.splat(0.50127983f32))
+    h1 = std.simd.f32x8.fma(a, h1, std.simd.f32x8.splat(-0.00006948365f32))
+    let h2 = std.simd.f32x8.fma(a, std.simd.f32x8.splat(0.00000030445784f32), std.simd.f32x8.splat(-0.00002199202f32))
+    h2 = std.simd.f32x8.fma(a, h2, std.simd.f32x8.splat(0.0006529287f32))
+    h2 = std.simd.f32x8.fma(a, h2, std.simd.f32x8.splat(-0.010238483f32))
+    h2 = std.simd.f32x8.fma(a, h2, std.simd.f32x8.splat(0.0898426f32))
+    h2 = std.simd.f32x8.fma(a, h2, std.simd.f32x8.splat(-0.42061132f32))
+    h2 = std.simd.f32x8.fma(a, h2, std.simd.f32x8.splat(0.826231f32))
+    std.simd.f32x8.sub(std.simd.f32x8.max(x, zero), std.simd.f32x8.select(a < 3.5f32, h1, h2))
+}
+
+@inline
+priv fn wino4_bt_1d_b(
+    d0: simd<f32, 8>, d1: simd<f32, 8>, d2: simd<f32, 8>,
+    d3: simd<f32, 8>, d4: simd<f32, 8>, d5: simd<f32, 8>,
+    cm4: simd<f32, 8>, c2: simd<f32, 8>,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let x = std.simd.f32x8.sub(d3, d1)
+    let u2 = std.simd.f32x8.sub(d4, d2)
+    let t0 = std.simd.f32x8.fma(cm4, std.simd.f32x8.sub(d2, d0), u2)
+    let t5 = std.simd.f32x8.fma(cm4, x, std.simd.f32x8.sub(d5, d3))
+    let u1 = std.simd.f32x8.fma(cm4, d2, d4)
+    let v1 = std.simd.f32x8.fma(cm4, d1, d3)
+    let t1 = std.simd.f32x8.add(u1, v1)
+    let t2 = std.simd.f32x8.sub(u1, v1)
+    let v2 = std.simd.f32x8.mul(c2, x)
+    let t3 = std.simd.f32x8.add(u2, v2)
+    let t4 = std.simd.f32x8.sub(u2, v2)
+    (t0, t1, t2, t3, t4, t5)
+}
+
+@inline
+priv fn wino4_at_1d_b(
+    m0: simd<f32, 8>, m1: simd<f32, 8>, m2: simd<f32, 8>,
+    m3: simd<f32, 8>, m4: simd<f32, 8>, m5: simd<f32, 8>,
+    c025: simd<f32, 8>, c05: simd<f32, 8>, c2: simd<f32, 8>,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let s12 = std.simd.f32x8.add(m1, m2)
+    let d12 = std.simd.f32x8.sub(m1, m2)
+    let s34 = std.simd.f32x8.add(m3, m4)
+    let d34 = std.simd.f32x8.sub(m3, m4)
+    let y0 = std.simd.f32x8.add(m0, std.simd.f32x8.fma(c025, s34, s12))
+    let y1 = std.simd.f32x8.fma(c05, d34, d12)
+    let y2 = std.simd.f32x8.add(s12, s34)
+    let y3 = std.simd.f32x8.add(m5, std.simd.f32x8.fma(c2, d34, d12))
+    (y0, y1, y2, y3)
+}
+
+@inline
+priv fn wino4_in_col_store_b(
+    c0: simd<f32, 8>, c1: simd<f32, 8>, c2v: simd<f32, 8>,
+    c3: simd<f32, 8>, c4: simd<f32, 8>, c5: simd<f32, 8>,
+    cm4: simd<f32, 8>, c2: simd<f32, 8>,
+    mut wino_v: [f32],
+    base: u64,
+    ps6: u64,
+) {
+    let (v0, v1, v2, v3, v4, v5) = wino4_bt_1d_b(c0, c1, c2v, c3, c4, c5, cm4, c2)
+    std.simd.f32x8.store_slice(v0, mut wino_v, base)
+    std.simd.f32x8.store_slice(v1, mut wino_v, base + ps6)
+    std.simd.f32x8.store_slice(v2, mut wino_v, base + ps6 * 2)
+    std.simd.f32x8.store_slice(v3, mut wino_v, base + ps6 * 3)
+    std.simd.f32x8.store_slice(v4, mut wino_v, base + ps6 * 4)
+    std.simd.f32x8.store_slice(v5, mut wino_v, base + ps6 * 5)
+}
+
+@inline
+priv fn load_padded_strided_f32x8_b(
+    inp: [f32],
+    iy_p1: u64,
+    ix_p1: u64,
+    h: u64,
+    width: u64,
+    in_stride: u64,
+    in_col: u64,
+    ci: u64,
+    zero: simd<f32, 8>,
+) -> simd<f32, 8> {
+    if iy_p1 >= 1 && iy_p1 <= h && ix_p1 >= 1 && ix_p1 <= width {
+        std.simd.f32x8.load_slice(inp, ((iy_p1 - 1) * width + (ix_p1 - 1)) * in_stride + in_col + ci)
+    } else {
+        zero
+    }
+}
+
+@inline
+priv fn emit_wino4_row_full_b(
+    t0: simd<f32, 8>, t1: simd<f32, 8>, t2: simd<f32, 8>,
+    t3: simd<f32, 8>, t4: simd<f32, 8>, t5: simd<f32, 8>,
+    c025: simd<f32, 8>, c05: simd<f32, 8>, c2: simd<f32, 8>,
+    bias: simd<f32, 8>,
+    has_res: bool,
+    mut chunk: [f32],
+    d0: u64,
+    rb0: u64,
+    out_stride: u64,
+) {
+    let (y0, y1, y2, y3) = wino4_at_1d_b(t0, t1, t2, t3, t4, t5, c025, c05, c2)
+    let o0 = silu_pw66_b(std.simd.f32x8.add(y0, bias))
+    let o1 = silu_pw66_b(std.simd.f32x8.add(y1, bias))
+    let o2 = silu_pw66_b(std.simd.f32x8.add(y2, bias))
+    let o3 = silu_pw66_b(std.simd.f32x8.add(y3, bias))
+    if has_res {
+        o0 = std.simd.f32x8.add(o0, std.simd.f32x8.load_slice(chunk, rb0))
+        o1 = std.simd.f32x8.add(o1, std.simd.f32x8.load_slice(chunk, rb0 + out_stride))
+        o2 = std.simd.f32x8.add(o2, std.simd.f32x8.load_slice(chunk, rb0 + out_stride * 2))
+        o3 = std.simd.f32x8.add(o3, std.simd.f32x8.load_slice(chunk, rb0 + out_stride * 3))
+    }
+    std.simd.f32x8.store_slice(o0, mut chunk, d0)
+    std.simd.f32x8.store_slice(o1, mut chunk, d0 + out_stride)
+    std.simd.f32x8.store_slice(o2, mut chunk, d0 + out_stride * 2)
+    std.simd.f32x8.store_slice(o3, mut chunk, d0 + out_stride * 3)
+}
+
+// ============================================================================
+// Batched Thread Scratch & Model Scratch Workspaces
+// ============================================================================
+
+/// Per-thread scratch for cross-frame batched Winograd F(4x4) (100% L2-resident
+/// `12/8/4` tile caps) plus frame-local `p2` / `s8_cat` / `s8_mid` for barrier-free
+/// frame-parallel `stem+m2_m3` and `model.4` execution.
+pub struct BatchThreadScratch {
+    pub wino_v: Vec<f32>   // 36 * (1024 + 16) floats (~149 KB, L2-resident!)
+    pub wino_m: Vec<f32>   // 36 * (1024 + 16) floats (~149 KB, L2-resident!)
+    pub aq: Vec<i32>       // 72 * 256 i32 (72 KB)
+    pub a_scales: Vec<f32> // 144 f32
+    pub p2: Vec<f32>       // single-frame s4 * s4 * 32 for barrier-free frame-parallel stem+m2_m3
+    pub s8_cat: Vec<f32>   // single-frame s8 * s8 * 128 for barrier-free frame-parallel model.4
+    pub s8_mid: Vec<f32>   // single-frame s8 * s8 * 32 for barrier-free frame-parallel model.4
+}
+
+pub fn BatchThreadScratch.new(size: u64) -> BatchThreadScratch {
+    let wino_max = 36u64 * (1024 + 16)
+    let s4 = size / 4
+    let s8 = size / 8
+    BatchThreadScratch {
+        wino_v: alloc_zeros_f32(wino_max),
+        wino_m: alloc_zeros_f32(wino_max),
+        aq: alloc_zeros_i32(72 * 256),
+        a_scales: alloc_zeros_f32(144),
+        p2: alloc_zeros_f32(s4 * s4 * 32),
+        s8_cat: alloc_zeros_f32(s8 * s8 * 128),
+        s8_mid: alloc_zeros_f32(s8 * s8 * 32),
+    }
+}
+
+priv fn take_batch_scratch(pool: std.sync.Channel<BatchThreadScratch>, size: u64) -> BatchThreadScratch {
+    match move pool.try_recv() {
+        .Ok(bs) => bs,
+        .Err(_) => BatchThreadScratch.new(size),
+    }
+}
+
+priv fn return_batch_scratch(pool: std.sync.Channel<BatchThreadScratch>, move bs: BatchThreadScratch) {
+    let _ = pool.try_send(move bs)
+}
+
+/// Reusable `B`-frame batched workspace for YOLOv8n (`VNY80004` & `VNY80005`).
+/// Uses a single L3-hot `p2` buffer (saving `(B - 1) * 9.47 MB` at 1088x1088)
+/// and stacks `p3..h5`, `cat_buf`, `tmp_a`, `tmp_b` contiguously along `B`.
+pub struct YoloBatchScratch {
+    pub size: u64
+    pub max_batch: u64
+    pub p2: Vec<f32>
+    pub p3: Vec<f32>
+    pub p4: Vec<f32>
+    pub p5: Vec<f32>
+    pub n4: Vec<f32>
+    pub h4: Vec<f32>
+    pub h5: Vec<f32>
+    pub cat_buf: Vec<f32>
+    pub tmp_a: Vec<f32>
+    pub tmp_b: Vec<f32>
+    pub surv_mask: Vec<u8>
+    pub stamp_pos: Vec<u32>
+    pub surv_y: Vec<u32>
+    pub surv_x: Vec<u32>
+    pub uniq_y: Vec<u32>
+    pub uniq_x: Vec<u32>
+    pub sparse_im: Vec<f32>
+}
+
+pub fn YoloBatchScratch.new(size: u64, max_batch: u64) -> YoloBatchScratch {
+    let mb = if max_batch == 0 { 1u64 } else { max_batch }
+    let s4 = size / 4
+    let s8 = size / 8
+    let s16 = size / 16
+    let s32 = size / 32
+    let max_anc = s8 * s8
+    YoloBatchScratch {
+        size,
+        max_batch: mb,
+        p2: alloc_zeros_f32(s4 * s4 * 32),
+        p3: alloc_zeros_f32(mb * s8 * s8 * 64),
+        p4: alloc_zeros_f32(mb * s16 * s16 * 128),
+        p5: alloc_zeros_f32(mb * s32 * s32 * 256),
+        n4: alloc_zeros_f32(mb * s16 * s16 * 128),
+        h4: alloc_zeros_f32(mb * s16 * s16 * 128),
+        h5: alloc_zeros_f32(mb * s32 * s32 * 256),
+        cat_buf: alloc_zeros_f32(mb * s8 * s8 * 128),
+        tmp_a: alloc_zeros_f32(mb * s8 * s8 * 80),
+        tmp_b: alloc_zeros_f32(mb * s8 * s8 * 80),
+        surv_mask: alloc_zeros_u8(mb * max_anc),
+        stamp_pos: alloc_u32_fill(max_anc, 4294967295u32),
+        surv_y: alloc_u32_fill(max_anc, 0u32),
+        surv_x: alloc_u32_fill(max_anc, 0u32),
+        uniq_y: alloc_u32_fill(max_anc, 0u32),
+        uniq_x: alloc_u32_fill(max_anc, 0u32),
+        sparse_im: alloc_zeros_f32(24 * 9 * 256),
+    }
+}
+
+/// Per-frame letterbox geometry metadata carried through a batched forward pass.
+@derive(Copy, Eq)
+pub struct BatchFrameMeta {
+    pub src_w: u64
+    pub src_h: u64
+    pub new_w: u64
+    pub new_h: u64
+    pub pad_x: u64
+    pub pad_y: u64
+    pub scale: f64
+}
+
+pub fn compute_letterbox_meta(src_w: u64, src_h: u64, size: u64) -> BatchFrameMeta {
+    let sw = src_w.to_f64()
+    let sh = src_h.to_f64()
+    let s_f = size.to_f64()
+    let sx = s_f / sw
+    let sy = s_f / sh
+    let scale = if sx < sy { sx } else { sy }
+    let new_w = (sw * scale + 0.5).to_u64()
+    let new_h = (sh * scale + 0.5).to_u64()
+    let pad_x = (size - new_w) / 2
+    let pad_y = (size - new_h) / 2
+    BatchFrameMeta { src_w, src_h, new_w, new_h, pad_x, pad_y, scale }
+}
+
+// ============================================================================
+// Batched Spatial Kernels (Direct 3x3 s=2, Winograd F4x4 V4 & V5, SPPF Pool)
+// ============================================================================
+
+/// True `B`-frame batched Direct zero-im2col 3x3 s=2 p=1 Conv + `silu_pw66` (`4x24`).
+/// Parallelizes over `B * out_h` rows with `r_strip = 8` `nb`-outer weight reuse
+/// seamlessly spanning frame boundaries while preserving exact per-frame padding.
+priv fn conv3x3_s2_direct_4x24_batch_par(
+    inp: [f32],
+    batch_n: u64,
+    in_h: u64,
+    in_w: u64,
+    ic: u64,
+    oc: u64,
+    w24: [f32],
+    w_base: u64,
+    b_base: u64,
+    mut out: [f32],
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    if batch_n <= 1 {
+        conv3x3_s2_direct_4x24_par(inp, in_h, in_w, ic, oc, w24, w_base, b_base, mut out, threads)
+        return
+    }
+    assert ic % 16 == 0 && oc % 8 == 0
+    let out_h = in_h / 2
+    let out_w = in_w / 2
+    let k_dim = 9 * ic
+    let blocks24 = oc / 24
+    let stride24 = k_dim * 24
+    let rem = oc - blocks24 * 24
+    let oc_t = blocks24 * 24
+    let wt = w_base + blocks24 * stride24
+    let in_row_elems = in_w * ic
+    let in_frame_elems = in_h * in_row_elems
+    let out_row_elems = out_w * oc
+    let total_rows = batch_n * out_h
+    let t = if threads <= 1 { 1u64 } else { threads.to_u64() }
+    let n_chunks = if t >= 4 && total_rows >= t * 4 { t * 2 } else { t }
+    let chunk_rows = (total_rows + n_chunks - 1) / n_chunks
+
+    std.tasks.par_for_chunks_mut(mut out[0..total_rows * out_row_elems], chunk_rows * out_row_elems, |c_idx, mut chunk| {
+        let g_start = c_idx * chunk_rows
+        let n_rows = chunk.len() / out_row_elems
+        let r0 = 0u64
+        while r0 < n_rows {
+            let r_end = if r0 + 8 <= n_rows { r0 + 8 } else { n_rows }
+            for nb in 0u64..blocks24 {
+                let oc_i = nb * 24
+                let wb = w_base + nb * stride24
+                let w_blk = w24[wb..wb + stride24]
+                for r in r0..r_end {
+                    let gr = g_start + r
+                    let b = gr / out_h
+                    let oy = gr % out_h
+                    let ky_s = if oy == 0 { 1u64 } else { 0u64 }
+                    let inp_b = inp[b * in_frame_elems..(b + 1) * in_frame_elems]
+                    s2_direct_block24_row_at(
+                        inp_b, oy * 2, ky_s, in_row_elems, out_w, ic, oc,
+                        w_blk, w24, b_base + oc_i, mut chunk, r * out_row_elems, oc_i,
+                    )
+                }
+            }
+            if rem == 16 {
+                let w_blk = w24[wt..wt + k_dim * 16]
+                for r in r0..r_end {
+                    let gr = g_start + r
+                    let b = gr / out_h
+                    let oy = gr % out_h
+                    let ky_s = if oy == 0 { 1u64 } else { 0u64 }
+                    let inp_b = inp[b * in_frame_elems..(b + 1) * in_frame_elems]
+                    s2_direct_tail16_row_at(
+                        inp_b, oy * 2, ky_s, in_row_elems, out_w, ic, oc,
+                        w_blk, w24, b_base + oc_t, mut chunk, r * out_row_elems, oc_t,
+                    )
+                }
+            } else if rem == 8 {
+                let w_blk = w24[wt..wt + k_dim * 8]
+                for r in r0..r_end {
+                    let gr = g_start + r
+                    let b = gr / out_h
+                    let oy = gr % out_h
+                    let ky_s = if oy == 0 { 1u64 } else { 0u64 }
+                    let inp_b = inp[b * in_frame_elems..(b + 1) * in_frame_elems]
+                    s2_direct_tail8_row_at(
+                        inp_b, oy * 2, ky_s, in_row_elems, out_w, ic, oc,
+                        w_blk, w24, b_base + oc_t, mut chunk, r * out_row_elems, oc_t,
+                    )
+                }
+            }
+            r0 = r_end
+        }
+    })
+}
+
+/// Helper: transforms one 6x6 Winograd F(4x4) tile at `(oy0, ox0)` of single-frame
+/// `inp_b` into `wino_v` at tile slot `tb`.
+@inline
+priv fn wino4_input_tile_b(
+    inp_b: [f32],
+    h: u64,
+    width: u64,
+    in_stride: u64,
+    in_col: u64,
+    row_in_elems: u64,
+    ic: u64,
+    oy0: u64,
+    ox0: u64,
+    tb: u64,
+    v_plane_stride: u64,
+    ps6_v: u64,
+    mut wino_v: [f32],
+) {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let cm4 = std.simd.f32x8.splat(-4.0f32)
+    let c2 = std.simd.f32x8.splat(2.0f32)
+    let tmp_in = [zero; 36]
+    let interior = (oy0 >= 1) && (oy0 + 4 < h) && (ox0 >= 1) && (ox0 + 4 < width)
+    let v_tile_off = tb * ic
+
+    let ci = 0u64
+    while ci < ic {
+        if interior {
+            let r0 = ((oy0 - 1) * width + (ox0 - 1)) * in_stride + in_col + ci
+            let r1 = r0 + row_in_elems
+            let r2 = r1 + row_in_elems
+            let r3 = r2 + row_in_elems
+            let r4 = r3 + row_in_elems
+            let r5 = r4 + row_in_elems
+            assert r5 + in_stride * 5 + 8 <= inp_b.len()
+            let (a0, a1, a2, a3, a4, a5) = wino4_bt_1d_b(
+                std.simd.f32x8.load_slice(inp_b, r0), std.simd.f32x8.load_slice(inp_b, r0 + in_stride),
+                std.simd.f32x8.load_slice(inp_b, r0 + in_stride * 2), std.simd.f32x8.load_slice(inp_b, r0 + in_stride * 3),
+                std.simd.f32x8.load_slice(inp_b, r0 + in_stride * 4), std.simd.f32x8.load_slice(inp_b, r0 + in_stride * 5),
+                cm4, c2,
+            )
+            tmp_in[0] = a0; tmp_in[1] = a1; tmp_in[2] = a2; tmp_in[3] = a3; tmp_in[4] = a4; tmp_in[5] = a5
+            let (b0, b1, b2, b3, b4, b5) = wino4_bt_1d_b(
+                std.simd.f32x8.load_slice(inp_b, r1), std.simd.f32x8.load_slice(inp_b, r1 + in_stride),
+                std.simd.f32x8.load_slice(inp_b, r1 + in_stride * 2), std.simd.f32x8.load_slice(inp_b, r1 + in_stride * 3),
+                std.simd.f32x8.load_slice(inp_b, r1 + in_stride * 4), std.simd.f32x8.load_slice(inp_b, r1 + in_stride * 5),
+                cm4, c2,
+            )
+            tmp_in[6] = b0; tmp_in[7] = b1; tmp_in[8] = b2; tmp_in[9] = b3; tmp_in[10] = b4; tmp_in[11] = b5
+            let (c0, c1, c2v, c3, c4, c5) = wino4_bt_1d_b(
+                std.simd.f32x8.load_slice(inp_b, r2), std.simd.f32x8.load_slice(inp_b, r2 + in_stride),
+                std.simd.f32x8.load_slice(inp_b, r2 + in_stride * 2), std.simd.f32x8.load_slice(inp_b, r2 + in_stride * 3),
+                std.simd.f32x8.load_slice(inp_b, r2 + in_stride * 4), std.simd.f32x8.load_slice(inp_b, r2 + in_stride * 5),
+                cm4, c2,
+            )
+            tmp_in[12] = c0; tmp_in[13] = c1; tmp_in[14] = c2v; tmp_in[15] = c3; tmp_in[16] = c4; tmp_in[17] = c5
+            let (d0, d1, d2, d3, d4, d5) = wino4_bt_1d_b(
+                std.simd.f32x8.load_slice(inp_b, r3), std.simd.f32x8.load_slice(inp_b, r3 + in_stride),
+                std.simd.f32x8.load_slice(inp_b, r3 + in_stride * 2), std.simd.f32x8.load_slice(inp_b, r3 + in_stride * 3),
+                std.simd.f32x8.load_slice(inp_b, r3 + in_stride * 4), std.simd.f32x8.load_slice(inp_b, r3 + in_stride * 5),
+                cm4, c2,
+            )
+            tmp_in[18] = d0; tmp_in[19] = d1; tmp_in[20] = d2; tmp_in[21] = d3; tmp_in[22] = d4; tmp_in[23] = d5
+            let (e0, e1, e2, e3, e4, e5) = wino4_bt_1d_b(
+                std.simd.f32x8.load_slice(inp_b, r4), std.simd.f32x8.load_slice(inp_b, r4 + in_stride),
+                std.simd.f32x8.load_slice(inp_b, r4 + in_stride * 2), std.simd.f32x8.load_slice(inp_b, r4 + in_stride * 3),
+                std.simd.f32x8.load_slice(inp_b, r4 + in_stride * 4), std.simd.f32x8.load_slice(inp_b, r4 + in_stride * 5),
+                cm4, c2,
+            )
+            tmp_in[24] = e0; tmp_in[25] = e1; tmp_in[26] = e2; tmp_in[27] = e3; tmp_in[28] = e4; tmp_in[29] = e5
+            let (f0, f1, f2, f3, f4, f5) = wino4_bt_1d_b(
+                std.simd.f32x8.load_slice(inp_b, r5), std.simd.f32x8.load_slice(inp_b, r5 + in_stride),
+                std.simd.f32x8.load_slice(inp_b, r5 + in_stride * 2), std.simd.f32x8.load_slice(inp_b, r5 + in_stride * 3),
+                std.simd.f32x8.load_slice(inp_b, r5 + in_stride * 4), std.simd.f32x8.load_slice(inp_b, r5 + in_stride * 5),
+                cm4, c2,
+            )
+            tmp_in[30] = f0; tmp_in[31] = f1; tmp_in[32] = f2; tmp_in[33] = f3; tmp_in[34] = f4; tmp_in[35] = f5
+        } else {
+            for r in 0u64..6 {
+                let iy_p1 = oy0 + r
+                let (t0, t1, t2, t3, t4, t5) = wino4_bt_1d_b(
+                    load_padded_strided_f32x8_b(inp_b, iy_p1, ox0,     h, width, in_stride, in_col, ci, zero),
+                    load_padded_strided_f32x8_b(inp_b, iy_p1, ox0 + 1, h, width, in_stride, in_col, ci, zero),
+                    load_padded_strided_f32x8_b(inp_b, iy_p1, ox0 + 2, h, width, in_stride, in_col, ci, zero),
+                    load_padded_strided_f32x8_b(inp_b, iy_p1, ox0 + 3, h, width, in_stride, in_col, ci, zero),
+                    load_padded_strided_f32x8_b(inp_b, iy_p1, ox0 + 4, h, width, in_stride, in_col, ci, zero),
+                    load_padded_strided_f32x8_b(inp_b, iy_p1, ox0 + 5, h, width, in_stride, in_col, ci, zero),
+                    cm4, c2,
+                )
+                let tr = r * 6
+                tmp_in[tr] = t0; tmp_in[tr + 1] = t1; tmp_in[tr + 2] = t2
+                tmp_in[tr + 3] = t3; tmp_in[tr + 4] = t4; tmp_in[tr + 5] = t5
+            }
+        }
+
+        let dst = v_tile_off + ci
+        wino4_in_col_store_b(tmp_in[0], tmp_in[6],  tmp_in[12], tmp_in[18], tmp_in[24], tmp_in[30], cm4, c2, mut wino_v, dst, ps6_v)
+        wino4_in_col_store_b(tmp_in[1], tmp_in[7],  tmp_in[13], tmp_in[19], tmp_in[25], tmp_in[31], cm4, c2, mut wino_v, dst + v_plane_stride, ps6_v)
+        wino4_in_col_store_b(tmp_in[2], tmp_in[8],  tmp_in[14], tmp_in[20], tmp_in[26], tmp_in[32], cm4, c2, mut wino_v, dst + v_plane_stride * 2, ps6_v)
+        wino4_in_col_store_b(tmp_in[3], tmp_in[9],  tmp_in[15], tmp_in[21], tmp_in[27], tmp_in[33], cm4, c2, mut wino_v, dst + v_plane_stride * 3, ps6_v)
+        wino4_in_col_store_b(tmp_in[4], tmp_in[10], tmp_in[16], tmp_in[22], tmp_in[28], tmp_in[34], cm4, c2, mut wino_v, dst + v_plane_stride * 4, ps6_v)
+        wino4_in_col_store_b(tmp_in[5], tmp_in[11], tmp_in[17], tmp_in[23], tmp_in[29], tmp_in[35], cm4, c2, mut wino_v, dst + v_plane_stride * 5, ps6_v)
+        ci += 8
+    }
+}
+
+/// Helper: inverse transforms tile `tb` from `wino_m` into `chunk` at row offset
+/// `frame_chunk_base` + local `(loy0, ox0)` with bias, `silu_pw66_b`, and optional residual Add.
+@inline
+priv fn wino4_output_tile_b(
+    wino_m: [f32],
+    biases: [f32],
+    b_base: u64,
+    oc: u64,
+    width: u64,
+    out_stride: u64,
+    out_col: u64,
+    has_res: bool,
+    res_col: u64,
+    row_out_elems: u64,
+    frame_chunk_base: u64,
+    max_local_rows: u64,
+    loy0: u64,
+    ox0: u64,
+    tb: u64,
+    m_plane_stride: u64,
+    ps6_m: u64,
+    mut chunk: [f32],
+) {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let c025 = std.simd.f32x8.splat(0.25f32)
+    let c05 = std.simd.f32x8.splat(0.5f32)
+    let c2 = std.simd.f32x8.splat(2.0f32)
+    let tmp_out = [zero; 24]
+    let m_tile_off = tb * oc
+    let full_tile = (loy0 + 4 <= max_local_rows) && (ox0 + 4 <= width)
+
+    let co = 0u64
+    while co < oc {
+        let src = m_tile_off + co
+        let bias = std.simd.f32x8.load_slice(biases, b_base + co)
+
+        let p0 = src
+        let (q0, q1, q2, q3) = wino4_at_1d_b(
+            std.simd.f32x8.load_slice(wino_m, p0), std.simd.f32x8.load_slice(wino_m, p0 + ps6_m),
+            std.simd.f32x8.load_slice(wino_m, p0 + ps6_m * 2), std.simd.f32x8.load_slice(wino_m, p0 + ps6_m * 3),
+            std.simd.f32x8.load_slice(wino_m, p0 + ps6_m * 4), std.simd.f32x8.load_slice(wino_m, p0 + ps6_m * 5),
+            c025, c05, c2,
+        )
+        tmp_out[0] = q0; tmp_out[6] = q1; tmp_out[12] = q2; tmp_out[18] = q3
+
+        let p1 = src + m_plane_stride
+        let (q0, q1, q2, q3) = wino4_at_1d_b(
+            std.simd.f32x8.load_slice(wino_m, p1), std.simd.f32x8.load_slice(wino_m, p1 + ps6_m),
+            std.simd.f32x8.load_slice(wino_m, p1 + ps6_m * 2), std.simd.f32x8.load_slice(wino_m, p1 + ps6_m * 3),
+            std.simd.f32x8.load_slice(wino_m, p1 + ps6_m * 4), std.simd.f32x8.load_slice(wino_m, p1 + ps6_m * 5),
+            c025, c05, c2,
+        )
+        tmp_out[1] = q0; tmp_out[7] = q1; tmp_out[13] = q2; tmp_out[19] = q3
+
+        let p2 = src + m_plane_stride * 2
+        let (q0, q1, q2, q3) = wino4_at_1d_b(
+            std.simd.f32x8.load_slice(wino_m, p2), std.simd.f32x8.load_slice(wino_m, p2 + ps6_m),
+            std.simd.f32x8.load_slice(wino_m, p2 + ps6_m * 2), std.simd.f32x8.load_slice(wino_m, p2 + ps6_m * 3),
+            std.simd.f32x8.load_slice(wino_m, p2 + ps6_m * 4), std.simd.f32x8.load_slice(wino_m, p2 + ps6_m * 5),
+            c025, c05, c2,
+        )
+        tmp_out[2] = q0; tmp_out[8] = q1; tmp_out[14] = q2; tmp_out[20] = q3
+
+        let p3 = src + m_plane_stride * 3
+        let (q0, q1, q2, q3) = wino4_at_1d_b(
+            std.simd.f32x8.load_slice(wino_m, p3), std.simd.f32x8.load_slice(wino_m, p3 + ps6_m),
+            std.simd.f32x8.load_slice(wino_m, p3 + ps6_m * 2), std.simd.f32x8.load_slice(wino_m, p3 + ps6_m * 3),
+            std.simd.f32x8.load_slice(wino_m, p3 + ps6_m * 4), std.simd.f32x8.load_slice(wino_m, p3 + ps6_m * 5),
+            c025, c05, c2,
+        )
+        tmp_out[3] = q0; tmp_out[9] = q1; tmp_out[15] = q2; tmp_out[21] = q3
+
+        let p4 = src + m_plane_stride * 4
+        let (q0, q1, q2, q3) = wino4_at_1d_b(
+            std.simd.f32x8.load_slice(wino_m, p4), std.simd.f32x8.load_slice(wino_m, p4 + ps6_m),
+            std.simd.f32x8.load_slice(wino_m, p4 + ps6_m * 2), std.simd.f32x8.load_slice(wino_m, p4 + ps6_m * 3),
+            std.simd.f32x8.load_slice(wino_m, p4 + ps6_m * 4), std.simd.f32x8.load_slice(wino_m, p4 + ps6_m * 5),
+            c025, c05, c2,
+        )
+        tmp_out[4] = q0; tmp_out[10] = q1; tmp_out[16] = q2; tmp_out[22] = q3
+
+        let p5 = src + m_plane_stride * 5
+        let (q0, q1, q2, q3) = wino4_at_1d_b(
+            std.simd.f32x8.load_slice(wino_m, p5), std.simd.f32x8.load_slice(wino_m, p5 + ps6_m),
+            std.simd.f32x8.load_slice(wino_m, p5 + ps6_m * 2), std.simd.f32x8.load_slice(wino_m, p5 + ps6_m * 3),
+            std.simd.f32x8.load_slice(wino_m, p5 + ps6_m * 4), std.simd.f32x8.load_slice(wino_m, p5 + ps6_m * 5),
+            c025, c05, c2,
+        )
+        tmp_out[5] = q0; tmp_out[11] = q1; tmp_out[17] = q2; tmp_out[23] = q3
+
+        if full_tile {
+            let d0 = frame_chunk_base + (loy0 * width + ox0) * out_stride + out_col + co
+            let rb0 = frame_chunk_base + (loy0 * width + ox0) * out_stride + res_col + co
+            emit_wino4_row_full_b(tmp_out[0], tmp_out[1], tmp_out[2], tmp_out[3], tmp_out[4], tmp_out[5], c025, c05, c2, bias, has_res, mut chunk, d0, rb0, out_stride)
+            emit_wino4_row_full_b(tmp_out[6], tmp_out[7], tmp_out[8], tmp_out[9], tmp_out[10], tmp_out[11], c025, c05, c2, bias, has_res, mut chunk, d0 + row_out_elems, rb0 + row_out_elems, out_stride)
+            emit_wino4_row_full_b(tmp_out[12], tmp_out[13], tmp_out[14], tmp_out[15], tmp_out[16], tmp_out[17], c025, c05, c2, bias, has_res, mut chunk, d0 + row_out_elems * 2, rb0 + row_out_elems * 2, out_stride)
+            emit_wino4_row_full_b(tmp_out[18], tmp_out[19], tmp_out[20], tmp_out[21], tmp_out[22], tmp_out[23], c025, c05, c2, bias, has_res, mut chunk, d0 + row_out_elems * 3, rb0 + row_out_elems * 3, out_stride)
+        } else {
+            for r in 0u64..4 {
+                let ly = loy0 + r
+                if ly < max_local_rows {
+                    let tr = r * 6
+                    let (y0, y1, y2, y3) = wino4_at_1d_b(
+                        tmp_out[tr], tmp_out[tr + 1], tmp_out[tr + 2],
+                        tmp_out[tr + 3], tmp_out[tr + 4], tmp_out[tr + 5],
+                        c025, c05, c2,
+                    )
+                    let ys: [simd<f32, 8>; 4] = [y0, y1, y2, y3]
+                    for cx in 0u64..4 {
+                        let ox = ox0 + cx
+                        if ox < width {
+                            let o = silu_pw66_b(std.simd.f32x8.add(ys[cx], bias))
+                            let pix = frame_chunk_base + (ly * width + ox) * out_stride
+                            if has_res {
+                                o = std.simd.f32x8.add(o, std.simd.f32x8.load_slice(chunk, pix + res_col + co))
+                            }
+                            std.simd.f32x8.store_slice(o, mut chunk, pix + out_col + co)
+                        }
+                    }
+                }
+            }
+        }
+        co += 8
+    }
+}
+
+/// True `B`-frame batched Winograd F(4x4, 3x3) + `4x24` FP32 GEMM + `silu_pw66_b`.
+/// Loads each of the 36 plane weight panels ONCE into L1/L2 and multiplies
+/// against up to `batch_cap` (24/16/12) stacked tiles across frames.
+priv fn conv3x3_wino4x4_4x24_batch_par(
+    inp: [f32],
+    batch_n: u64,
+    in_stride: u64,
+    in_col: u64,
+    has_res: bool,
+    res_col: u64,
+    h: u64,
+    width: u64,
+    ic: u64,
+    oc: u64,
+    w24: [f32],
+    w_base: u64,
+    b_base: u64,
+    mut out: [f32],
+    out_stride: u64,
+    out_col: u64,
+    bs_pool: std.sync.Channel<BatchThreadScratch>,
+    ts_pool: std.sync.Channel<TurboThreadScratch>,
+    size: u64,
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    assert ic % 16 == 0 && oc % 16 == 0
+    if batch_n <= 1 {
+        conv3x3_wino4x4_4x24_silu_par(
+            inp, in_stride, in_col, has_res, res_col, h, width, ic, oc,
+            w24, w_base, b_base, mut out, out_stride, out_col, ts_pool, size, threads,
+        )
+        return
+    }
+    let tiles_y = (h + 3) / 4
+    let tiles_x = (width + 3) / 4
+    let row_in_elems = width * in_stride
+    let row_out_elems = width * out_stride
+    let frame_in_elems = h * row_in_elems
+    let frame_out_elems = h * row_out_elems
+    let u_point_stride = oc * ic
+    let max_tiles = if ic + oc <= 96 { 12u64 } else if ic + oc <= 256 { 8u64 } else { 4u64 }
+    let t = if threads <= 1 { 1u64 } else { threads.to_u64() }
+
+    if h % 4 == 0 {
+        let total_ty = batch_n * tiles_y
+        let n_chunks = t
+        let chunk_ty = if total_ty > n_chunks { (total_ty + n_chunks - 1) / n_chunks } else { 1u64 }
+        let tile_row_out_elems = 4 * row_out_elems
+
+        std.tasks.par_for_chunks_mut(mut out[0..batch_n * frame_out_elems], chunk_ty * tile_row_out_elems, |c_idx, mut chunk| {
+            let g_ty_start = c_idx * chunk_ty
+            let chunk_rows = chunk.len() / row_out_elems
+            let n_ty = chunk_rows / 4
+            let total_tiles = n_ty * tiles_x
+            let batch_cap = if total_tiles <= max_tiles { total_tiles } else { max_tiles }
+            let bs = take_batch_scratch(bs_pool, size)
+            let wino_v = bs.wino_v.slice_mut(0, bs.wino_v.len())
+            let wino_m = bs.wino_m.slice_mut(0, bs.wino_m.len())
+
+            let t_off = 0u64
+            while t_off < total_tiles {
+                let batch = if t_off + batch_cap <= total_tiles { batch_cap } else { total_tiles - t_off }
+                let v_plane_stride = batch * ic + 16
+                let m_plane_stride = batch * oc + 16
+                let ps6_v = v_plane_stride * 6
+                let ps6_m = m_plane_stride * 6
+
+                for tb in 0u64..batch {
+                    let local_tid = t_off + tb
+                    let lty = local_tid / tiles_x
+                    let tx = local_tid % tiles_x
+                    let g_ty = g_ty_start + lty
+                    let b = g_ty / tiles_y
+                    let ty = g_ty % tiles_y
+                    let inp_b = inp[b * frame_in_elems..(b + 1) * frame_in_elems]
+                    wino4_input_tile_b(
+                        inp_b, h, width, in_stride, in_col, row_in_elems, ic,
+                        ty * 4, tx * 4, tb, v_plane_stride, ps6_v, mut wino_v,
+                    )
+                }
+
+                for p in 0u64..36 {
+                    gemm_4x24_raw(
+                        wino_v, p * v_plane_stride, batch, ic,
+                        w24, w_base + p * u_point_stride, oc,
+                        mut wino_m, p * m_plane_stride,
+                    )
+                }
+
+                for tb in 0u64..batch {
+                    let local_tid = t_off + tb
+                    let lty = local_tid / tiles_x
+                    let tx = local_tid % tiles_x
+                    wino4_output_tile_b(
+                        wino_m, w24, b_base, oc, width, out_stride, out_col, has_res, res_col,
+                        row_out_elems, 0, chunk_rows, lty * 4, tx * 4, tb, m_plane_stride, ps6_m, mut chunk,
+                    )
+                }
+                t_off += batch
+            }
+            return_batch_scratch(bs_pool, move bs)
+        })
+        return
+    }
+
+    // Non-multiple-of-4 height (e.g., s32 = 10 at 320 or s32 = 34 at 1088):
+    // When `batch_n >= t` (e.g. B=4 on 4T), chunk cleanly by whole frames so
+    // all 4 cores share the same L3 weights with zero mid-tile frame splits!
+    if t <= 1 || batch_n >= t {
+        let frames_per_chunk = (batch_n + t - 1) / t
+        let tiles_per_frame = tiles_y * tiles_x
+        std.tasks.par_for_chunks_mut(mut out[0..batch_n * frame_out_elems], frames_per_chunk * frame_out_elems, |c_idx, mut chunk| {
+            let b_start = c_idx * frames_per_chunk
+            let n_frames = chunk.len() / frame_out_elems
+            let total_tiles = n_frames * tiles_per_frame
+            let batch_cap = if total_tiles <= max_tiles { total_tiles } else { max_tiles }
+            let bs = take_batch_scratch(bs_pool, size)
+            let wino_v = bs.wino_v.slice_mut(0, bs.wino_v.len())
+            let wino_m = bs.wino_m.slice_mut(0, bs.wino_m.len())
+
+            let t_off = 0u64
+            while t_off < total_tiles {
+                let batch = if t_off + batch_cap <= total_tiles { batch_cap } else { total_tiles - t_off }
+                let v_plane_stride = batch * ic + 16
+                let m_plane_stride = batch * oc + 16
+                let ps6_v = v_plane_stride * 6
+                let ps6_m = m_plane_stride * 6
+
+                for tb in 0u64..batch {
+                    let local_tid = t_off + tb
+                    let lb = local_tid / tiles_per_frame
+                    let rem_t = local_tid % tiles_per_frame
+                    let ty = rem_t / tiles_x
+                    let tx = rem_t % tiles_x
+                    let b = b_start + lb
+                    let inp_b = inp[b * frame_in_elems..(b + 1) * frame_in_elems]
+                    wino4_input_tile_b(
+                        inp_b, h, width, in_stride, in_col, row_in_elems, ic,
+                        ty * 4, tx * 4, tb, v_plane_stride, ps6_v, mut wino_v,
+                    )
+                }
+
+                for p in 0u64..36 {
+                    gemm_4x24_raw(
+                        wino_v, p * v_plane_stride, batch, ic,
+                        w24, w_base + p * u_point_stride, oc,
+                        mut wino_m, p * m_plane_stride,
+                    )
+                }
+
+                for tb in 0u64..batch {
+                    let local_tid = t_off + tb
+                    let lb = local_tid / tiles_per_frame
+                    let rem_t = local_tid % tiles_per_frame
+                    let ty = rem_t / tiles_x
+                    let tx = rem_t % tiles_x
+                    wino4_output_tile_b(
+                        wino_m, w24, b_base, oc, width, out_stride, out_col, has_res, res_col,
+                        row_out_elems, lb * frame_out_elems, h, ty * 4, tx * 4, tb, m_plane_stride, ps6_m, mut chunk,
+                    )
+                }
+                t_off += batch
+            }
+            return_batch_scratch(bs_pool, move bs)
+        })
+        return
+    }
+
+    // `batch_n < t` with `h % 4 != 0` (e.g., B=2 on 4T at s32): run each frame across all `threads`.
+    for b in 0u64..batch_n {
+        let inp_b = inp[b * frame_in_elems..(b + 1) * frame_in_elems]
+        conv3x3_wino4x4_4x24_silu_par(
+            inp_b, in_stride, in_col, has_res, res_col, h, width, ic, oc,
+            w24, w_base, b_base, mut out[b * frame_out_elems..(b + 1) * frame_out_elems],
+            out_stride, out_col, ts_pool, size, threads,
+        )
+    }
+}
+
+/// True `B`-frame batched Winograd F(4x4, 3x3) + `W11A12` `2x16_d2` `vpmaddwd` + `silu_pw66_b`.
+/// Strictly preserves the proven `wrapping_sub` + `2x16_d2` + SROA `vpbroadcastd` +
+/// magic-add pattern via `quantize_rows_magic_q12` and `gemm_w16a16_2x16_d2_raw`.
+priv fn conv3x3_wino4x4_vpmadd_batch_par(
+    inp: [f32],
+    batch_n: u64,
+    in_stride: u64,
+    in_col: u64,
+    has_res: bool,
+    res_col: u64,
+    h: u64,
+    width: u64,
+    ic: u64,
+    oc: u64,
+    w16: [i16],
+    w_base: u64,
+    neg_sw: [f32],
+    s_base: u64,
+    biases: [f32],
+    b_base: u64,
+    mut out: [f32],
+    out_stride: u64,
+    out_col: u64,
+    bs_pool: std.sync.Channel<BatchThreadScratch>,
+    ts_pool: std.sync.Channel<TurboThreadScratch>,
+    size: u64,
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    assert ic % 16 == 0 && oc % 16 == 0
+    if batch_n <= 1 {
+        conv3x3_wino4x4_vpmadd_silu_par(
+            inp, in_stride, in_col, has_res, res_col, h, width, ic, oc,
+            w16, w_base, neg_sw, s_base, biases, b_base,
+            mut out, out_stride, out_col, ts_pool, size, threads,
+        )
+        return
+    }
+    let kp = ic / 2
+    let tiles_y = (h + 3) / 4
+    let tiles_x = (width + 3) / 4
+    let row_in_elems = width * in_stride
+    let row_out_elems = width * out_stride
+    let frame_in_elems = h * row_in_elems
+    let frame_out_elems = h * row_out_elems
+    let u_point_stride = oc * ic
+    let max_tiles = if ic + oc <= 96 { 12u64 } else if ic + oc <= 256 { 8u64 } else { 4u64 }
+    let t = if threads <= 1 { 1u64 } else { threads.to_u64() }
+
+    if h % 4 == 0 {
+        let total_ty = batch_n * tiles_y
+        let n_chunks = t
+        let chunk_ty = if total_ty > n_chunks { (total_ty + n_chunks - 1) / n_chunks } else { 1u64 }
+        let tile_row_out_elems = 4 * row_out_elems
+
+        std.tasks.par_for_chunks_mut(mut out[0..batch_n * frame_out_elems], chunk_ty * tile_row_out_elems, |c_idx, mut chunk| {
+            let g_ty_start = c_idx * chunk_ty
+            let chunk_rows = chunk.len() / row_out_elems
+            let n_ty = chunk_rows / 4
+            let total_tiles = n_ty * tiles_x
+            let batch_cap = if total_tiles <= max_tiles { total_tiles } else { max_tiles }
+            let bs = take_batch_scratch(bs_pool, size)
+            let wino_v = bs.wino_v.slice_mut(0, bs.wino_v.len())
+            let wino_m = bs.wino_m.slice_mut(0, bs.wino_m.len())
+            let aq = bs.aq.slice_mut(0, bs.aq.len())
+            let asc = bs.a_scales.slice_mut(0, bs.a_scales.len())
+
+            let t_off = 0u64
+            while t_off < total_tiles {
+                let batch = if t_off + batch_cap <= total_tiles { batch_cap } else { total_tiles - t_off }
+                let v_plane_stride = batch * ic + 16
+                let m_plane_stride = batch * oc + 16
+                let ps6_v = v_plane_stride * 6
+                let ps6_m = m_plane_stride * 6
+
+                for tb in 0u64..batch {
+                    let local_tid = t_off + tb
+                    let lty = local_tid / tiles_x
+                    let tx = local_tid % tiles_x
+                    let g_ty = g_ty_start + lty
+                    let b = g_ty / tiles_y
+                    let ty = g_ty % tiles_y
+                    let inp_b = inp[b * frame_in_elems..(b + 1) * frame_in_elems]
+                    wino4_input_tile_b(
+                        inp_b, h, width, in_stride, in_col, row_in_elems, ic,
+                        ty * 4, tx * 4, tb, v_plane_stride, ps6_v, mut wino_v,
+                    )
+                }
+
+                for p in 0u64..36 {
+                    quantize_rows_magic_q12(wino_v, p * v_plane_stride, batch, ic, mut aq, 0, mut asc, 0)
+                    gemm_w16a16_2x16_d2_raw(
+                        aq, 0, asc, 0, batch, kp,
+                        w16, w_base + p * u_point_stride,
+                        neg_sw, s_base + p * oc, oc,
+                        mut wino_m, p * m_plane_stride,
+                    )
+                }
+
+                for tb in 0u64..batch {
+                    let local_tid = t_off + tb
+                    let lty = local_tid / tiles_x
+                    let tx = local_tid % tiles_x
+                    wino4_output_tile_b(
+                        wino_m, biases, b_base, oc, width, out_stride, out_col, has_res, res_col,
+                        row_out_elems, 0, chunk_rows, lty * 4, tx * 4, tb, m_plane_stride, ps6_m, mut chunk,
+                    )
+                }
+                t_off += batch
+            }
+            return_batch_scratch(bs_pool, move bs)
+        })
+        return
+    }
+
+    if t <= 1 || batch_n >= t {
+        let frames_per_chunk = (batch_n + t - 1) / t
+        let tiles_per_frame = tiles_y * tiles_x
+        std.tasks.par_for_chunks_mut(mut out[0..batch_n * frame_out_elems], frames_per_chunk * frame_out_elems, |c_idx, mut chunk| {
+            let b_start = c_idx * frames_per_chunk
+            let n_frames = chunk.len() / frame_out_elems
+            let total_tiles = n_frames * tiles_per_frame
+            let batch_cap = if total_tiles <= max_tiles { total_tiles } else { max_tiles }
+            let bs = take_batch_scratch(bs_pool, size)
+            let wino_v = bs.wino_v.slice_mut(0, bs.wino_v.len())
+            let wino_m = bs.wino_m.slice_mut(0, bs.wino_m.len())
+            let aq = bs.aq.slice_mut(0, bs.aq.len())
+            let asc = bs.a_scales.slice_mut(0, bs.a_scales.len())
+
+            let t_off = 0u64
+            while t_off < total_tiles {
+                let batch = if t_off + batch_cap <= total_tiles { batch_cap } else { total_tiles - t_off }
+                let v_plane_stride = batch * ic + 16
+                let m_plane_stride = batch * oc + 16
+                let ps6_v = v_plane_stride * 6
+                let ps6_m = m_plane_stride * 6
+
+                for tb in 0u64..batch {
+                    let local_tid = t_off + tb
+                    let lb = local_tid / tiles_per_frame
+                    let rem_t = local_tid % tiles_per_frame
+                    let ty = rem_t / tiles_x
+                    let tx = rem_t % tiles_x
+                    let b = b_start + lb
+                    let inp_b = inp[b * frame_in_elems..(b + 1) * frame_in_elems]
+                    wino4_input_tile_b(
+                        inp_b, h, width, in_stride, in_col, row_in_elems, ic,
+                        ty * 4, tx * 4, tb, v_plane_stride, ps6_v, mut wino_v,
+                    )
+                }
+
+                for p in 0u64..36 {
+                    quantize_rows_magic_q12(wino_v, p * v_plane_stride, batch, ic, mut aq, 0, mut asc, 0)
+                    gemm_w16a16_2x16_d2_raw(
+                        aq, 0, asc, 0, batch, kp,
+                        w16, w_base + p * u_point_stride,
+                        neg_sw, s_base + p * oc, oc,
+                        mut wino_m, p * m_plane_stride,
+                    )
+                }
+
+                for tb in 0u64..batch {
+                    let local_tid = t_off + tb
+                    let lb = local_tid / tiles_per_frame
+                    let rem_t = local_tid % tiles_per_frame
+                    let ty = rem_t / tiles_x
+                    let tx = rem_t % tiles_x
+                    wino4_output_tile_b(
+                        wino_m, biases, b_base, oc, width, out_stride, out_col, has_res, res_col,
+                        row_out_elems, lb * frame_out_elems, h, ty * 4, tx * 4, tb, m_plane_stride, ps6_m, mut chunk,
+                    )
+                }
+                t_off += batch
+            }
+            return_batch_scratch(bs_pool, move bs)
+        })
+        return
+    }
+
+    for b in 0u64..batch_n {
+        let inp_b = inp[b * frame_in_elems..(b + 1) * frame_in_elems]
+        conv3x3_wino4x4_vpmadd_silu_par(
+            inp_b, in_stride, in_col, has_res, res_col, h, width, ic, oc,
+            w16, w_base, neg_sw, s_base, biases, b_base,
+            mut out[b * frame_out_elems..(b + 1) * frame_out_elems],
+            out_stride, out_col, ts_pool, size, threads,
+        )
+    }
+}
+
+/// True `B`-frame batched separable `1x5 + 5x1` AVX2 MaxPool (zero cross-frame bleed).
+priv fn maxpool5x5_sep_strided_batch(
+    mut cat_buf: [f32],
+    batch_n: u64,
+    h: u64,
+    width: u64,
+    stride_c: u64,
+    src_col: u64,
+    dst_col: u64,
+    c: u64,
+    mut mp_tmp: [f32],
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let total_rows = batch_n * h
+    let t = if threads <= 1 { 1u64 } else { threads.to_u64() }
+    let chunk_rows = (total_rows + t - 1) / t
+    let tmp_row_elems = width * c
+    let cat_row_elems = width * stride_c
+
+    // Pass 1: Horizontal 1x5 (no vertical cross-frame dependency!).
+    std.tasks.par_for_chunks_mut(mut mp_tmp[0..total_rows * tmp_row_elems], chunk_rows * tmp_row_elems, |c_idx, mut chunk| {
+        let g_oy0 = c_idx * chunk_rows
+        let nr = chunk.len() / tmp_row_elems
+        let neg_inf = std.simd.f32x8.splat(-1.0e30f32)
+        for r in 0u64..nr {
+            let g_oy = g_oy0 + r
+            let src_row = g_oy * cat_row_elems + src_col
+            let dst_row = r * tmp_row_elems
+            for ox in 0u64..width {
+                let x0 = if ox >= 2 { ox - 2 } else { 0u64 }
+                let x1 = if ox + 2 < width { ox + 2 } else { width - 1 }
+                let ci = 0u64
+                while ci < c {
+                    let best = neg_inf
+                    for ix in x0..=x1 {
+                        best = std.simd.f32x8.max(best, std.simd.f32x8.load_slice(cat_buf, src_row + ix * stride_c + ci))
+                    }
+                    std.simd.f32x8.store_slice(best, mut chunk, dst_row + ox * c + ci)
+                    ci += 8
+                }
+            }
+        }
+    })
+
+    // Pass 2: Vertical 5x1 clamped strictly within each frame `b`'s `[0..h)` rows.
+    std.tasks.par_for_chunks_mut(mut cat_buf[0..total_rows * cat_row_elems], chunk_rows * cat_row_elems, |c_idx, mut chunk| {
+        let g_oy0 = c_idx * chunk_rows
+        let nr = chunk.len() / cat_row_elems
+        let neg_inf = std.simd.f32x8.splat(-1.0e30f32)
+        for r in 0u64..nr {
+            let g_oy = g_oy0 + r
+            let b = g_oy / h
+            let oy = g_oy % h
+            let y0 = if oy >= 2 { oy - 2 } else { 0u64 }
+            let y1 = if oy + 2 < h { oy + 2 } else { h - 1 }
+            let frame_row0 = b * h
+            let dst_row = r * cat_row_elems + dst_col
+            for ox in 0u64..width {
+                let ci = 0u64
+                while ci < c {
+                    let best = neg_inf
+                    for iy in y0..=y1 {
+                        best = std.simd.f32x8.max(best, std.simd.f32x8.load_slice(mp_tmp, (frame_row0 + iy) * tmp_row_elems + ox * c + ci))
+                    }
+                    std.simd.f32x8.store_slice(best, mut chunk, dst_row + ox * stride_c + ci)
+                    ci += 8
+                }
+            }
+        }
+    })
+}
+
+// ============================================================================
+// Batched C2f, SPPF, Detect Head & Full Forward Pass (VNY80004 FP32)
+// ============================================================================
+
+priv fn run_c2f_tail_turbo_batch(
+    batch_n: u64,
+    h: u64,
+    width: u64,
+    out_c: u64,
+    n_blocks: u64,
+    shortcut: bool,
+    base_idx: u64,
+    w24: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    mut cat_buf: [f32],
+    mut b_mid: [f32],
+    mut out: [f32],
+    bs_pool: std.sync.Channel<BatchThreadScratch>,
+    ts_pool: std.sync.Channel<TurboThreadScratch>,
+    size: u64,
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let m = batch_n * h * width
+    let half = out_c / 2
+    let cat_c = (2 + n_blocks) * half
+    for bi in 0u64..n_blocks {
+        let l1 = base_idx + 1 + bi * 2
+        let l2 = l1 + 1
+        let src_col = (1 + bi) * half
+        let dst_col = (2 + bi) * half
+        conv3x3_wino4x4_4x24_batch_par(
+            cat_buf, batch_n, cat_c, src_col, false, 0, h, width, half, half,
+            w24, w_off[l1], b_off[l1], mut b_mid, half, 0, bs_pool, ts_pool, size, threads,
+        )
+        conv3x3_wino4x4_4x24_batch_par(
+            b_mid, batch_n, half, 0, shortcut, src_col, h, width, half, half,
+            w24, w_off[l2], b_off[l2], mut cat_buf, cat_c, dst_col, bs_pool, ts_pool, size, threads,
+        )
+    }
+    let cv2_idx = base_idx + 1 + n_blocks * 2
+    conv1x1_4x24_par(cat_buf, m, cat_c, out_c, w24, w_off[cv2_idx], b_off[cv2_idx], mut out, out_c, 0, true, threads)
+}
+
+priv fn run_c2f_inplace_turbo_batch(
+    mut buf: [f32],
+    batch_n: u64,
+    h: u64,
+    width: u64,
+    c: u64,
+    n_blocks: u64,
+    shortcut: bool,
+    base_idx: u64,
+    w24: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    mut cat_buf: [f32],
+    mut b_mid: [f32],
+    bs_pool: std.sync.Channel<BatchThreadScratch>,
+    ts_pool: std.sync.Channel<TurboThreadScratch>,
+    size: u64,
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    // High-res s8 C2f (`c == 64`): weights are tiny (147 KB, L2-resident!) while
+    // activations are huge; running 1 frame per thread eliminates 5 inner barriers
+    // and keeps each frame's `s8_cat` L3-hot!
+    if c == 64 && batch_n >= 2 {
+        let frame_elems = h * width * c
+        if threads <= 1 {
+            let cat_len = h * width * ((2 + n_blocks) * 32)
+            let mid_len = h * width * 32
+            for b in 0u64..batch_n {
+                run_c2f_inplace_turbo(
+                    mut buf[b * frame_elems..(b + 1) * frame_elems],
+                    h, width, c, n_blocks, shortcut, base_idx, w24, w_off, b_off,
+                    mut cat_buf[0..cat_len], mut b_mid[0..mid_len], ts_pool, size, 1,
+                )
+            }
+            return
+        }
+        std.tasks.par_for_chunks_mut(mut buf[0..batch_n * frame_elems], frame_elems, |_, mut f_chunk| {
+            let bs = take_batch_scratch(bs_pool, size)
+            let cat_len = bs.s8_cat.len()
+            let mid_len = bs.s8_mid.len()
+            run_c2f_inplace_turbo(
+                mut f_chunk, h, width, c, n_blocks, shortcut, base_idx, w24, w_off, b_off,
+                mut bs.s8_cat.slice_mut(0, cat_len), mut bs.s8_mid.slice_mut(0, mid_len), ts_pool, size, 1,
+            )
+            return_batch_scratch(bs_pool, move bs)
+        })
+        return
+    }
+    let m = batch_n * h * width
+    let cat_c = (2 + n_blocks) * (c / 2)
+    conv1x1_4x24_par(buf, m, c, c, w24, w_off[base_idx], b_off[base_idx], mut cat_buf, cat_c, 0, true, threads)
+    run_c2f_tail_turbo_batch(batch_n, h, width, c, n_blocks, shortcut, base_idx, w24, w_off, b_off, mut cat_buf, mut b_mid, mut buf, bs_pool, ts_pool, size, threads)
+}
+
+priv fn run_c2f_turbo_batch(
+    inp: [f32],
+    batch_n: u64,
+    h: u64,
+    width: u64,
+    in_c: u64,
+    out_c: u64,
+    n_blocks: u64,
+    shortcut: bool,
+    base_idx: u64,
+    w24: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    mut cat_buf: [f32],
+    mut b_mid: [f32],
+    mut out: [f32],
+    bs_pool: std.sync.Channel<BatchThreadScratch>,
+    ts_pool: std.sync.Channel<TurboThreadScratch>,
+    size: u64,
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let m = batch_n * h * width
+    let cat_c = (2 + n_blocks) * (out_c / 2)
+    conv1x1_4x24_par(inp, m, in_c, out_c, w24, w_off[base_idx], b_off[base_idx], mut cat_buf, cat_c, 0, true, threads)
+    run_c2f_tail_turbo_batch(batch_n, h, width, out_c, n_blocks, shortcut, base_idx, w24, w_off, b_off, mut cat_buf, mut b_mid, mut out, bs_pool, ts_pool, size, threads)
+}
+
+priv fn run_sppf_turbo_batch(
+    inp: [f32],
+    batch_n: u64,
+    h: u64,
+    width: u64,
+    w24: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    mut cat_buf: [f32],
+    mut mp_tmp: [f32],
+    mut out: [f32],
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let m = batch_n * h * width
+    conv1x1_4x24_par(inp, m, 256, 128, w24, w_off[25], b_off[25], mut cat_buf, 512, 0, true, threads)
+    maxpool5x5_sep_strided_batch(mut cat_buf, batch_n, h, width, 512, 0, 128, 128, mut mp_tmp, threads)
+    maxpool5x5_sep_strided_batch(mut cat_buf, batch_n, h, width, 512, 128, 256, 128, mut mp_tmp, threads)
+    maxpool5x5_sep_strided_batch(mut cat_buf, batch_n, h, width, 512, 256, 384, 128, mut mp_tmp, threads)
+    conv1x1_4x24_par(cat_buf, m, 512, 256, w24, w_off[26], b_off[26], mut out, 256, 0, true, threads)
+}
+
+/// Shared per-frame sparse Box (`cv2.{0,1,2}`) + DFL decode helper after `surv_logits`
+/// (`k_cnt * 80`) have been computed for frame `b`.
+priv fn decode_sparse_box_frame_b(
+    feat_b: [f32],
+    h: u64,
+    width: u64,
+    in_c: u64,
+    stride: f64,
+    base_idx: u64,
+    meta: BatchFrameMeta,
+    conf_thresh: f32,
+    logit_thresh: f32,
+    w_f32: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    k_cnt: u64,
+    surv_logits: [f32],
+    mut tmp_a: [f32],
+    mut tmp_b_frame: [f32],
+    mut stamp_pos: [u32],
+    surv_y: [u32],
+    surv_x: [u32],
+    mut uniq_y: [u32],
+    mut uniq_x: [u32],
+    mut sparse_im: [f32],
+    mut cands: Vec<DetBox>,
+) {
+    let m_cnt = 0u64
+    for i in 0u64..k_cnt {
+        let ay = surv_y[i].to_u64()
+        let ax = surv_x[i].to_u64()
+        for dy in 0u64..3 {
+            let iy_p1 = ay + dy
+            if iy_p1 >= 1 && iy_p1 <= h {
+                let iy = iy_p1 - 1
+                let row_flat = iy * width
+                for dx in 0u64..3 {
+                    let ix_p1 = ax + dx
+                    if ix_p1 >= 1 && ix_p1 <= width {
+                        let ix = ix_p1 - 1
+                        let flat = row_flat + ix
+                        if stamp_pos[flat] == 4294967295u32 {
+                            stamp_pos[flat] = m_cnt.to_u32()
+                            uniq_y[m_cnt] = iy.to_u32()
+                            uniq_x[m_cnt] = ix.to_u32()
+                            m_cnt += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    sparse_conv3x3_spatial_pts(
+        feat_b, h, width, in_c, 64, uniq_y, uniq_x, m_cnt,
+        w_f32, w_off[base_idx], b_off[base_idx], mut sparse_im, mut tmp_a,
+    )
+    sparse_conv3x3_gather(
+        tmp_a, stamp_pos, h, width, surv_y, surv_x, k_cnt,
+        w_f32, w_off[base_idx + 1], b_off[base_idx + 1], mut sparse_im, mut tmp_b_frame,
+    )
+    gemm_4x24_act(
+        tmp_b_frame, 0, k_cnt, 64, w_f32, w_off[base_idx + 2], b_off[base_idx + 2], 64,
+        mut tmp_a, 0, 64, 0, false,
+    )
+
+    for i in 0u64..m_cnt {
+        let flat = uniq_y[i].to_u64() * width + uniq_x[i].to_u64()
+        stamp_pos[flat] = 4294967295u32
+    }
+
+    let sw = meta.src_w.to_f64()
+    let sh = meta.src_h.to_f64()
+    let pad_x = meta.pad_x.to_f64()
+    let pad_y = meta.pad_y.to_f64()
+    let scale = meta.scale
+    for i in 0u64..k_cnt {
+        let y = surv_y[i].to_u64()
+        let x = surv_x[i].to_u64()
+        let bb = i * 64
+        let dist = [0.0f64; 4]
+        for side in 0u64..4 {
+            let sb = bb + side * 16
+            let mx = tmp_a[sb]
+            for k in 1u64..16 {
+                if tmp_a[sb + k] > mx { mx = tmp_a[sb + k] }
+            }
+            let sum_e = 0.0
+            let sum_w = 0.0
+            for k in 0u64..16 {
+                let e = std.f64.exp((tmp_a[sb + k] - mx).to_f64())
+                sum_e += e
+                sum_w += e * k.to_f64()
+            }
+            dist[side] = sum_w / sum_e
+        }
+        let ax = x.to_f64() + 0.5
+        let ay = y.to_f64() + 0.5
+        let fx1 = ((ax - dist[0]) * stride - pad_x) / scale
+        let fy1 = ((ay - dist[1]) * stride - pad_y) / scale
+        let fx2 = ((ax + dist[2]) * stride - pad_x) / scale
+        let fy2 = ((ay + dist[3]) * stride - pad_y) / scale
+        let x1 = if fx1 < 0.0 { 0i64 } else if fx1 > sw { meta.src_w.to_i64() } else { fx1.to_i64() }
+        let y1 = if fy1 < 0.0 { 0i64 } else if fy1 > sh { meta.src_h.to_i64() } else { fy1.to_i64() }
+        let x2 = if fx2 < 0.0 { 0i64 } else if fx2 > sw { meta.src_w.to_i64() } else { fx2.to_i64() }
+        let y2 = if fy2 < 0.0 { 0i64 } else if fy2 > sh { meta.src_h.to_i64() } else { fy2.to_i64() }
+        if x2 > x1 + 2 && y2 > y1 + 2 {
+            let cb = i * 80
+            for c in 0u64..80 {
+                let lg = surv_logits[cb + c]
+                if lg > logit_thresh {
+                    let s = 1.0 / (1.0 + std.f64.exp((-lg).to_f64()))
+                    if s > conf_thresh.to_f64() {
+                        cands.push(DetBox {
+                            cls: c,
+                            score_milli: (s * 1000.0 + 0.5).to_i64(),
+                            x1,
+                            y1,
+                            x2,
+                            y2,
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_surviving_anchors_b(
+    mask_b: [u8],
+    hw: u64,
+    width: u64,
+    mut surv_y: [u32],
+    mut surv_x: [u32],
+) -> u64 {
+    let k_cnt = 0u64
+    let idx = 0u64
+    while idx + 32 <= hw {
+        let v = std.simd.u8x32.load_slice(mask_b, idx)
+        let bits = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 1u8, 255u8))
+        if bits != 0u32 {
+            for j in 0u64..32 {
+                if mask_b[idx + j] != 0u8 {
+                    let flat = idx + j
+                    surv_y[k_cnt] = (flat / width).to_u32()
+                    surv_x[k_cnt] = (flat % width).to_u32()
+                    k_cnt += 1
+                }
+            }
+        }
+        idx += 32
+    }
+    while idx < hw {
+        if mask_b[idx] != 0u8 {
+            surv_y[k_cnt] = (idx / width).to_u32()
+            surv_x[k_cnt] = (idx % width).to_u32()
+            k_cnt += 1
+        }
+        idx += 1
+    }
+    k_cnt
+}
+
+priv fn detect_head_scale_turbo_batch(
+    feat: [f32],
+    batch_n: u64,
+    h: u64,
+    width: u64,
+    in_c: u64,
+    stride: f64,
+    base_idx: u64,
+    metas: [BatchFrameMeta],
+    conf_thresh: f32,
+    w24: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    mut tmp_a: [f32],
+    mut tmp_b: [f32],
+    mut surv_logits: [f32],
+    mut surv_mask: [u8],
+    mut stamp_pos: [u32],
+    mut surv_y: [u32],
+    mut surv_x: [u32],
+    mut uniq_y: [u32],
+    mut uniq_x: [u32],
+    mut sparse_im: [f32],
+    mut all_cands: Vec<Vec<DetBox>>,
+    bs_pool: std.sync.Channel<BatchThreadScratch>,
+    ts_pool: std.sync.Channel<TurboThreadScratch>,
+    size: u64,
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let hw = h * width
+    let logit_thresh = -0.944462f32
+
+    // 1. Batched Class branch across ALL `batch_n` frames!
+    conv3x3_wino4x4_4x24_batch_par(feat, batch_n, in_c, 0, false, 0, h, width, in_c, 80, w24, w_off[base_idx + 3], b_off[base_idx + 3], mut tmp_a, 80, 0, bs_pool, ts_pool, size, threads)
+    conv3x3_wino4x4_4x24_batch_par(tmp_a, batch_n, 80, 0, false, 0, h, width, 80, 80, w24, w_off[base_idx + 4], b_off[base_idx + 4], mut tmp_b, 80, 0, bs_pool, ts_pool, size, threads)
+    conv1x1_cv3_2_scan_par(tmp_b, batch_n * hw, w24, w_off[base_idx + 5], b_off[base_idx + 5], logit_thresh, mut surv_mask, ts_pool, size, threads)
+
+    // 2. Per-frame sparse Box + DFL decode (each frame touches ONLY its own `tmp_b` slice!).
+    let feat_frame = hw * in_c
+    let tb_frame = hw * 80
+    for b in 0u64..batch_n {
+        let k_cnt = collect_surviving_anchors_b(surv_mask[b * hw..(b + 1) * hw], hw, width, mut surv_y, mut surv_x)
+        if k_cnt == 0 { continue }
+
+        let tb_off = b * tb_frame
+        for i in 0u64..k_cnt {
+            let flat = surv_y[i].to_u64() * width + surv_x[i].to_u64()
+            let src = tb_off + flat * 80
+            let dst = i * 80
+            let c = 0u64
+            while c < 80 {
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(tmp_b, src + c), mut tmp_a, dst + c)
+                c += 8
+            }
+        }
+        gemm_4x24_act(
+            tmp_a, 0, k_cnt, 80, w24, w_off[base_idx + 5], b_off[base_idx + 5], 80,
+            mut surv_logits, 0, 80, 0, false,
+        )
+        decode_sparse_box_frame_b(
+            feat[b * feat_frame..(b + 1) * feat_frame], h, width, in_c, stride, base_idx,
+            metas[b], conf_thresh, logit_thresh, w24, w_off, b_off,
+            k_cnt, surv_logits, mut tmp_a, mut tmp_b[tb_off..tb_off + tb_frame],
+            mut stamp_pos, surv_y, surv_x, mut uniq_y, mut uniq_x, mut sparse_im, mut all_cands[b],
+        )
+    }
+}
+
+/// Complete Pure-Blood `B`-frame batched Turbo YOLOv8n (`VNY80004`) forward pass
+/// starting from `sc.p3[0..batch_n * s8 * s8 * 64]` (populated by fused stem + m2_m3).
+pub fn yolov8_turbo_forward_detect_batch_from_p3(
+    w24: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    batch_n: u64,
+    metas: [BatchFrameMeta],
+    mut sc: YoloBatchScratch,
+    bs_pool: std.sync.Channel<BatchThreadScratch>,
+    ts_pool: std.sync.Channel<TurboThreadScratch>,
+    threads: u32,
+) -> Vec<Vec<DetBox>> needs { std.tasks.Tasks } {
+    assert batch_n >= 1 && batch_n <= sc.max_batch && metas.len() == batch_n
+    let size = sc.size
+    let s8 = size / 8
+    let s16 = size / 16
+    let s32 = size / 32
+
+    let p3_len = sc.p3.len()
+    let p4_len = sc.p4.len()
+    let p5_len = sc.p5.len()
+    let n4_len = sc.n4.len()
+    let h4_len = sc.h4.len()
+    let h5_len = sc.h5.len()
+    let cat_len = sc.cat_buf.len()
+    let ta_len = sc.tmp_a.len()
+    let tb_len = sc.tmp_b.len()
+    let sm_len = sc.surv_mask.len()
+    let anc_len = sc.stamp_pos.len()
+    let sim_len = sc.sparse_im.len()
+
+    // 3. model.4 (C2f, 2 blocks, shortcut=true) -> p3 (P3 skip, 64ch)
+    run_c2f_inplace_turbo_batch(mut sc.p3.slice_mut(0, p3_len), batch_n, s8, s8, 64, 2, true, 7, w24, w_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len), bs_pool, ts_pool, size, threads)
+
+    // 4. direct s=2 4x24 model.5 -> p4, model.6 -> p4 (P4 skip, 128ch)
+    conv3x3_s2_direct_4x24_batch_par(sc.p3.view_of(), batch_n, s8, s8, 64, 128, w24, w_off[13], b_off[13], mut sc.p4.slice_mut(0, p4_len), threads)
+    run_c2f_inplace_turbo_batch(mut sc.p4.slice_mut(0, p4_len), batch_n, s16, s16, 128, 2, true, 14, w24, w_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len), bs_pool, ts_pool, size, threads)
+
+    // 5. direct s=2 4x24 model.7 -> p5, model.8 -> h5, separable SPPF model.9 -> p5 (P5 skip, 256ch)
+    conv3x3_s2_direct_4x24_batch_par(sc.p4.view_of(), batch_n, s16, s16, 128, 256, w24, w_off[20], b_off[20], mut sc.p5.slice_mut(0, p5_len), threads)
+    run_c2f_turbo_batch(sc.p5.view_of(), batch_n, s32, s32, 256, 256, 1, true, 21, w24, w_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len), mut sc.h5.slice_mut(0, h5_len), bs_pool, ts_pool, size, threads)
+    run_sppf_turbo_batch(sc.h5.view_of(), batch_n, s32, s32, w24, w_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_a.slice_mut(0, ta_len), mut sc.p5.slice_mut(0, p5_len), threads)
+
+    // 6. Neck top-down: factored Upsample(p5) + p4 fused into model.12.cv1 -> tail -> n4!
+    conv1x1_upsample2x_concat_4x24_par(sc.p5.view_of(), sc.p4.view_of(), batch_n * s32, s32, 256, 128, 128,
+        w24, w_off[27], b_off[27], mut sc.cat_buf.slice_mut(0, cat_len), 192, ts_pool, size, threads)
+    run_c2f_tail_turbo_batch(batch_n, s16, s16, 128, 1, false, 27, w24, w_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len), mut sc.n4.slice_mut(0, n4_len), bs_pool, ts_pool, size, threads)
+
+    // 7. Factored Upsample(n4) + p3 fused into model.15.cv1 -> tail -> p3 (Head P3)
+    conv1x1_upsample2x_concat_4x24_par(sc.n4.view_of(), sc.p3.view_of(), batch_n * s16, s16, 128, 64, 64,
+        w24, w_off[31], b_off[31], mut sc.cat_buf.slice_mut(0, cat_len), 96, ts_pool, size, threads)
+    run_c2f_tail_turbo_batch(batch_n, s8, s8, 64, 1, false, 31, w24, w_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len), mut sc.p3.slice_mut(0, p3_len), bs_pool, ts_pool, size, threads)
+
+    // 8. Neck bottom-up: direct s=2 4x24 model.16 -> tmp_a, fused concat2 + model.18.cv1 -> tail -> h4!
+    conv3x3_s2_direct_4x24_batch_par(sc.p3.view_of(), batch_n, s8, s8, 64, 64, w24, w_off[35], b_off[35], mut sc.tmp_a.slice_mut(0, ta_len), threads)
+    conv1x1_concat2_4x24_par(sc.tmp_a.view_of(), sc.n4.view_of(), batch_n * s16 * s16, 64, 128, 128,
+        w24, w_off[36], b_off[36], mut sc.cat_buf.slice_mut(0, cat_len), 192, 0, threads)
+    run_c2f_tail_turbo_batch(batch_n, s16, s16, 128, 1, false, 36, w24, w_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len), mut sc.h4.slice_mut(0, h4_len), bs_pool, ts_pool, size, threads)
+
+    // 9. Direct s=2 4x24 model.19 -> tmp_a, fused concat2 + model.21.cv1 -> tail -> h5!
+    conv3x3_s2_direct_4x24_batch_par(sc.h4.view_of(), batch_n, s16, s16, 128, 128, w24, w_off[40], b_off[40], mut sc.tmp_a.slice_mut(0, ta_len), threads)
+    conv1x1_concat2_4x24_par(sc.tmp_a.view_of(), sc.p5.view_of(), batch_n * s32 * s32, 128, 256, 256,
+        w24, w_off[41], b_off[41], mut sc.cat_buf.slice_mut(0, cat_len), 384, 0, threads)
+    run_c2f_tail_turbo_batch(batch_n, s32, s32, 256, 1, false, 41, w24, w_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len), mut sc.h5.slice_mut(0, h5_len), bs_pool, ts_pool, size, threads)
+
+    // 10. Batched Detect head across P3, P4, P5 -> per-frame NMS
+    let all_cands = Vec.with_capacity<Vec<DetBox>>(batch_n)
+    for _ in 0u64..batch_n { all_cands.push(Vec.new<DetBox>()) }
+
+    detect_head_scale_turbo_batch(sc.p3.view_of(), batch_n, s8, s8, 64, 8.0, 45, metas, 0.28f32,
+        w24, w_off, b_off, mut sc.tmp_a.slice_mut(0, ta_len), mut sc.tmp_b.slice_mut(0, tb_len),
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.surv_mask.slice_mut(0, sm_len),
+        mut sc.stamp_pos.slice_mut(0, anc_len),
+        mut sc.surv_y.slice_mut(0, anc_len), mut sc.surv_x.slice_mut(0, anc_len),
+        mut sc.uniq_y.slice_mut(0, anc_len), mut sc.uniq_x.slice_mut(0, anc_len),
+        mut sc.sparse_im.slice_mut(0, sim_len), mut all_cands, bs_pool, ts_pool, size, threads)
+    detect_head_scale_turbo_batch(sc.h4.view_of(), batch_n, s16, s16, 128, 16.0, 51, metas, 0.28f32,
+        w24, w_off, b_off, mut sc.tmp_a.slice_mut(0, ta_len), mut sc.tmp_b.slice_mut(0, tb_len),
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.surv_mask.slice_mut(0, sm_len),
+        mut sc.stamp_pos.slice_mut(0, anc_len),
+        mut sc.surv_y.slice_mut(0, anc_len), mut sc.surv_x.slice_mut(0, anc_len),
+        mut sc.uniq_y.slice_mut(0, anc_len), mut sc.uniq_x.slice_mut(0, anc_len),
+        mut sc.sparse_im.slice_mut(0, sim_len), mut all_cands, bs_pool, ts_pool, size, threads)
+    detect_head_scale_turbo_batch(sc.h5.view_of(), batch_n, s32, s32, 256, 32.0, 57, metas, 0.28f32,
+        w24, w_off, b_off, mut sc.tmp_a.slice_mut(0, ta_len), mut sc.tmp_b.slice_mut(0, tb_len),
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.surv_mask.slice_mut(0, sm_len),
+        mut sc.stamp_pos.slice_mut(0, anc_len),
+        mut sc.surv_y.slice_mut(0, anc_len), mut sc.surv_x.slice_mut(0, anc_len),
+        mut sc.uniq_y.slice_mut(0, anc_len), mut sc.uniq_x.slice_mut(0, anc_len),
+        mut sc.sparse_im.slice_mut(0, sim_len), mut all_cands, bs_pool, ts_pool, size, threads)
+
+    let results = Vec.with_capacity<Vec<DetBox>>(batch_n)
+    for cands in move all_cands {
+        results.push(nms_det_boxes(move cands, 0.45))
+    }
+    results
+}
+
+// ============================================================================
+// Batched C2f, SPPF, Detect Head & Full Forward Pass (VNY80005 `vpmaddwd`)
+// ============================================================================
+
+priv fn run_c2f_tail_vpmadd_batch(
+    batch_n: u64,
+    h: u64,
+    width: u64,
+    out_c: u64,
+    n_blocks: u64,
+    shortcut: bool,
+    base_idx: u64,
+    w_f32: [f32],
+    w_i16: [i16],
+    neg_sw: [f32],
+    w_off: [u64; 63],
+    s_off: [u64; 63],
+    b_off: [u64; 63],
+    mut cat_buf: [f32],
+    mut mid_buf: [f32],
+    mut out: [f32],
+    bs_pool: std.sync.Channel<BatchThreadScratch>,
+    ts_pool: std.sync.Channel<TurboThreadScratch>,
+    size: u64,
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let m = batch_n * h * width
+    let half_c = out_c / 2
+    let total_c = (n_blocks + 2) * half_c
+    for bi in 0u64..n_blocks {
+        let li1 = base_idx + 1 + bi * 2
+        let li2 = li1 + 1
+        let src_col = (bi + 1) * half_c
+        let dst_col = (bi + 2) * half_c
+        if half_c >= 64 {
+            conv3x3_wino4x4_vpmadd_batch_par(
+                cat_buf, batch_n, total_c, src_col, false, 0, h, width, half_c, half_c,
+                w_i16, w_off[li1], neg_sw, s_off[li1], w_f32, b_off[li1],
+                mut mid_buf, half_c, 0, bs_pool, ts_pool, size, threads,
+            )
+            conv3x3_wino4x4_vpmadd_batch_par(
+                mid_buf, batch_n, half_c, 0, shortcut, src_col, h, width, half_c, half_c,
+                w_i16, w_off[li2], neg_sw, s_off[li2], w_f32, b_off[li2],
+                mut cat_buf, total_c, dst_col, bs_pool, ts_pool, size, threads,
+            )
+        } else {
+            conv3x3_wino4x4_4x24_batch_par(
+                cat_buf, batch_n, total_c, src_col, false, 0, h, width, half_c, half_c,
+                w_f32, w_off[li1], b_off[li1], mut mid_buf, half_c, 0, bs_pool, ts_pool, size, threads,
+            )
+            conv3x3_wino4x4_4x24_batch_par(
+                mid_buf, batch_n, half_c, 0, shortcut, src_col, h, width, half_c, half_c,
+                w_f32, w_off[li2], b_off[li2], mut cat_buf, total_c, dst_col, bs_pool, ts_pool, size, threads,
+            )
+        }
+    }
+    let cv2_idx = base_idx + 1 + n_blocks * 2
+    conv1x1_vpmadd_par(
+        cat_buf, m, total_c, out_c,
+        w_i16, w_off[cv2_idx], neg_sw, s_off[cv2_idx], w_f32, b_off[cv2_idx],
+        mut out, out_c, 0, true, ts_pool, size, threads,
+    )
+}
+
+priv fn run_c2f_inplace_vpmadd_batch(
+    mut feat: [f32],
+    batch_n: u64,
+    h: u64,
+    width: u64,
+    c: u64,
+    n_blocks: u64,
+    shortcut: bool,
+    base_idx: u64,
+    w_f32: [f32],
+    w_i16: [i16],
+    neg_sw: [f32],
+    w_off: [u64; 63],
+    s_off: [u64; 63],
+    b_off: [u64; 63],
+    mut cat_buf: [f32],
+    mut mid_buf: [f32],
+    bs_pool: std.sync.Channel<BatchThreadScratch>,
+    ts_pool: std.sync.Channel<TurboThreadScratch>,
+    size: u64,
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    if c == 64 && batch_n >= 2 {
+        let frame_elems = h * width * c
+        if threads <= 1 {
+            let cat_len = h * width * ((2 + n_blocks) * 32)
+            let mid_len = h * width * 32
+            for b in 0u64..batch_n {
+                run_c2f_inplace_vpmadd(
+                    mut feat[b * frame_elems..(b + 1) * frame_elems],
+                    h, width, c, n_blocks, shortcut, base_idx,
+                    w_f32, w_i16, neg_sw, w_off, s_off, b_off,
+                    mut cat_buf[0..cat_len], mut mid_buf[0..mid_len], ts_pool, size, 1,
+                )
+            }
+            return
+        }
+        std.tasks.par_for_chunks_mut(mut feat[0..batch_n * frame_elems], frame_elems, |_, mut f_chunk| {
+            let bs = take_batch_scratch(bs_pool, size)
+            let cat_len = bs.s8_cat.len()
+            let mid_len = bs.s8_mid.len()
+            run_c2f_inplace_vpmadd(
+                mut f_chunk, h, width, c, n_blocks, shortcut, base_idx,
+                w_f32, w_i16, neg_sw, w_off, s_off, b_off,
+                mut bs.s8_cat.slice_mut(0, cat_len), mut bs.s8_mid.slice_mut(0, mid_len), ts_pool, size, 1,
+            )
+            return_batch_scratch(bs_pool, move bs)
+        })
+        return
+    }
+    let m = batch_n * h * width
+    let total_c = (n_blocks + 2) * (c / 2)
+    conv1x1_vpmadd_par(
+        feat, m, c, c, w_i16, w_off[base_idx], neg_sw, s_off[base_idx], w_f32, b_off[base_idx],
+        mut cat_buf, total_c, 0, true, ts_pool, size, threads,
+    )
+    run_c2f_tail_vpmadd_batch(
+        batch_n, h, width, c, n_blocks, shortcut, base_idx,
+        w_f32, w_i16, neg_sw, w_off, s_off, b_off,
+        mut cat_buf, mut mid_buf, mut feat, bs_pool, ts_pool, size, threads,
+    )
+}
+
+priv fn run_c2f_vpmadd_batch(
+    inp: [f32],
+    batch_n: u64,
+    h: u64,
+    width: u64,
+    in_c: u64,
+    out_c: u64,
+    n_blocks: u64,
+    shortcut: bool,
+    base_idx: u64,
+    w_f32: [f32],
+    w_i16: [i16],
+    neg_sw: [f32],
+    w_off: [u64; 63],
+    s_off: [u64; 63],
+    b_off: [u64; 63],
+    mut cat_buf: [f32],
+    mut mid_buf: [f32],
+    mut out: [f32],
+    bs_pool: std.sync.Channel<BatchThreadScratch>,
+    ts_pool: std.sync.Channel<TurboThreadScratch>,
+    size: u64,
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let m = batch_n * h * width
+    let total_c = (n_blocks + 2) * (out_c / 2)
+    conv1x1_vpmadd_par(
+        inp, m, in_c, out_c, w_i16, w_off[base_idx], neg_sw, s_off[base_idx], w_f32, b_off[base_idx],
+        mut cat_buf, total_c, 0, true, ts_pool, size, threads,
+    )
+    run_c2f_tail_vpmadd_batch(
+        batch_n, h, width, out_c, n_blocks, shortcut, base_idx,
+        w_f32, w_i16, neg_sw, w_off, s_off, b_off,
+        mut cat_buf, mut mid_buf, mut out, bs_pool, ts_pool, size, threads,
+    )
+}
+
+priv fn run_sppf_vpmadd_batch(
+    inp: [f32],
+    batch_n: u64,
+    h: u64,
+    width: u64,
+    w_f32: [f32],
+    w_i16: [i16],
+    neg_sw: [f32],
+    w_off: [u64; 63],
+    s_off: [u64; 63],
+    b_off: [u64; 63],
+    mut cat_buf: [f32],
+    mut tmp_h: [f32],
+    mut out: [f32],
+    ts_pool: std.sync.Channel<TurboThreadScratch>,
+    size: u64,
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let m = batch_n * h * width
+    conv1x1_vpmadd_par(inp, m, 256, 128, w_i16, w_off[25], neg_sw, s_off[25], w_f32, b_off[25], mut cat_buf, 512, 0, true, ts_pool, size, threads)
+    maxpool5x5_sep_strided_batch(mut cat_buf, batch_n, h, width, 512, 0, 128, 128, mut tmp_h, threads)
+    maxpool5x5_sep_strided_batch(mut cat_buf, batch_n, h, width, 512, 128, 256, 128, mut tmp_h, threads)
+    maxpool5x5_sep_strided_batch(mut cat_buf, batch_n, h, width, 512, 256, 384, 128, mut tmp_h, threads)
+    conv1x1_vpmadd_par(cat_buf, m, 512, 256, w_i16, w_off[26], neg_sw, s_off[26], w_f32, b_off[26], mut out, 256, 0, true, ts_pool, size, threads)
+}
+
+priv fn detect_head_scale_vpmadd_batch(
+    feat: [f32],
+    batch_n: u64,
+    h: u64,
+    width: u64,
+    in_c: u64,
+    stride: f64,
+    base_idx: u64,
+    metas: [BatchFrameMeta],
+    conf_thresh: f32,
+    w_f32: [f32],
+    w_i16: [i16],
+    neg_sw: [f32],
+    w_off: [u64; 63],
+    s_off: [u64; 63],
+    b_off: [u64; 63],
+    mut tmp_a: [f32],
+    mut tmp_b: [f32],
+    mut surv_logits: [f32],
+    mut surv_mask: [u8],
+    mut stamp_pos: [u32],
+    mut surv_y: [u32],
+    mut surv_x: [u32],
+    mut uniq_y: [u32],
+    mut uniq_x: [u32],
+    mut sparse_im: [f32],
+    mut all_cands: Vec<Vec<DetBox>>,
+    bs_pool: std.sync.Channel<BatchThreadScratch>,
+    ts_pool: std.sync.Channel<TurboThreadScratch>,
+    size: u64,
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let hw = h * width
+    let logit_thresh = -0.944462f32
+
+    conv3x3_wino4x4_vpmadd_batch_par(
+        feat, batch_n, in_c, 0, false, 0, h, width, in_c, 80,
+        w_i16, w_off[base_idx + 3], neg_sw, s_off[base_idx + 3], w_f32, b_off[base_idx + 3],
+        mut tmp_a, 80, 0, bs_pool, ts_pool, size, threads,
+    )
+    conv3x3_wino4x4_vpmadd_batch_par(
+        tmp_a, batch_n, 80, 0, false, 0, h, width, 80, 80,
+        w_i16, w_off[base_idx + 4], neg_sw, s_off[base_idx + 4], w_f32, b_off[base_idx + 4],
+        mut tmp_b, 80, 0, bs_pool, ts_pool, size, threads,
+    )
+    conv1x1_cv3_2_vpmadd_scan_par(
+        tmp_b, batch_n * hw, w_i16, w_off[base_idx + 5], neg_sw, s_off[base_idx + 5], w_f32, b_off[base_idx + 5],
+        logit_thresh, mut surv_mask, ts_pool, size, threads,
+    )
+
+    let feat_frame = hw * in_c
+    let tb_frame = hw * 80
+    for b in 0u64..batch_n {
+        let k_cnt = collect_surviving_anchors_b(surv_mask[b * hw..(b + 1) * hw], hw, width, mut surv_y, mut surv_x)
+        if k_cnt == 0 { continue }
+
+        let tb_off = b * tb_frame
+        for i in 0u64..k_cnt {
+            let flat = surv_y[i].to_u64() * width + surv_x[i].to_u64()
+            let src = tb_off + flat * 80
+            let dst = i * 80
+            let c = 0u64
+            while c < 80 {
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(tmp_b, src + c), mut tmp_a, dst + c)
+                c += 8
+            }
+        }
+        let ts_box = take_turbo_scratch(ts_pool, size)
+        let aq_b = ts_box.aq.slice_mut(0, ts_box.aq.len())
+        let asc_b = ts_box.a_scales.slice_mut(0, ts_box.a_scales.len())
+        gemm_w16a16_2x16_d2_act(
+            tmp_a, 0, k_cnt, 80,
+            w_i16, w_off[base_idx + 5], neg_sw, s_off[base_idx + 5], w_f32, b_off[base_idx + 5], 80,
+            mut aq_b, mut asc_b, mut surv_logits, 0, 80, 0, false,
+        )
+        return_turbo_scratch(ts_pool, move ts_box)
+
+        decode_sparse_box_frame_b(
+            feat[b * feat_frame..(b + 1) * feat_frame], h, width, in_c, stride, base_idx,
+            metas[b], conf_thresh, logit_thresh, w_f32, w_off, b_off,
+            k_cnt, surv_logits, mut tmp_a, mut tmp_b[tb_off..tb_off + tb_frame],
+            mut stamp_pos, surv_y, surv_x, mut uniq_y, mut uniq_x, mut sparse_im, mut all_cands[b],
+        )
+    }
+}
+
+/// Complete Pure-Blood `B`-frame batched `vpmaddwd` YOLOv8n (`VNY80005`) forward
+/// pass starting from `sc.p3[0..batch_n * s8 * s8 * 64]`.
+pub fn yolov8_vpmadd_forward_detect_batch_from_p3(
+    w_f32: [f32],
+    w_i16: [i16],
+    neg_sw: [f32],
+    w_off: [u64; 63],
+    s_off: [u64; 63],
+    b_off: [u64; 63],
+    batch_n: u64,
+    metas: [BatchFrameMeta],
+    mut sc: YoloBatchScratch,
+    bs_pool: std.sync.Channel<BatchThreadScratch>,
+    ts_pool: std.sync.Channel<TurboThreadScratch>,
+    threads: u32,
+) -> Vec<Vec<DetBox>> needs { std.tasks.Tasks } {
+    assert batch_n >= 1 && batch_n <= sc.max_batch && metas.len() == batch_n
+    let size = sc.size
+    let s8 = size / 8
+    let s16 = size / 16
+    let s32 = size / 32
+
+    let p3_len = sc.p3.len()
+    let p4_len = sc.p4.len()
+    let p5_len = sc.p5.len()
+    let n4_len = sc.n4.len()
+    let h4_len = sc.h4.len()
+    let h5_len = sc.h5.len()
+    let cat_len = sc.cat_buf.len()
+    let ta_len = sc.tmp_a.len()
+    let tb_len = sc.tmp_b.len()
+    let sm_len = sc.surv_mask.len()
+    let anc_len = sc.stamp_pos.len()
+    let sim_len = sc.sparse_im.len()
+
+    // 3. model.4 -> p3
+    run_c2f_inplace_vpmadd_batch(mut sc.p3.slice_mut(0, p3_len), batch_n, s8, s8, 64, 2, true, 7,
+        w_f32, w_i16, neg_sw, w_off, s_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len), bs_pool, ts_pool, size, threads)
+
+    // 4. model.5 -> p4, model.6 -> p4
+    conv3x3_s2_direct_4x24_batch_par(sc.p3.view_of(), batch_n, s8, s8, 64, 128, w_f32, w_off[13], b_off[13], mut sc.p4.slice_mut(0, p4_len), threads)
+    run_c2f_inplace_vpmadd_batch(mut sc.p4.slice_mut(0, p4_len), batch_n, s16, s16, 128, 2, true, 14,
+        w_f32, w_i16, neg_sw, w_off, s_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len), bs_pool, ts_pool, size, threads)
+
+    // 5. model.7 -> p5, model.8 -> h5, SPPF model.9 -> p5
+    conv3x3_s2_direct_4x24_batch_par(sc.p4.view_of(), batch_n, s16, s16, 128, 256, w_f32, w_off[20], b_off[20], mut sc.p5.slice_mut(0, p5_len), threads)
+    run_c2f_vpmadd_batch(sc.p5.view_of(), batch_n, s32, s32, 256, 256, 1, true, 21,
+        w_f32, w_i16, neg_sw, w_off, s_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len), mut sc.h5.slice_mut(0, h5_len), bs_pool, ts_pool, size, threads)
+    run_sppf_vpmadd_batch(sc.h5.view_of(), batch_n, s32, s32, w_f32, w_i16, neg_sw, w_off, s_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_a.slice_mut(0, ta_len), mut sc.p5.slice_mut(0, p5_len), ts_pool, size, threads)
+
+    // 6. Neck top-down: Upsample(p5) + p4 + model.12.cv1 -> tail -> n4
+    conv1x1_upsample2x_concat_vpmadd_par(sc.p5.view_of(), sc.p4.view_of(), batch_n * s32, s32, 256, 128, 128,
+        w_i16, w_off[27], neg_sw, s_off[27], w_f32, b_off[27], mut sc.cat_buf.slice_mut(0, cat_len), 192, ts_pool, size, threads)
+    run_c2f_tail_vpmadd_batch(batch_n, s16, s16, 128, 1, false, 27, w_f32, w_i16, neg_sw, w_off, s_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len), mut sc.n4.slice_mut(0, n4_len), bs_pool, ts_pool, size, threads)
+
+    // 7. Upsample(n4) + p3 + model.15.cv1 -> tail -> p3 (Head P3)
+    conv1x1_upsample2x_concat_vpmadd_par(sc.n4.view_of(), sc.p3.view_of(), batch_n * s16, s16, 128, 64, 64,
+        w_i16, w_off[31], neg_sw, s_off[31], w_f32, b_off[31], mut sc.cat_buf.slice_mut(0, cat_len), 96, ts_pool, size, threads)
+    run_c2f_tail_vpmadd_batch(batch_n, s8, s8, 64, 1, false, 31, w_f32, w_i16, neg_sw, w_off, s_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len), mut sc.p3.slice_mut(0, p3_len), bs_pool, ts_pool, size, threads)
+
+    // 8. Neck bottom-up: direct s=2 model.16 -> tmp_a, concat2 + model.18.cv1 -> tail -> h4
+    conv3x3_s2_direct_4x24_batch_par(sc.p3.view_of(), batch_n, s8, s8, 64, 64, w_f32, w_off[35], b_off[35], mut sc.tmp_a.slice_mut(0, ta_len), threads)
+    conv1x1_concat2_vpmadd_par(sc.tmp_a.view_of(), sc.n4.view_of(), batch_n * s16 * s16, 64, 128, 128,
+        w_i16, w_off[36], neg_sw, s_off[36], w_f32, b_off[36], mut sc.cat_buf.slice_mut(0, cat_len), 192, 0, ts_pool, size, threads)
+    run_c2f_tail_vpmadd_batch(batch_n, s16, s16, 128, 1, false, 36, w_f32, w_i16, neg_sw, w_off, s_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len), mut sc.h4.slice_mut(0, h4_len), bs_pool, ts_pool, size, threads)
+
+    // 9. direct s=2 model.19 -> tmp_a, concat2 + model.21.cv1 -> tail -> h5
+    conv3x3_s2_direct_4x24_batch_par(sc.h4.view_of(), batch_n, s16, s16, 128, 128, w_f32, w_off[40], b_off[40], mut sc.tmp_a.slice_mut(0, ta_len), threads)
+    conv1x1_concat2_vpmadd_par(sc.tmp_a.view_of(), sc.p5.view_of(), batch_n * s32 * s32, 128, 256, 256,
+        w_i16, w_off[41], neg_sw, s_off[41], w_f32, b_off[41], mut sc.cat_buf.slice_mut(0, cat_len), 384, 0, ts_pool, size, threads)
+    run_c2f_tail_vpmadd_batch(batch_n, s32, s32, 256, 1, false, 41, w_f32, w_i16, neg_sw, w_off, s_off, b_off,
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len), mut sc.h5.slice_mut(0, h5_len), bs_pool, ts_pool, size, threads)
+
+    // 10. Batched Detect head across P3, P4, P5 -> per-frame NMS
+    let all_cands = Vec.with_capacity<Vec<DetBox>>(batch_n)
+    for _ in 0u64..batch_n { all_cands.push(Vec.new<DetBox>()) }
+
+    detect_head_scale_vpmadd_batch(sc.p3.view_of(), batch_n, s8, s8, 64, 8.0, 45, metas, 0.28f32,
+        w_f32, w_i16, neg_sw, w_off, s_off, b_off, mut sc.tmp_a.slice_mut(0, ta_len), mut sc.tmp_b.slice_mut(0, tb_len),
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.surv_mask.slice_mut(0, sm_len),
+        mut sc.stamp_pos.slice_mut(0, anc_len),
+        mut sc.surv_y.slice_mut(0, anc_len), mut sc.surv_x.slice_mut(0, anc_len),
+        mut sc.uniq_y.slice_mut(0, anc_len), mut sc.uniq_x.slice_mut(0, anc_len),
+        mut sc.sparse_im.slice_mut(0, sim_len), mut all_cands, bs_pool, ts_pool, size, threads)
+    detect_head_scale_vpmadd_batch(sc.h4.view_of(), batch_n, s16, s16, 128, 16.0, 51, metas, 0.28f32,
+        w_f32, w_i16, neg_sw, w_off, s_off, b_off, mut sc.tmp_a.slice_mut(0, ta_len), mut sc.tmp_b.slice_mut(0, tb_len),
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.surv_mask.slice_mut(0, sm_len),
+        mut sc.stamp_pos.slice_mut(0, anc_len),
+        mut sc.surv_y.slice_mut(0, anc_len), mut sc.surv_x.slice_mut(0, anc_len),
+        mut sc.uniq_y.slice_mut(0, anc_len), mut sc.uniq_x.slice_mut(0, anc_len),
+        mut sc.sparse_im.slice_mut(0, sim_len), mut all_cands, bs_pool, ts_pool, size, threads)
+    detect_head_scale_vpmadd_batch(sc.h5.view_of(), batch_n, s32, s32, 256, 32.0, 57, metas, 0.28f32,
+        w_f32, w_i16, neg_sw, w_off, s_off, b_off, mut sc.tmp_a.slice_mut(0, ta_len), mut sc.tmp_b.slice_mut(0, tb_len),
+        mut sc.cat_buf.slice_mut(0, cat_len), mut sc.surv_mask.slice_mut(0, sm_len),
+        mut sc.stamp_pos.slice_mut(0, anc_len),
+        mut sc.surv_y.slice_mut(0, anc_len), mut sc.surv_x.slice_mut(0, anc_len),
+        mut sc.uniq_y.slice_mut(0, anc_len), mut sc.uniq_x.slice_mut(0, anc_len),
+        mut sc.sparse_im.slice_mut(0, sim_len), mut all_cands, bs_pool, ts_pool, size, threads)
+
+    let results = Vec.with_capacity<Vec<DetBox>>(batch_n)
+    for cands in move all_cands {
+        results.push(nms_det_boxes(move cands, 0.45))
+    }
+    results
+}
+
+/// Fuses Gray8 letterbox stem (`m0+m1 -> p2`) + rolling row-band (`m2+m3 -> p3[b]`).
+/// When `batch_n >= 2 && threads >= 2` with uniform geometry, runs 1 whole frame per
+/// thread in a single parallel wave (1 barrier instead of `2*B`, zero redundant `m2_m3`
+/// chunk priming rows, 100% L2-hot 176 KB stem/m2/m3 weights!).
+pub fn fill_batch_p3_from_frames(
+    items: [MuxItem<Gray8>],
+    size: u64,
+    gray_lut: [f32; 256],
+    w_f32: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    mut sc: YoloBatchScratch,
+    bs_pool: std.sync.Channel<BatchThreadScratch>,
+    ts_pool: std.sync.Channel<TurboThreadScratch>,
+    threads: u32,
+    mut cached_w: u64,
+    mut cached_h: u64,
+    mut cached_meta: BatchFrameMeta,
+    mut x_lut: Vec<u64>,
+    mut y_lut: Vec<u64>,
+) -> Vec<BatchFrameMeta> needs { std.tasks.Tasks } {
+    let s4 = size / 4
+    let s8 = size / 8
+    let p2_len = sc.p2.len()
+    let p3_frame = s8 * s8 * 64
+    let bn = items.len()
+    let metas = Vec.with_capacity<BatchFrameMeta>(bn)
+
+    let uniform = bn >= 2
+    if uniform {
+        let fw0 = items[0].frame.width
+        let fh0 = items[0].frame.height
+        for b in 1u64..bn {
+            if items[b].frame.width != fw0 || items[b].frame.height != fh0 {
+                uniform = false
+                break
+            }
+        }
+    }
+
+    if uniform && threads >= 2 {
+        let fw = items[0].frame.width
+        let fh = items[0].frame.height
+        if fw != cached_w || fh != cached_h {
+            cached_meta = compute_letterbox_meta(fw, fh, size)
+            x_lut = build_resize_lut(fw, cached_meta.new_w)
+            y_lut = build_resize_lut(fh, cached_meta.new_h)
+            cached_w = fw
+            cached_h = fh
+        }
+        for _ in 0u64..bn { metas.push(cached_meta) }
+        let xl = x_lut.view_of()
+        let yl = y_lut.view_of()
+        let nw = cached_meta.new_w
+        let nh = cached_meta.new_h
+        let px = cached_meta.pad_x
+        let py = cached_meta.pad_y
+        std.tasks.par_for_chunks_mut(mut sc.p3.slice_mut(0, bn * p3_frame), p3_frame, |b_idx, mut p3_chunk| {
+            let bs = take_batch_scratch(bs_pool, size)
+            let p2_sz = bs.p2.len()
+            fused_stem_m0_m1_turbo_gray8(
+                items[b_idx].frame.data.view_of(), items[b_idx].frame.stride, size,
+                nw, nh, px, py, xl, yl, gray_lut,
+                w_f32, w_off, b_off, mut bs.p2.slice_mut(0, p2_sz),
+                ts_pool, 1,
+            )
+            fused_m2_m3_turbo(
+                bs.p2.view_of(), s4, w_f32, w_off, b_off,
+                mut p3_chunk, ts_pool, size, 1,
+            )
+            return_batch_scratch(bs_pool, move bs)
+        })
+        return metas
+    }
+
+    for b in 0u64..bn {
+        let fw = items[b].frame.width
+        let fh = items[b].frame.height
+        if fw != cached_w || fh != cached_h {
+            cached_meta = compute_letterbox_meta(fw, fh, size)
+            x_lut = build_resize_lut(fw, cached_meta.new_w)
+            y_lut = build_resize_lut(fh, cached_meta.new_h)
+            cached_w = fw
+            cached_h = fh
+        }
+        metas.push(cached_meta)
+        fused_stem_m0_m1_turbo_gray8(
+            items[b].frame.data.view_of(), items[b].frame.stride, size,
+            cached_meta.new_w, cached_meta.new_h, cached_meta.pad_x, cached_meta.pad_y,
+            x_lut.view_of(), y_lut.view_of(), gray_lut,
+            w_f32, w_off, b_off, mut sc.p2.slice_mut(0, p2_len),
+            ts_pool, threads,
+        )
+        fused_m2_m3_turbo(
+            sc.p2.view_of(), s4, w_f32, w_off, b_off,
+            mut sc.p3.slice_mut(b * p3_frame, (b + 1) * p3_frame),
+            ts_pool, size, threads,
+        )
+    }
+    metas
+}
+
+priv fn format_batch_det_log_line(
+    stream_id: u32,
+    seq: u64,
+    pts_us: i64,
+    src_w: u64,
+    src_h: u64,
+    inf_us: u64,
+    dets: [DetBox],
+) -> str {
+    let out = "{\"stream_id\":${stream_id},\"seq\":${seq},\"pts_us\":${pts_us},\"w\":${src_w},\"h\":${src_h},\"infer_us\":${inf_us},\"dets\":["
+    for i in 0u64..dets.len() {
+        let d = dets[i]
+        let sep = if i == 0 { "" } else { "," }
+        out = "${out}${sep}{\"cls\":${d.cls},\"score_milli\":${d.score_milli},\"x1\":${d.x1},\"y1\":${d.y1},\"x2\":${d.x2},\"y2\":${d.y2}}"
+    }
+    "${out}]}\n"
+}
+
+/// Runs one `VNY80004` (FP32) batched inference worker consuming `FrameBatch<Gray8>`
+/// from `batch_ready` and recycling frame buffers to `in_free`.
+priv fn run_batch_turbo_worker(
+    w24: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    size: u64,
+    max_batch: u64,
+    threads: u32,
+    metrics_enabled: bool,
+    log_enabled: bool,
+    batch_ready: std.sync.Channel<FrameBatch<Gray8>>,
+    in_free: std.sync.Channel<Video<Gray8>>,
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let sc = YoloBatchScratch.new(size, max_batch)
+    let raw_cap = if threads <= 1 { 1u64 } else if threads >= 4 { threads.to_u64() * 2 } else { threads.to_u64() }
+    let pool_cap = if raw_cap > 8 { 8u64 } else { raw_cap }
+    let bs_cap = if threads <= 1 { 1u64 } else if threads.to_u64() > 8 { 8u64 } else { threads.to_u64() }
+    let ts_pool = std.sync.Channel.new<TurboThreadScratch>(pool_cap)
+    defer std.sync.Channel.release(move ts_pool)
+    let bs_pool = std.sync.Channel.new<BatchThreadScratch>(bs_cap)
+    defer std.sync.Channel.release(move bs_pool)
+    for _ in 0u64..pool_cap {
+        let _ = ts_pool.try_send(TurboThreadScratch.new(size))
+    }
+    for _ in 0u64..bs_cap {
+        let _ = bs_pool.try_send(BatchThreadScratch.new(size))
+    }
+
+    let tables = NormTables.imagenet()
+    let cached_w = 0u64
+    let cached_h = 0u64
+    let cached_meta = BatchFrameMeta { src_w: 0, src_h: 0, new_w: 0, new_h: 0, pad_x: 0, pad_y: 0, scale: 1.0 }
+    let x_lut: Vec<u64> = []
+    let y_lut: Vec<u64> = []
+
+    let metrics = StageMetrics.new(metrics_enabled, 4096)
+    let log_rows: Vec<InferLogRow> = []
+    let frames = 0u64
+    let last_class = 0u64
+    let last_score_milli = 0i64
+    let infer_ns_total = 0u64
+
+    loop {
+        let batch = match move (try batch_ready.recv()) {
+            .Ok(b) => b,
+            .Err(_) => break,
+        }
+        let bn = batch.len()
+        if bn == 0 { continue }
+
+        let sids = Vec.with_capacity<u32>(bn)
+        let seqs = Vec.with_capacity<u64>(bn)
+        let ptss = Vec.with_capacity<i64>(bn)
+        for item in batch.items.view_of() {
+            sids.push(item.stream_id)
+            seqs.push(item.seq)
+            ptss.push(item.frame.pts_us)
+        }
+
+        let t0 = std.sys.Clock.now()
+        let metas = fill_batch_p3_from_frames(
+            batch.items.view_of(), size, tables.gray, w24, w_off, b_off,
+            mut sc, bs_pool, ts_pool, threads,
+            mut cached_w, mut cached_h, mut cached_meta, mut x_lut, mut y_lut,
+        )
+        // Frame pixel buffers are no longer needed once `p3` is populated — recycle immediately!
+        FrameBatch.recycle(in_free, move batch)
+
+        let dets_all = yolov8_turbo_forward_detect_batch_from_p3(
+            w24, w_off, b_off, bn, metas.view_of(), mut sc, bs_pool, ts_pool, threads,
+        )
+        let t1 = std.sys.Clock.now()
+        let elapsed = t1 - t0
+        let per_frame_us = (elapsed / bn) / 1000
+        infer_ns_total += elapsed
+        if metrics_enabled {
+            metrics.record(elapsed)
+        }
+        for i in 0u64..bn {
+            if dets_all[i].len() > 0 {
+                last_class = dets_all[i][0].cls
+                last_score_milli = dets_all[i][0].score_milli
+            }
+            if log_enabled {
+                log_rows.push(InferLogRow {
+                    pts_us: ptss[i],
+                    line: format_batch_det_log_line(sids[i], seqs[i], ptss[i], metas[i].src_w, metas[i].src_h, per_frame_us, dets_all[i].view_of()),
+                })
+            }
+        }
+        frames += bn
+    }
+    (InferStats { frames, last_class, last_score_milli, preprocess_ns_total: 0, infer_ns_total }, metrics, log_rows)
+}
+
+priv fn run_batch_turbo_workers(
+    w24: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    size: u64,
+    max_batch: u64,
+    workers: u32,
+    threads: u32,
+    metrics_enabled: bool,
+    log_enabled: bool,
+    batch_ready: std.sync.Channel<FrameBatch<Gray8>>,
+    in_free: std.sync.Channel<Video<Gray8>>,
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Clock, std.tasks.Tasks } {
+    if workers <= 1 {
+        return run_batch_turbo_worker(w24, w_off, b_off, size, max_batch, threads, metrics_enabled, log_enabled, batch_ready, in_free)
+    }
+    scope {
+        let task = fork { run_batch_turbo_worker(w24, w_off, b_off, size, max_batch, threads, metrics_enabled, log_enabled, batch_ready, in_free) }
+        let rest = run_batch_turbo_workers(w24, w_off, b_off, size, max_batch, workers - 1, threads, metrics_enabled, log_enabled, batch_ready, in_free)
+        let first = std.tasks.Task.join_ok(move task)
+        merge_infer_results(move first, move rest)
+    }
+}
+
+/// Runs one `VNY80005` (`vpmaddwd`) batched inference worker.
+priv fn run_batch_vpmadd_worker(
+    w_f32: [f32],
+    w_i16: [i16],
+    neg_sw: [f32],
+    w_off: [u64; 63],
+    s_off: [u64; 63],
+    b_off: [u64; 63],
+    size: u64,
+    max_batch: u64,
+    threads: u32,
+    metrics_enabled: bool,
+    log_enabled: bool,
+    batch_ready: std.sync.Channel<FrameBatch<Gray8>>,
+    in_free: std.sync.Channel<Video<Gray8>>,
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let sc = YoloBatchScratch.new(size, max_batch)
+    let raw_cap = if threads <= 1 { 1u64 } else if threads >= 4 { threads.to_u64() * 2 } else { threads.to_u64() }
+    let pool_cap = if raw_cap > 8 { 8u64 } else { raw_cap }
+    let bs_cap = if threads <= 1 { 1u64 } else if threads.to_u64() > 8 { 8u64 } else { threads.to_u64() }
+    let ts_pool = std.sync.Channel.new<TurboThreadScratch>(pool_cap)
+    defer std.sync.Channel.release(move ts_pool)
+    let bs_pool = std.sync.Channel.new<BatchThreadScratch>(bs_cap)
+    defer std.sync.Channel.release(move bs_pool)
+    for _ in 0u64..pool_cap {
+        let _ = ts_pool.try_send(TurboThreadScratch.new(size))
+    }
+    for _ in 0u64..bs_cap {
+        let _ = bs_pool.try_send(BatchThreadScratch.new(size))
+    }
+
+    let tables = NormTables.imagenet()
+    let cached_w = 0u64
+    let cached_h = 0u64
+    let cached_meta = BatchFrameMeta { src_w: 0, src_h: 0, new_w: 0, new_h: 0, pad_x: 0, pad_y: 0, scale: 1.0 }
+    let x_lut: Vec<u64> = []
+    let y_lut: Vec<u64> = []
+
+    let metrics = StageMetrics.new(metrics_enabled, 4096)
+    let log_rows: Vec<InferLogRow> = []
+    let frames = 0u64
+    let last_class = 0u64
+    let last_score_milli = 0i64
+    let infer_ns_total = 0u64
+
+    loop {
+        let batch = match move (try batch_ready.recv()) {
+            .Ok(b) => b,
+            .Err(_) => break,
+        }
+        let bn = batch.len()
+        if bn == 0 { continue }
+
+        let sids = Vec.with_capacity<u32>(bn)
+        let seqs = Vec.with_capacity<u64>(bn)
+        let ptss = Vec.with_capacity<i64>(bn)
+        for item in batch.items.view_of() {
+            sids.push(item.stream_id)
+            seqs.push(item.seq)
+            ptss.push(item.frame.pts_us)
+        }
+
+        let t0 = std.sys.Clock.now()
+        let metas = fill_batch_p3_from_frames(
+            batch.items.view_of(), size, tables.gray, w_f32, w_off, b_off,
+            mut sc, bs_pool, ts_pool, threads,
+            mut cached_w, mut cached_h, mut cached_meta, mut x_lut, mut y_lut,
+        )
+        FrameBatch.recycle(in_free, move batch)
+
+        let dets_all = yolov8_vpmadd_forward_detect_batch_from_p3(
+            w_f32, w_i16, neg_sw, w_off, s_off, b_off,
+            bn, metas.view_of(), mut sc, bs_pool, ts_pool, threads,
+        )
+        let t1 = std.sys.Clock.now()
+        let elapsed = t1 - t0
+        let per_frame_us = (elapsed / bn) / 1000
+        infer_ns_total += elapsed
+        if metrics_enabled {
+            metrics.record(elapsed)
+        }
+        for i in 0u64..bn {
+            if dets_all[i].len() > 0 {
+                last_class = dets_all[i][0].cls
+                last_score_milli = dets_all[i][0].score_milli
+            }
+            if log_enabled {
+                log_rows.push(InferLogRow {
+                    pts_us: ptss[i],
+                    line: format_batch_det_log_line(sids[i], seqs[i], ptss[i], metas[i].src_w, metas[i].src_h, per_frame_us, dets_all[i].view_of()),
+                })
+            }
+        }
+        frames += bn
+    }
+    (InferStats { frames, last_class, last_score_milli, preprocess_ns_total: 0, infer_ns_total }, metrics, log_rows)
+}
+
+priv fn run_batch_vpmadd_workers(
+    w_f32: [f32],
+    w_i16: [i16],
+    neg_sw: [f32],
+    w_off: [u64; 63],
+    s_off: [u64; 63],
+    b_off: [u64; 63],
+    size: u64,
+    max_batch: u64,
+    workers: u32,
+    threads: u32,
+    metrics_enabled: bool,
+    log_enabled: bool,
+    batch_ready: std.sync.Channel<FrameBatch<Gray8>>,
+    in_free: std.sync.Channel<Video<Gray8>>,
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Clock, std.tasks.Tasks } {
+    if workers <= 1 {
+        return run_batch_vpmadd_worker(w_f32, w_i16, neg_sw, w_off, s_off, b_off, size, max_batch, threads, metrics_enabled, log_enabled, batch_ready, in_free)
+    }
+    scope {
+        let task = fork { run_batch_vpmadd_worker(w_f32, w_i16, neg_sw, w_off, s_off, b_off, size, max_batch, threads, metrics_enabled, log_enabled, batch_ready, in_free) }
+        let rest = run_batch_vpmadd_workers(w_f32, w_i16, neg_sw, w_off, s_off, b_off, size, max_batch, workers - 1, threads, metrics_enabled, log_enabled, batch_ready, in_free)
+        let first = std.tasks.Task.join_ok(move task)
+        merge_infer_results(move first, move rest)
+    }
+}
+
+/// Top-level pure-Blood batched YOLOv8n pool supporting both `VNY80004` (FP32)
+/// and `VNY80005` (`vpmaddwd`) `.veinsy` weight files over a `StreamMux` channel.
+pub fn run_aot_yolo_batch_pool(
+    weights_path: str,
+    infer_log_path: str,
+    size: u64,
+    max_batch: u64,
+    workers: u32,
+    threads: u32,
+    metrics_enabled: bool,
+    batch_ready: std.sync.Channel<FrameBatch<Gray8>>,
+    in_free: std.sync.Channel<Video<Gray8>>,
+) -> (InferStats, StageMetrics) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    defer std.sync.Channel.close(batch_ready)
+    let raw = try {
+        std.sys.Fs.read(weights_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("aot-yolo-batch: failed to read weight file")
+            fail StreamError {}
+        }
+    }
+    let log_enabled = !infer_log_path.is_empty()
+    let eff_threads = if threads == 0 { 1u32 } else { threads }
+    let eff_workers = if workers == 0 { 1u32 } else { workers }
+    if raw.len() >= 8 && raw[7] == 52u8 {
+        let weights = YoloTurboWeights.from_bytes(raw.view_of())?
+        let (stats, metrics, rows) = run_batch_turbo_workers(
+            weights.data.view_of(), weights.w_off, weights.b_off,
+            size, max_batch, eff_workers, eff_threads, metrics_enabled, log_enabled, batch_ready, in_free,
+        )
+        write_infer_log(infer_log_path, move rows)?
+        return (stats, metrics)
+    }
+    if raw.len() >= 8 && raw[7] == 53u8 {
+        let weights = YoloVpmaddWeights.from_bytes(raw.view_of())?
+        let (stats, metrics, rows) = run_batch_vpmadd_workers(
+            weights.data_f32.view_of(), weights.data_i16.view_of(), weights.neg_scales.view_of(),
+            weights.w_off, weights.s_off, weights.b_off,
+            size, max_batch, eff_workers, eff_threads, metrics_enabled, log_enabled, batch_ready, in_free,
+        )
+        write_infer_log(infer_log_path, move rows)?
+        return (stats, metrics)
+    }
+    std.sys.Stdio.eprintln("aot-yolo-batch: expected VNY80004 (turbo) or VNY80005 (vpmadd) .veinsy model")
+    fail StreamError {}
+}
+
+// ============================================================================
+// Unit Tests: Exact B=4 Batched vs B=1 Unbatched Parity (V4 FP32 & V5 vpmadd)
+// ============================================================================
+
+priv fn make_synthetic_frame(seed: u64, w: u64, h: u64) -> Video<Gray8> {
+    let data = Vec.with_capacity_u8(w * h)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let v = ((x * 13 + y * 29 + seed * 53) % 251).to_u8()
+            data.push_byte(v)
+        }
+    }
+    Video<Gray8> { fmt: Gray8 {}, width: w, height: h, stride: w, pts_us: (seed * 33333).to_i64(), data }
+}
+
+test "aot_yolo_batch V4 FP32 B=4 matches B=1 bit-for-bit across real weights" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let raw = try { std.sys.Fs.read(".deps/models/yolov8n_turbo.veinsy")? } catch {
+            std.sys.IoError { .. } => return
+        }
+        let weights = YoloTurboWeights.from_bytes(raw.view_of())?
+        let w24 = weights.data.view_of()
+        let size = 320u64
+        let tables = NormTables.imagenet()
+
+        let ts_pool = std.sync.Channel.new<TurboThreadScratch>(4)
+        defer std.sync.Channel.release(move ts_pool)
+        let bs_pool = std.sync.Channel.new<BatchThreadScratch>(4)
+        defer std.sync.Channel.release(move bs_pool)
+        for _ in 0u64..4 {
+            let _ = ts_pool.try_send(TurboThreadScratch.new(size))
+            let _ = bs_pool.try_send(BatchThreadScratch.new(size))
+        }
+
+        // Build 4 distinct synthetic frames.
+        let items = Vec.with_capacity<MuxItem<Gray8>>(4)
+        for b in 0u64..4 {
+            items.push(MuxItem<Gray8> {
+                stream_id: b.to_u32(),
+                seq: 1,
+                frame: make_synthetic_frame(b + 1, 160, 120),
+            })
+        }
+
+        // Reference: B=1 unbatched `YoloTurboScratch` forward on each frame.
+        let ref_sc = YoloTurboScratch.new(size)
+        let ref_p3_all = alloc_zeros_f32(4 * (size / 8) * (size / 8) * 64)
+        let ref_dets = Vec.with_capacity<Vec<DetBox>>(4)
+        let meta = compute_letterbox_meta(160, 120, size)
+        let xl = build_resize_lut(160, meta.new_w)
+        let yl = build_resize_lut(120, meta.new_h)
+        let p3_frame = (size / 8) * (size / 8) * 64
+        for b in 0u64..4 {
+            let p2_len = ref_sc.p2.len()
+            fused_stem_m0_m1_turbo_gray8(
+                items[b].frame.data.view_of(), items[b].frame.stride, size,
+                meta.new_w, meta.new_h, meta.pad_x, meta.pad_y,
+                xl.view_of(), yl.view_of(), tables.gray,
+                w24, weights.w_off, weights.b_off, mut ref_sc.p2.slice_mut(0, p2_len),
+                ts_pool, 1,
+            )
+            let dets = yolov8_turbo_forward_detect_from_p2(
+                w24, weights.w_off, weights.b_off, mut ref_sc, ts_pool,
+                meta.src_w, meta.src_h, meta.scale, meta.pad_x, meta.pad_y, 1,
+            )
+            for i in 0u64..p3_frame {
+                ref_p3_all[b * p3_frame + i] = ref_sc.p3[i]
+            }
+            ref_dets.push(move dets)
+        }
+
+        // Batched B=4 forward with 4 threads!
+        let bsc = YoloBatchScratch.new(size, 4)
+        let cw = 0u64
+        let ch = 0u64
+        let cm = meta
+        let bxl: Vec<u64> = []
+        let byl: Vec<u64> = []
+        let metas = fill_batch_p3_from_frames(
+            items.view_of(), size, tables.gray, w24, weights.w_off, weights.b_off,
+            mut bsc, bs_pool, ts_pool, 4, mut cw, mut ch, mut cm, mut bxl, mut byl,
+        )
+        let batch_dets = yolov8_turbo_forward_detect_batch_from_p3(
+            w24, weights.w_off, weights.b_off, 4, metas.view_of(), mut bsc, bs_pool, ts_pool, 4,
+        )
+
+        // Check bit-exact P3 neck output tensor parity AND exact detection parity!
+        let max_diff = 0.0f32
+        for i in 0u64..(4 * p3_frame) {
+            let d = bsc.p3[i] - ref_p3_all[i]
+            let ad = if d < 0.0f32 { -d } else { d }
+            if ad > max_diff { max_diff = ad }
+        }
+        assert max_diff == 0.0f32
+        assert batch_dets.len() == 4
+        for b in 0u64..4 {
+            assert batch_dets[b].len() == ref_dets[b].len()
+            for j in 0u64..ref_dets[b].len() {
+                assert batch_dets[b][j] == ref_dets[b][j]
+            }
+        }
+
+        // Also verify partial batch (B=3 on max_batch=4 scratch) matches B=1 bit-for-bit!
+        let partial_metas = fill_batch_p3_from_frames(
+            items.view_of()[0..3], size, tables.gray, w24, weights.w_off, weights.b_off,
+            mut bsc, bs_pool, ts_pool, 4, mut cw, mut ch, mut cm, mut bxl, mut byl,
+        )
+        let partial_dets = yolov8_turbo_forward_detect_batch_from_p3(
+            w24, weights.w_off, weights.b_off, 3, partial_metas.view_of(), mut bsc, bs_pool, ts_pool, 4,
+        )
+        let partial_diff = 0.0f32
+        for i in 0u64..(3 * p3_frame) {
+            let d = bsc.p3[i] - ref_p3_all[i]
+            let ad = if d < 0.0f32 { -d } else { d }
+            if ad > partial_diff { partial_diff = ad }
+        }
+        assert partial_diff == 0.0f32
+        assert partial_dets.len() == 3
+        for b in 0u64..3 {
+            assert partial_dets[b].len() == ref_dets[b].len()
+            for j in 0u64..ref_dets[b].len() {
+                assert partial_dets[b][j] == ref_dets[b][j]
+            }
+        }
+    }
+}
+
+test "aot_yolo_batch V5 vpmaddwd B=4 matches B=1 bit-for-bit across real weights" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let raw = try { std.sys.Fs.read(".deps/models/yolov8n_vpmadd.veinsy")? } catch {
+            std.sys.IoError { .. } => return
+        }
+        let weights = YoloVpmaddWeights.from_bytes(raw.view_of())?
+        let wf = weights.data_f32.view_of()
+        let wi = weights.data_i16.view_of()
+        let ns = weights.neg_scales.view_of()
+        let size = 320u64
+        let tables = NormTables.imagenet()
+
+        let ts_pool = std.sync.Channel.new<TurboThreadScratch>(4)
+        defer std.sync.Channel.release(move ts_pool)
+        let bs_pool = std.sync.Channel.new<BatchThreadScratch>(4)
+        defer std.sync.Channel.release(move bs_pool)
+        for _ in 0u64..4 {
+            let _ = ts_pool.try_send(TurboThreadScratch.new(size))
+            let _ = bs_pool.try_send(BatchThreadScratch.new(size))
+        }
+
+        let items = Vec.with_capacity<MuxItem<Gray8>>(4)
+        for b in 0u64..4 {
+            items.push(MuxItem<Gray8> {
+                stream_id: b.to_u32(),
+                seq: 1,
+                frame: make_synthetic_frame(b + 11, 160, 120),
+            })
+        }
+
+        let ref_sc = YoloTurboScratch.new(size)
+        let ref_p3_all = alloc_zeros_f32(4 * (size / 8) * (size / 8) * 64)
+        let ref_dets = Vec.with_capacity<Vec<DetBox>>(4)
+        let meta = compute_letterbox_meta(160, 120, size)
+        let xl = build_resize_lut(160, meta.new_w)
+        let yl = build_resize_lut(120, meta.new_h)
+        let p3_frame = (size / 8) * (size / 8) * 64
+        for b in 0u64..4 {
+            let p2_len = ref_sc.p2.len()
+            fused_stem_m0_m1_turbo_gray8(
+                items[b].frame.data.view_of(), items[b].frame.stride, size,
+                meta.new_w, meta.new_h, meta.pad_x, meta.pad_y,
+                xl.view_of(), yl.view_of(), tables.gray,
+                wf, weights.w_off, weights.b_off, mut ref_sc.p2.slice_mut(0, p2_len),
+                ts_pool, 1,
+            )
+            let dets = yolov8_vpmadd_forward_detect_from_p2(
+                wf, wi, ns, weights.w_off, weights.s_off, weights.b_off,
+                mut ref_sc, ts_pool, meta.src_w, meta.src_h, meta.scale, meta.pad_x, meta.pad_y, 1,
+            )
+            for i in 0u64..p3_frame {
+                ref_p3_all[b * p3_frame + i] = ref_sc.p3[i]
+            }
+            ref_dets.push(move dets)
+        }
+
+        let bsc = YoloBatchScratch.new(size, 4)
+        let cw = 0u64
+        let ch = 0u64
+        let cm = meta
+        let bxl: Vec<u64> = []
+        let byl: Vec<u64> = []
+        let metas = fill_batch_p3_from_frames(
+            items.view_of(), size, tables.gray, wf, weights.w_off, weights.b_off,
+            mut bsc, bs_pool, ts_pool, 4, mut cw, mut ch, mut cm, mut bxl, mut byl,
+        )
+        let batch_dets = yolov8_vpmadd_forward_detect_batch_from_p3(
+            wf, wi, ns, weights.w_off, weights.s_off, weights.b_off,
+            4, metas.view_of(), mut bsc, bs_pool, ts_pool, 4,
+        )
+
+        let max_diff = 0.0f32
+        for i in 0u64..(4 * p3_frame) {
+            let d = bsc.p3[i] - ref_p3_all[i]
+            let ad = if d < 0.0f32 { -d } else { d }
+            if ad > max_diff { max_diff = ad }
+        }
+        assert max_diff == 0.0f32
+        assert batch_dets.len() == 4
+        for b in 0u64..4 {
+            assert batch_dets[b].len() == ref_dets[b].len()
+            for j in 0u64..ref_dets[b].len() {
+                assert batch_dets[b][j] == ref_dets[b][j]
+            }
+        }
+    }
+}

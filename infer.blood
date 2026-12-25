@@ -164,6 +164,24 @@ pub struct InferLogRow {
     pub line: str
 }
 
+/// Ordered inference job passed from the consumer stage to parallel detector workers
+/// when `--track` or `--osd` is active.
+pub struct InferJob {
+    pub seq: u64
+    pub frame: Video<Gray8>
+}
+
+/// Ordered frame + detection payload passed from detector workers (or directly from
+/// the consumer on skipped `--infer-interval` frames) into the `Track + OSD + Sink` stage.
+pub struct DetResult {
+    pub seq: u64
+    pub frame: Video<Gray8>
+    pub has_dets: bool
+    pub dets: Vec<DetBox>
+    pub pre_ns: u64
+    pub inf_ns: u64
+}
+
 /// Resizes a `Video<Gray8>` frame into an aspect-preserving letterboxed NCHW
 /// `[1, channels, dst_h, dst_w]` `[0.0, 1.0]` tensor (gray 114/255 padding)
 /// using precomputed resize LUTs (zero integer divisions in inner loop) and
@@ -622,6 +640,158 @@ pub fn run_onnx_pool(
     let (stats, metrics, rows) = run_onnx_workers(ctx, workers, metrics_enabled, log_enabled, ready, free)?
     write_infer_log(infer_log_path, move rows)?
     (stats, metrics)
+}
+
+priv fn run_onnx_det_worker(
+    ctx: std.ffi.MutPtr<u8>,
+    det_ready: std.sync.Channel<InferJob>,
+    post_ready: std.sync.Channel<DetResult>,
+) needs { OnnxInfer, std.sys.Clock } fails { StreamError } {
+    let channels = OnnxInfer.channels(ctx)
+    let dst_h = OnnxInfer.height(ctx)
+    let dst_w = OnnxInfer.width(ctx)
+    let out_len = OnnxInfer.out_len(ctx)
+    let is_yolo = (out_len % 84 == 0) && (out_len >= 84 * 1000)
+    let anchors = if is_yolo { out_len / 84 } else { 0u64 }
+    let in_len = channels * dst_h * dst_w
+    let input_buf = Vec.with_capacity<f32>(in_len)
+    for _ in 0u64..in_len { input_buf.push(0.0f32) }
+    let output_buf = Vec.with_capacity<f32>(out_len)
+    for _ in 0u64..out_len { output_buf.push(0.0f32) }
+
+    let tables = NormTables.imagenet()
+    let cached_w = 0u64
+    let cached_h = 0u64
+    let lb_new_w = 0u64
+    let lb_new_h = 0u64
+    let lb_pad_x = 0u64
+    let lb_pad_y = 0u64
+    let x_lut: Vec<u64> = []
+    let y_lut: Vec<u64> = []
+
+    loop {
+        let job = match move (try det_ready.recv()) {
+            .Ok(j) => j,
+            .Err(_) => break,
+        }
+        let seq = job.seq
+        let frame = job.frame
+        let fw = frame.width
+        let fh = frame.height
+        if fw != cached_w || fh != cached_h {
+            if is_yolo {
+                let sw = fw.to_f64()
+                let sh = fh.to_f64()
+                let sx = dst_w.to_f64() / sw
+                let sy = dst_h.to_f64() / sh
+                let scale = if sx < sy { sx } else { sy }
+                lb_new_w = (sw * scale + 0.5).to_u64()
+                lb_new_h = (sh * scale + 0.5).to_u64()
+                lb_pad_x = (dst_w - lb_new_w) / 2
+                lb_pad_y = (dst_h - lb_new_h) / 2
+                x_lut = build_resize_lut(fw, lb_new_w)
+                y_lut = build_resize_lut(fh, lb_new_h)
+            } else {
+                x_lut = build_resize_lut(fw, dst_w)
+                y_lut = build_resize_lut(fh, dst_h)
+            }
+            cached_w = fw
+            cached_h = fh
+        }
+        let t0 = std.sys.Clock.now()
+        if is_yolo {
+            preprocess_gray8_letterbox_01(
+                frame,
+                channels,
+                dst_w,
+                dst_h,
+                lb_new_w,
+                lb_new_h,
+                lb_pad_x,
+                lb_pad_y,
+                x_lut.view_of(),
+                y_lut.view_of(),
+                tables,
+                mut input_buf.slice_mut(0, in_len),
+            )
+        } else {
+            preprocess_gray8_nchw(
+                frame,
+                channels,
+                dst_w,
+                dst_h,
+                x_lut.view_of(),
+                y_lut.view_of(),
+                tables,
+                mut input_buf.slice_mut(0, in_len),
+            )
+        }
+        let t1 = std.sys.Clock.now()
+        let got = OnnxInfer.run(ctx, input_buf.view_of(), mut output_buf.slice_mut(0, out_len))
+        if got < 0 { fail StreamError {} }
+        let t2 = std.sys.Clock.now()
+        let dets = if is_yolo {
+            decode_yolov8_nms(
+                output_buf.view_of()[0..got.to_u64()],
+                anchors, fw, fh, dst_w, dst_h,
+                0.28f32, 0.45,
+            )
+        } else {
+            Vec.new<DetBox>()
+        }
+        let res = DetResult {
+            seq,
+            frame,
+            has_dets: true,
+            dets,
+            pre_ns: t1 - t0,
+            inf_ns: t2 - t1,
+        }
+        if !(post_ready.send(move res) is .Ok(_)) { break }
+    }
+}
+
+priv fn run_onnx_det_workers(
+    ctx: std.ffi.MutPtr<u8>,
+    workers: u32,
+    det_ready: std.sync.Channel<InferJob>,
+    post_ready: std.sync.Channel<DetResult>,
+) needs { OnnxInfer, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    if workers <= 1 {
+        run_onnx_det_worker(ctx, det_ready, post_ready)?
+        return
+    }
+    scope {
+        let w = fork { run_onnx_det_worker(ctx, det_ready, post_ready)? }
+        let rest_err = try {
+            run_onnx_det_workers(ctx, workers - 1, det_ready, post_ready)?
+            false
+        } catch {
+            StreamError { .. } => true,
+        }
+        let first_res = std.tasks.Task.join(move w)
+        if rest_err { fail StreamError {} }
+        match move first_res {
+            .Ok(_) => {}
+            .Err(err) => fail err,
+        }
+    }
+}
+
+/// Runs `workers` parallel ONNX Runtime detectors forwarding owned frames and
+/// decoded `DetBox`es to `post_ready` for ordered tracking and OSD rendering.
+pub fn run_onnx_det_pool(
+    model_path: str,
+    workers: u32,
+    threads: u32,
+    det_ready: std.sync.Channel<InferJob>,
+    post_ready: std.sync.Channel<DetResult>,
+) needs { OnnxInfer, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    defer std.sync.Channel.close(det_ready)
+    defer std.sync.Channel.close(post_ready)
+    let .Some(ctx) = OnnxInfer.open(model_path, threads) else { fail StreamError {} }
+    defer OnnxInfer.close(ctx)
+    run_onnx_det_workers(ctx, workers, det_ready, post_ready)?
 }
 
 @budget(max_heap_allocs: 0)

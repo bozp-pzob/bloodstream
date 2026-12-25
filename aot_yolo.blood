@@ -2153,6 +2153,172 @@ pub fn run_aot_yolo_pool(
     (stats, metrics)
 }
 
+priv fn run_aot_yolo_det_worker(
+    kind: YoloWeightKind,
+    w_f32: [f32],
+    w_f16: [f16],
+    w_i8: [i8],
+    scales: [f32],
+    biases: [f32],
+    w_off: [u64; 63],
+    s_off: [u64; 63],
+    b_off: [u64; 63],
+    size: u64,
+    threads: u32,
+    det_ready: std.sync.Channel<InferJob>,
+    post_ready: std.sync.Channel<DetResult>,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    let scratch = YoloV8Scratch.new(size)
+    let raw_cap = if threads <= 1 { 1u64 } else if threads >= 4 { threads.to_u64() * 2 } else { threads.to_u64() }
+    let pool_cap = if raw_cap > 8 { 8u64 } else { raw_cap }
+    let ts_pool = std.sync.Channel.new<YoloThreadScratch>(pool_cap)
+    defer std.sync.Channel.release(move ts_pool)
+    for _ in 0u64..pool_cap {
+        let _ = ts_pool.try_send(YoloThreadScratch.new(size))
+    }
+    let tables = NormTables.imagenet()
+    let cached_w = 0u64
+    let cached_h = 0u64
+    let lb_new_w = 0u64
+    let lb_new_h = 0u64
+    let lb_pad_x = 0u64
+    let lb_pad_y = 0u64
+    let lb_scale = 1.0
+    let x_lut: Vec<u64> = []
+    let y_lut: Vec<u64> = []
+
+    loop {
+        let job = match move (try det_ready.recv()) {
+            .Ok(j) => j,
+            .Err(_) => break,
+        }
+        let seq = job.seq
+        let frame = job.frame
+        let fw = frame.width
+        let fh = frame.height
+        if fw != cached_w || fh != cached_h {
+            let sw = fw.to_f64()
+            let sh = fh.to_f64()
+            let s_f = size.to_f64()
+            let sx = s_f / sw
+            let sy = s_f / sh
+            lb_scale = if sx < sy { sx } else { sy }
+            lb_new_w = (sw * lb_scale + 0.5).to_u64()
+            lb_new_h = (sh * lb_scale + 0.5).to_u64()
+            lb_pad_x = (size - lb_new_w) / 2
+            lb_pad_y = (size - lb_new_h) / 2
+            x_lut = build_resize_lut(fw, lb_new_w)
+            y_lut = build_resize_lut(fh, lb_new_h)
+            cached_w = fw
+            cached_h = fh
+        }
+        let t0 = std.sys.Clock.now()
+        preprocess_gray8_letterbox_1ch(
+            frame,
+            size,
+            lb_new_w,
+            lb_new_h,
+            lb_pad_x,
+            lb_pad_y,
+            x_lut.view_of(),
+            y_lut.view_of(),
+            tables,
+            mut scratch.img_gray.slice_mut(0, size * size),
+        )
+        let t1 = std.sys.Clock.now()
+        let dets = yolov8_forward_detect(
+            kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off, mut scratch, ts_pool,
+            fw, fh, lb_scale, lb_pad_x.to_f64(), lb_pad_y.to_f64(), threads,
+        )
+        let t2 = std.sys.Clock.now()
+        let res = DetResult {
+            seq,
+            frame,
+            has_dets: true,
+            dets,
+            pre_ns: t1 - t0,
+            inf_ns: t2 - t1,
+        }
+        if !(post_ready.send(move res) is .Ok(_)) { break }
+    }
+}
+
+priv fn run_aot_yolo_det_workers(
+    kind: YoloWeightKind,
+    w_f32: [f32],
+    w_f16: [f16],
+    w_i8: [i8],
+    scales: [f32],
+    biases: [f32],
+    w_off: [u64; 63],
+    s_off: [u64; 63],
+    b_off: [u64; 63],
+    size: u64,
+    workers: u32,
+    threads: u32,
+    det_ready: std.sync.Channel<InferJob>,
+    post_ready: std.sync.Channel<DetResult>,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    if workers <= 1 {
+        run_aot_yolo_det_worker(kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off, size, threads, det_ready, post_ready)
+        return
+    }
+    scope {
+        let task = fork { run_aot_yolo_det_worker(kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off, size, threads, det_ready, post_ready) }
+        run_aot_yolo_det_workers(kind, w_f32, w_f16, w_i8, scales, biases, w_off, s_off, b_off, size, workers - 1, threads, det_ready, post_ready)
+        std.tasks.Task.join_ok(move task)
+    }
+}
+
+/// Runs pure-Blood AOT stock YOLOv8n (`VNY80001..5`) forwarding frames and
+/// `DetBox`es to `post_ready` for ordered tracking and OSD rendering.
+pub fn run_aot_yolo_det_pool(
+    weights_path: str,
+    size: u64,
+    workers: u32,
+    threads: u32,
+    det_ready: std.sync.Channel<InferJob>,
+    post_ready: std.sync.Channel<DetResult>,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    defer std.sync.Channel.close(det_ready)
+    defer std.sync.Channel.close(post_ready)
+    let raw = try {
+        std.sys.Fs.read(weights_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("aot-yolo: failed to read weight file")
+            fail StreamError {}
+        }
+    }
+    if raw.len() >= 8 && raw[7] == 52u8 {
+        run_aot_yolo_turbo_det_pool_bytes(raw.view_of(), size, workers, threads, det_ready, post_ready)?
+        return
+    }
+    if raw.len() >= 8 && raw[7] == 53u8 {
+        run_aot_yolo_vpmadd_det_pool_bytes(raw.view_of(), size, workers, threads, det_ready, post_ready)?
+        return
+    }
+    let weights = YoloV8Weights.from_bytes(raw.view_of())?
+    let eff_threads = if threads == 0 { 1u32 } else { threads }
+    let biases_view = match weights.kind {
+        .Fp32 => weights.data_f32.view_of(),
+        .W8 => weights.biases.view_of(),
+        .F16 => weights.biases.view_of(),
+    }
+    run_aot_yolo_det_workers(
+        weights.kind,
+        weights.data_f32.view_of(),
+        weights.data_f16.view_of(),
+        weights.data_i8.view_of(),
+        weights.scales.view_of(),
+        biases_view,
+        weights.w_off,
+        weights.s_off,
+        weights.b_off,
+        size, workers, eff_threads, det_ready, post_ready,
+    )
+}
+
 test "aot_yolo silu_f32x8 matches exact x / (1 + exp(-x)) within 1e-5" {
     let xs: [f32; 8] = [-10.0f32, -3.0f32, -1.0f32, -0.25f32, 0.0f32, 0.5f32, 2.5f32, 8.0f32]
     let v = silu_f32x8(std.simd.f32x8.from_array(xs))

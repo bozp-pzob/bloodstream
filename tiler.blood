@@ -1,0 +1,332 @@
+namespace veins
+
+// Pure-Blood AVX2 SIMD Multi-Stream Tiler (`StreamTiler`, `nvmultistreamtiler` equivalent).
+//
+// Composes up to `N` concurrent `Video<Gray8>` streams into a single composite
+// `Video<Gray8>` grid canvas (`1x2`, `2x2`, `3x3`, `4x4`, or auto-grid from `N`)
+// with crisp 2px cell borders, precomputed per-slot LUTs, `u8x32` AVX2 SIMD
+// row resize/blit, and zero steady-state heap allocations.
+// The composite canvas feeds directly into `RtspSink`, `PreviewSink`, `FakeSink`,
+// or PGM/PPM file output via `FrameEdge.dispatch` or `write_image`.
+
+/// Computes a compact `(rows, cols)` tiling grid for `num_streams` inputs.
+pub fn auto_tile_grid(num_streams: u64) -> (u64, u64) {
+    if num_streams <= 1 { return (1, 1) }
+    if num_streams == 2 { return (1, 2) }
+    if num_streams <= 4 { return (2, 2) }
+    if num_streams <= 6 { return (2, 3) }
+    if num_streams <= 9 { return (3, 3) }
+    if num_streams <= 12 { return (3, 4) }
+    if num_streams <= 16 { return (4, 4) }
+    let cols = 5u64
+    while cols * cols < num_streams {
+        cols += 1
+    }
+    let rows = (num_streams + cols - 1) / cols
+    (rows, cols)
+}
+
+/// Parses a `--tile WxH` canvas size specification (e.g. `1280x720`).
+pub fn parse_tile_spec(spec: str) -> (u64, u64) fails { StreamError } {
+    let x = try { spec.find("x")? } catch {
+        NotFound { .. } => fail StreamError {}
+    }
+    let w = std.num.parse_u64(spec[0..x]) ?? 0u64
+    let h = std.num.parse_u64(spec[x + 1..]) ?? 0u64
+    if w < 32 || h < 32 || w > 7680 || h > 4320 {
+        fail StreamError {}
+    }
+    (w, h)
+}
+
+/// AVX2 `u8x32` nearest-neighbor row-LUT resize & blit of a `Gray8` frame into
+/// a cell `(dst_x0, dst_y0, cell_w, cell_h)` of `dst`. Zero heap allocations.
+pub fn blit_cell_gray8_simd(
+    src: [u8],
+    src_stride: u64,
+    src_w: u64,
+    src_h: u64,
+    cell_w: u64,
+    cell_h: u64,
+    x_lut: [u64],
+    y_lut: [u64],
+    mut dst: [u8],
+    dst_stride: u64,
+    dst_x0: u64,
+    dst_y0: u64,
+) {
+    assert x_lut.len() == cell_w && y_lut.len() == cell_h
+    if src_w == cell_w && src_h == cell_h {
+        // Fast 1:1 path: direct AVX2 `u8x32` row copy.
+        for dy in 0u64..cell_h {
+            let s_row = dy * src_stride
+            let d_row = (dst_y0 + dy) * dst_stride + dst_x0
+            let dx = 0u64
+            while cell_w - dx >= 32 {
+                let v = std.simd.u8x32.load_slice(src, s_row + dx)
+                std.simd.u8x32.store_slice(v, mut dst, d_row + dx)
+                dx += 32
+            }
+            while dx < cell_w {
+                dst[d_row + dx] = src[s_row + dx]
+                dx += 1
+            }
+        }
+        return
+    }
+
+    // General LUT resize/blit with 32-byte AVX2 `u8x32` stores.
+    let blk = [0u8; 32]
+    for dy in 0u64..cell_h {
+        let s_row = y_lut[dy] * src_stride
+        let d_row = (dst_y0 + dy) * dst_stride + dst_x0
+        let dx = 0u64
+        while cell_w - dx >= 32 {
+            let l0 = x_lut[dx];      let l1 = x_lut[dx + 1];  let l2 = x_lut[dx + 2];  let l3 = x_lut[dx + 3]
+            let l4 = x_lut[dx + 4];  let l5 = x_lut[dx + 5];  let l6 = x_lut[dx + 6];  let l7 = x_lut[dx + 7]
+            blk[0]  = src[s_row + l0]; blk[1]  = src[s_row + l1]; blk[2]  = src[s_row + l2]; blk[3]  = src[s_row + l3]
+            blk[4]  = src[s_row + l4]; blk[5]  = src[s_row + l5]; blk[6]  = src[s_row + l6]; blk[7]  = src[s_row + l7]
+            let l8  = x_lut[dx + 8];  let l9  = x_lut[dx + 9];  let l10 = x_lut[dx + 10]; let l11 = x_lut[dx + 11]
+            let l12 = x_lut[dx + 12]; let l13 = x_lut[dx + 13]; let l14 = x_lut[dx + 14]; let l15 = x_lut[dx + 15]
+            blk[8]  = src[s_row + l8];  blk[9]  = src[s_row + l9];  blk[10] = src[s_row + l10]; blk[11] = src[s_row + l11]
+            blk[12] = src[s_row + l12]; blk[13] = src[s_row + l13]; blk[14] = src[s_row + l14]; blk[15] = src[s_row + l15]
+            let l16 = x_lut[dx + 16]; let l17 = x_lut[dx + 17]; let l18 = x_lut[dx + 18]; let l19 = x_lut[dx + 19]
+            let l20 = x_lut[dx + 20]; let l21 = x_lut[dx + 21]; let l22 = x_lut[dx + 22]; let l23 = x_lut[dx + 23]
+            blk[16] = src[s_row + l16]; blk[17] = src[s_row + l17]; blk[18] = src[s_row + l18]; blk[19] = src[s_row + l19]
+            blk[20] = src[s_row + l20]; blk[21] = src[s_row + l21]; blk[22] = src[s_row + l22]; blk[23] = src[s_row + l23]
+            let l24 = x_lut[dx + 24]; let l25 = x_lut[dx + 25]; let l26 = x_lut[dx + 26]; let l27 = x_lut[dx + 27]
+            let l28 = x_lut[dx + 28]; let l29 = x_lut[dx + 29]; let l30 = x_lut[dx + 30]; let l31 = x_lut[dx + 31]
+            blk[24] = src[s_row + l24]; blk[25] = src[s_row + l25]; blk[26] = src[s_row + l26]; blk[27] = src[s_row + l27]
+            blk[28] = src[s_row + l28]; blk[29] = src[s_row + l29]; blk[30] = src[s_row + l30]; blk[31] = src[s_row + l31]
+            std.simd.u8x32.store_slice(std.simd.u8x32.from_array(blk), mut dst, d_row + dx)
+            dx += 32
+        }
+        while dx < cell_w {
+            dst[d_row + dx] = src[s_row + x_lut[dx]]
+            dx += 1
+        }
+    }
+}
+
+/// Stateful pure-Blood multi-stream `Gray8` tiler with pre-allocated composite
+/// canvas, 2px borders, and cached per-slot resize LUTs (zero steady-state allocs).
+pub struct StreamTiler {
+    pub rows: u64
+    pub cols: u64
+    pub canvas_w: u64
+    pub canvas_h: u64
+    pub border_px: u64
+    pub border_val: u8
+    pub cell_w: u64
+    pub cell_h: u64
+    pub canvas: Video<Gray8>
+    priv slot_src_w: Vec<u64>
+    priv slot_src_h: Vec<u64>
+    priv slot_x_luts: Vec<Vec<u64>>
+    priv slot_y_luts: Vec<Vec<u64>>
+}
+
+/// Creates a `StreamTiler` with an explicit `(rows, cols)` grid and border style.
+pub fn StreamTiler.with_grid(
+    rows: u64,
+    cols: u64,
+    canvas_w: u64,
+    canvas_h: u64,
+    border_px: u64,
+    border_val: u8,
+) -> StreamTiler {
+    let eff_r = if rows == 0 { 1u64 } else { rows }
+    let eff_c = if cols == 0 { 1u64 } else { cols }
+    let total_bx = (eff_c + 1) * border_px
+    let total_by = (eff_r + 1) * border_px
+    assert canvas_w > total_bx && canvas_h > total_by
+    let cell_w = (canvas_w - total_bx) / eff_c
+    let cell_h = (canvas_h - total_by) / eff_r
+    assert cell_w > 0 && cell_h > 0
+
+    let total_bytes = Gray8.frame_bytes(canvas_w, canvas_h)
+    let buf = Vec.with_capacity_u8(total_bytes)
+    std.Vec.resize_u8(mut buf, total_bytes, 0)
+    // Fill entire canvas with border color using AVX2 `u8x32`, then clear cell interiors to black.
+    fill_bytes(border_val, mut buf.slice_mut(0, total_bytes))
+    for r in 0u64..eff_r {
+        let y0 = border_px + r * (cell_h + border_px)
+        for c in 0u64..eff_c {
+            let x0 = border_px + c * (cell_w + border_px)
+            for dy in 0u64..cell_h {
+                let row_off = (y0 + dy) * canvas_w + x0
+                fill_bytes(0u8, mut buf.slice_mut(row_off, row_off + cell_w))
+            }
+        }
+    }
+
+    let canvas = Video<Gray8> {
+        fmt: Gray8 {},
+        width: canvas_w,
+        height: canvas_h,
+        stride: canvas_w,
+        pts_us: 0,
+        data: buf,
+    }
+    let slots = eff_r * eff_c
+    let slot_src_w = Vec.with_capacity<u64>(slots)
+    let slot_src_h = Vec.with_capacity<u64>(slots)
+    let slot_x_luts = Vec.with_capacity<Vec<u64>>(slots)
+    let slot_y_luts = Vec.with_capacity<Vec<u64>>(slots)
+    for _ in 0u64..slots {
+        slot_src_w.push(0u64)
+        slot_src_h.push(0u64)
+        slot_x_luts.push(Vec.new<u64>())
+        slot_y_luts.push(Vec.new<u64>())
+    }
+    StreamTiler {
+        rows: eff_r,
+        cols: eff_c,
+        canvas_w,
+        canvas_h,
+        border_px,
+        border_val,
+        cell_w,
+        cell_h,
+        canvas,
+        slot_src_w,
+        slot_src_h,
+        slot_x_luts,
+        slot_y_luts,
+    }
+}
+
+/// Creates a `StreamTiler` with auto-grid from `num_streams` and 2px borders.
+pub fn StreamTiler.new(num_streams: u64, canvas_w: u64, canvas_h: u64) -> StreamTiler {
+    let (rows, cols) = auto_tile_grid(num_streams)
+    StreamTiler.with_grid(rows, cols, canvas_w, canvas_h, 2u64, 200u8)
+}
+
+/// Returns the `(x0, y0)` top-left pixel coordinates for `stream_id`'s cell.
+pub fn StreamTiler.cell_origin(tiler: StreamTiler, stream_id: u32) -> (u64, u64) {
+    let slot = stream_id.to_u64()
+    let r = slot / tiler.cols
+    let c = slot % tiler.cols
+    let x0 = tiler.border_px + c * (tiler.cell_w + tiler.border_px)
+    let y0 = tiler.border_px + r * (tiler.cell_h + tiler.border_px)
+    (x0, y0)
+}
+
+/// Pre-builds cached resize LUTs for `stream_id` at `(src_w, src_h)`.
+/// Calling again with the same dimensions is a zero-allocation no-op.
+pub fn StreamTiler.warm_slot(mut tiler: StreamTiler, stream_id: u32, src_w: u64, src_h: u64) {
+    let slot = stream_id.to_u64()
+    if slot >= tiler.rows * tiler.cols { return }
+    if tiler.slot_src_w[slot] == src_w && tiler.slot_src_h[slot] == src_h {
+        return
+    }
+    tiler.slot_x_luts[slot] = build_resize_lut(src_w, tiler.cell_w)
+    tiler.slot_y_luts[slot] = build_resize_lut(src_h, tiler.cell_h)
+    tiler.slot_src_w[slot] = src_w
+    tiler.slot_src_h[slot] = src_h
+}
+
+/// Blits one stream's `Video<Gray8>` frame into its assigned grid cell.
+/// Zero heap allocations once the stream's geometry has been warmed.
+pub fn StreamTiler.blit_stream(mut tiler: StreamTiler, stream_id: u32, frame: Video<Gray8>) {
+    let slot = stream_id.to_u64()
+    if slot >= tiler.rows * tiler.cols { return }
+    tiler.warm_slot(stream_id, frame.width, frame.height)
+    let (x0, y0) = tiler.cell_origin(stream_id)
+    let total = tiler.canvas.data.len()
+    blit_cell_gray8_simd(
+        frame.data.view_of(),
+        frame.stride,
+        frame.width,
+        frame.height,
+        tiler.cell_w,
+        tiler.cell_h,
+        tiler.slot_x_luts[slot].view_of(),
+        tiler.slot_y_luts[slot].view_of(),
+        mut tiler.canvas.data.slice_mut(0, total),
+        tiler.canvas.stride,
+        x0,
+        y0,
+    )
+    tiler.canvas.pts_us = frame.pts_us
+}
+
+/// Composes all frames in `batch` into their respective cells on the composite
+/// canvas. Zero heap allocations once stream geometries are warmed.
+pub fn StreamTiler.compose_batch(mut tiler: StreamTiler, batch: FrameBatch<Gray8>) {
+    for item in batch.items.view_of() {
+        tiler.blit_stream(item.stream_id, item.frame)
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "auto_tile_grid and parse_tile_spec handle standard multi-stream layouts" {
+    assert auto_tile_grid(1) == (1, 1)
+    assert auto_tile_grid(2) == (1, 2)
+    assert auto_tile_grid(3) == (2, 2)
+    assert auto_tile_grid(4) == (2, 2)
+    assert auto_tile_grid(6) == (2, 3)
+    assert auto_tile_grid(9) == (3, 3)
+    assert auto_tile_grid(16) == (4, 4)
+
+    assert parse_tile_spec("1280x720")? == (1280, 720)
+    assert parse_tile_spec("640x360")? == (640, 360)
+    assert (try { parse_tile_spec("bad")? }).is_err()
+    assert (try { parse_tile_spec("16x16")? }).is_err()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compose_batch_zero_alloc(mut tiler: StreamTiler, batch: FrameBatch<Gray8>) {
+    tiler.compose_batch(batch)
+}
+
+test "stream tiler 2x2 layout verifies cell pixels, 2px borders, and zero steady-state allocs" {
+    // 2x2 grid with 2px borders: width = 2 + 40 + 2 + 40 + 2 = 86, height = 2 + 20 + 2 + 20 + 2 = 46.
+    let tiler = StreamTiler.new(4, 86, 46)
+    assert tiler.rows == 2 && tiler.cols == 2
+    assert tiler.cell_w == 40 && tiler.cell_h == 20
+    assert tiler.border_px == 2 && tiler.border_val == 200u8
+
+    let pool = FramePool.new(Gray8 {})
+    let batch = FrameBatch.new<Gray8>(0, 4)
+    let fills: [u8; 4] = [30u8, 80u8, 130u8, 180u8]
+    for sid in 0u64..4 {
+        // Non-1:1 source size (80x40 -> 40x20 cell) exercises AVX2 LUT resize path.
+        let f = FramePool.take(mut pool, 80, 40, ((sid + 1) * 1000).to_i64())
+        fill_bytes(fills[sid], mut f.data.slice_mut(0, f.data.len()))
+        batch.push(MuxItem<Gray8> { stream_id: sid.to_u32(), seq: 1, frame: f })
+    }
+
+    // Warm LUTs on first compose, then verify strict 0-alloc in steady state!
+    tiler.compose_batch(batch)
+    compose_batch_zero_alloc(mut tiler, batch)
+
+    let cw = tiler.canvas_w
+    // Outer top & bottom 2px borders + inner horizontal 2px divider (rows 22..24) must be border_val (200).
+    for x in 0u64..cw {
+        assert tiler.canvas.data[0 * cw + x] == 200u8
+        assert tiler.canvas.data[1 * cw + x] == 200u8
+        assert tiler.canvas.data[22 * cw + x] == 200u8
+        assert tiler.canvas.data[23 * cw + x] == 200u8
+        assert tiler.canvas.data[44 * cw + x] == 200u8
+        assert tiler.canvas.data[45 * cw + x] == 200u8
+    }
+    // Outer left & right 2px borders + inner vertical 2px divider (cols 42..44) must be border_val (200).
+    for y in 0u64..tiler.canvas_h {
+        assert tiler.canvas.data[y * cw + 0] == 200u8
+        assert tiler.canvas.data[y * cw + 1] == 200u8
+        assert tiler.canvas.data[y * cw + 42] == 200u8
+        assert tiler.canvas.data[y * cw + 43] == 200u8
+        assert tiler.canvas.data[y * cw + 84] == 200u8
+        assert tiler.canvas.data[y * cw + 85] == 200u8
+    }
+    // Verify interior pixels of all 4 quadrants.
+    assert tiler.canvas.data[2 * cw + 2] == 30u8 && tiler.canvas.data[21 * cw + 41] == 30u8
+    assert tiler.canvas.data[2 * cw + 44] == 80u8 && tiler.canvas.data[21 * cw + 83] == 80u8
+    assert tiler.canvas.data[24 * cw + 2] == 130u8 && tiler.canvas.data[43 * cw + 41] == 130u8
+    assert tiler.canvas.data[24 * cw + 44] == 180u8 && tiler.canvas.data[43 * cw + 83] == 180u8
+    assert tiler.canvas.pts_us == 4000
+}

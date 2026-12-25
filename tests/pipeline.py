@@ -172,7 +172,12 @@ def file_test(tmp):
                  ["--onnx-workers", "0", clip], ["--onnx-workers", "17", clip],
                  ["--motion-threshold", "0", clip], ["--motion-threshold", "1001", clip],
                  ["--aot"], ["--aot", tmp / "missing.veinsw", clip, "1"],
+                 ["--aot", tmp / "missing.veinsm", clip, "1"],
+                 ["--sgie"], ["--sgie", tmp / "missing.veinsm", clip, "1"],
                  ["--aot-size", "300", clip], ["--aot-size", "32", clip],
+                 ["--infer-interval", "0", clip], ["--infer-interval", "65", clip],
+                 ["--track", clip, "1"], ["--osd", clip, "1"],
+                 ["--osd", "--decode-only", clip],
                  ["--infer-log"],
                  ["--onnx", tmp / "missing.onnx", "--decode-only", clip]):
         result = sp.run(["./veins", *args], capture_output=True, timeout=5)
@@ -586,6 +591,84 @@ def onnx(tmp):
         assert len(ro) == 26 and len(ra) == 26
         assert ro[25]["dets"] and ro[25]["dets"][0]["cls"] == ra[25]["dets"][0]["cls"] == 0
         assert abs(ro[25]["dets"][0]["score_milli"] - ra[25]["dets"][0]["score_milli"]) <= 5
+
+    # Pure-Blood Tracker + SIMD OSD + --infer-interval 3 end-to-end verification.
+    y_turbo = Path(".deps/models/yolov8n_turbo.veinsy")
+    if y_turbo.exists() and sample_vid.exists():
+        osd_ppm = tmp / "osd_tracked.ppm"
+        osd_log = tmp / "osd_tracked.jsonl"
+        log_tr = sp.check_output([
+            "./veins", "--filter", "brighten:0", "--aot", str(y_turbo), "--aot-size", "640",
+            "--onnx-workers", "2", "--onnx-threads", "2",
+            "--infer-interval", "3", "--track", "--osd",
+            "--infer-log", str(osd_log), str(sample_vid), "30", str(osd_ppm)
+        ], text=True, timeout=60)
+        print(log_tr, end="")
+        m_tr = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", log_tr)}
+        assert m_tr["frames"] == 30 and m_tr["infer_frames"] == 10 and m_tr["infer_skipped"] == 20
+        assert m_tr["tracked_ids"] >= 1
+        assert osd_ppm.exists() and osd_ppm.read_bytes().startswith(b"P6\n768 432\n255\n")
+        import json
+        trows = [json.loads(l) for l in osd_log.read_text().splitlines()]
+        assert len(trows) == 30 and all("tracks" in r for r in trows)
+
+    # General Pure-Blood ONNX -> .veinsm (VNMG0001) compiler + runtime parity on
+    # MobileNetV2 and SqueezeNet 1.1 + PGIE (YOLOv8n) -> SGIE (MobileNetV2) cascade.
+    mn_onnx = Path(".deps/models/mobilenetv2-12.onnx")
+    if mn_onnx.exists() and sq_onnx.exists():
+        mn_vm = tmp / "mobilenetv2.veinsm"
+        sq_vm = tmp / "squeezenet1.1.veinsm"
+        sp.run([sys.executable, "tools/compile_onnx.py", str(mn_onnx), str(mn_vm)], check=True)
+        sp.run([sys.executable, "tools/compile_onnx.py", str(sq_onnx), str(sq_vm)], check=True)
+
+        log_mn_vm = sp.check_output(
+            ["./veins", "--aot", str(mn_vm), "--onnx-threads", "4", "--fakesink", str(clip), "60"],
+            text=True, timeout=60)
+        print(log_mn_vm, end="")
+        m_mn_vm = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", log_mn_vm)}
+        assert m_mn_vm["frames"] == 60 and m_mn_vm["infer_frames"] == 60
+        assert m_mn_vm["infer_top1"] == m1["infer_top1"], (m_mn_vm, m1)
+        assert abs(m_mn_vm["infer_score_milli"] - m1["infer_score_milli"]) <= 5, (m_mn_vm, m1)
+
+        log_sq_vm = sp.check_output(
+            ["./veins", "--aot", str(sq_vm), "--onnx-threads", "4", "--fakesink", str(clip), "60"],
+            text=True, timeout=60)
+        print(log_sq_vm, end="")
+        m_sq_vm = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", log_sq_vm)}
+        assert m_sq_vm["frames"] == 60 and m_sq_vm["infer_frames"] == 60
+        assert m_sq_vm["infer_top1"] == m_ort["infer_top1"], (m_sq_vm, m_ort)
+        assert abs(m_sq_vm["infer_score_milli"] - m_ort["infer_score_milli"]) <= 5, (m_sq_vm, m_ort)
+
+        y_vp = Path(".deps/models/yolov8n_vpmadd.veinsy")
+        if y_vp.exists() and sample_vid.exists():
+            casc_log = tmp / "cascade.jsonl"
+            log_casc = sp.check_output([
+                "./veins", "--filter", "brighten:0", "--aot", str(y_vp), "--aot-size", "640",
+                "--sgie", str(mn_vm), "--onnx-threads", "4",
+                "--infer-log", str(casc_log), "--fakesink", str(sample_vid), "26"
+            ], text=True, timeout=60)
+            print(log_casc, end="")
+            import json
+            rc = [json.loads(l) for l in casc_log.read_text().splitlines()]
+            assert len(rc) == 26 and rc[25]["dets"] and len(rc[25]["sgie"]) == len(rc[25]["dets"])
+            assert 0 <= rc[25]["sgie"][0]["cls"] < 1000
+
+    # Multi-stream StreamMux + SIMD StreamTiler + true B=4 batched YOLOv8n end-to-end check.
+    car_vid = Path(".deps/samples/car-detection.mp4")
+    ppl_vid = Path(".deps/samples/people-detection.mp4")
+    if y_turbo.exists() and car_vid.exists() and ppl_vid.exists() and sample_vid.exists():
+        tiled_pgm = tmp / "tiled_2x2.pgm"
+        log_ms = sp.check_output([
+            "./veins", "--multi-in", f"{car_vid},{ppl_vid},{sample_vid},{car_vid}",
+            "--batch-size", "4", "--tile", "640x360",
+            "--aot", str(y_turbo), "--aot-size", "320",
+            "--onnx-workers", "1", "--onnx-threads", "4",
+            "8", str(tiled_pgm)
+        ], text=True, timeout=60)
+        print(log_ms, end="")
+        m_ms = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", log_ms)}
+        assert m_ms["streams"] == 4 and m_ms["frames"] == 32 and m_ms["infer_frames"] == 32
+        assert tiled_pgm.exists() and tiled_pgm.read_bytes().startswith(b"P5\n640 360\n255\n")
 
 
 if __name__ == "__main__":
