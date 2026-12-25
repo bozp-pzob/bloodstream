@@ -1,0 +1,1547 @@
+namespace veins
+
+// Pure-Blood Native Full-Color RGB24 AOT Inference Engine (`VNY80006` + `.veinsm` RGB).
+//
+// Zero C inference wrapper / zero ONNX Runtime / 100% stock weights:
+//   - `YoloRgbWeights` (`VNY80006`): keeps full 3-channel RGB `model.0` weights
+//     `[16/16, 27, 16]` (NHWC K-order) paired with the Turbo `F(4x4,3x3)` + `4x24`
+//     + direct s=2 + sparse Detect backbone/neck/head (`yolov8_turbo_forward_detect_from_p2`).
+//   - `fused_stem_m0_m1_turbo_rgb24`: fused RGB24 letterbox + 3-row L2 ring-buffer
+//     stem (`model.0` K=27 + `model.1` K=144 -> `p2`) with bit-exact 16:9 pad-row
+//     shortcut and zero intermediate RGB tensor allocation.
+//   - `run_aot_yolo_rgb_det_pool_bytes` / `run_aot_yolo_rgb_det_pool`: full-color
+//     detector pools supporting native `VNY80006` RGB24 AND fast SIMD `rgb24_to_gray8`
+//     fallback for `VNY80004` (Turbo) / `VNY80005` (`vpmaddwd`) models.
+//   - `preprocess_rgb24_nhwc` / `run_aot_graph_rgb_pool`: native RGB24 input path
+//     for compiled `.veinsm` (`VNMG0001`) models (e.g. MobileNetV2, SqueezeNet).
+
+/// Immutable compiled weights for Full-Color Turbo YOLOv8n (`VNY80006`, 63 Conv layers).
+pub struct YoloRgbWeights {
+    pub data: Vec<f32>
+    pub w_off: [u64; 63]
+    pub b_off: [u64; 63]
+}
+
+/// Parses a `VNY80006` Full-Color Turbo RGB `.veinsy` payload from already-read bytes.
+pub fn YoloRgbWeights.from_bytes(bytes: [u8])
+    -> YoloRgbWeights needs { std.sys.Stdio } fails { StreamError } {
+    if bytes.len() < 520 {
+        std.sys.Stdio.eprintln("aot-yolo-rgb: weight file truncated")
+        fail StreamError {}
+    }
+    if bytes[0] != 86u8 || bytes[1] != 78u8 || bytes[2] != 89u8 || bytes[3] != 56u8
+        || bytes[4] != 48u8 || bytes[5] != 48u8 || bytes[6] != 48u8 || bytes[7] != 54u8 {
+        std.sys.Stdio.eprintln("aot-yolo-rgb: invalid magic (expected VNY80006)")
+        fail StreamError {}
+    }
+    let layers = std.bytes.load_u32_le(bytes, 8).to_u64()
+    let num_floats = std.bytes.load_u32_le(bytes, 12).to_u64()
+    if layers != 63 || bytes.len() != 520 + num_floats * 4 {
+        std.sys.Stdio.eprintln("aot-yolo-rgb: unexpected layer count or payload size")
+        fail StreamError {}
+    }
+    let w_off = [0u64; 63]
+    let b_off = [0u64; 63]
+    for i in 0u64..63 {
+        let base = 16 + i * 8
+        w_off[i] = std.bytes.load_u32_le(bytes, base).to_u64()
+        b_off[i] = std.bytes.load_u32_le(bytes, base + 4).to_u64()
+    }
+    let data = Vec.with_capacity<f32>(num_floats)
+    let pos = 520u64
+    for _ in 0u64..num_floats {
+        data.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, pos)))
+        pos += 4
+    }
+    // Repack the 5 stride-2 3x3 layers (model.{3,5,7,16,19}) from [OC/16, 9*IC, 16]
+    // to [OC/24, 9*IC, 24] (+ 16/8 tail) once at load time for zero-spill 4x24 direct s=2.
+    repack_layer_16_to_24(mut data.slice_mut(0, num_floats), w_off[6], 64, 9 * 32)
+    repack_layer_16_to_24(mut data.slice_mut(0, num_floats), w_off[13], 128, 9 * 64)
+    repack_layer_16_to_24(mut data.slice_mut(0, num_floats), w_off[20], 256, 9 * 128)
+    repack_layer_16_to_24(mut data.slice_mut(0, num_floats), w_off[35], 64, 9 * 64)
+    repack_layer_16_to_24(mut data.slice_mut(0, num_floats), w_off[40], 128, 9 * 128)
+    YoloRgbWeights { data, w_off, b_off }
+}
+
+/// Ordered full-color inference job passed to parallel RGB24 detector workers
+/// when `--color` + (`--track` or `--osd`) is active.
+pub struct RgbInferJob {
+    pub seq: u64
+    pub frame: Video<Rgb24>
+}
+
+/// Ordered full-color frame + detection payload passed from RGB24 detector
+/// workers (or directly from the consumer on skipped frames) to Track + OSD + Sink.
+pub struct RgbDetResult {
+    pub seq: u64
+    pub frame: Video<Rgb24>
+    pub has_dets: bool
+    pub dets: Vec<DetBox>
+    pub pre_ns: u64
+    pub inf_ns: u64
+}
+
+/// L2-resident per-thread scratch for the fused 3-channel RGB24 stem (`model.0` + `model.1`).
+pub struct RgbStemScratch {
+    pub strip: Vec<f32>      // 3 * (S/2) * 16
+    pub rgb_rows: Vec<f32>   // 3 * S * 3 (3 rolling RGB float rows)
+    pub im0: Vec<f32>        // (S/2) * 27 (3x3x3 RGB patches)
+    pub im1: Vec<f32>        // (S/4) * 144 (3x3x16 model.1 patches)
+}
+
+pub fn RgbStemScratch.new(size: u64) -> RgbStemScratch {
+    let h1 = size / 2
+    let h2 = size / 4
+    RgbStemScratch {
+        strip: alloc_zeros_f32(3 * h1 * 16),
+        rgb_rows: alloc_zeros_f32(3 * size * 3),
+        im0: alloc_zeros_f32(h1 * 27),
+        im1: alloc_zeros_f32(h2 * 144),
+    }
+}
+
+priv fn take_rgb_stem_scratch(pool: std.sync.Channel<RgbStemScratch>, size: u64) -> RgbStemScratch {
+    match move pool.try_recv() {
+        .Ok(ts) => ts,
+        .Err(_) => RgbStemScratch.new(size),
+    }
+}
+
+priv fn return_rgb_stem_scratch(pool: std.sync.Channel<RgbStemScratch>, move ts: RgbStemScratch) {
+    let _ = pool.try_send(move ts)
+}
+
+/// Local zero-`vdivps` minimax SiLU (same coefficients as `aot_yolo_turbo.blood`).
+@inline
+priv fn rgb_silu_pw66(x: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let a = std.simd.f32x8.min(std.simd.f32x8.abs(x), std.simd.f32x8.splat(14.0f32))
+    let h1 = std.simd.f32x8.fma(a, std.simd.f32x8.splat(0.00060464494f32), std.simd.f32x8.splat(-0.007279547f32))
+    h1 = std.simd.f32x8.fma(a, h1, std.simd.f32x8.splat(0.027805628f32))
+    h1 = std.simd.f32x8.fma(a, h1, std.simd.f32x8.splat(-0.000258019f32))
+    h1 = std.simd.f32x8.fma(a, h1, std.simd.f32x8.splat(-0.2531764f32))
+    h1 = std.simd.f32x8.fma(a, h1, std.simd.f32x8.splat(0.50127983f32))
+    h1 = std.simd.f32x8.fma(a, h1, std.simd.f32x8.splat(-0.00006948365f32))
+    let h2 = std.simd.f32x8.fma(a, std.simd.f32x8.splat(0.00000030445784f32), std.simd.f32x8.splat(-0.00002199202f32))
+    h2 = std.simd.f32x8.fma(a, h2, std.simd.f32x8.splat(0.0006529287f32))
+    h2 = std.simd.f32x8.fma(a, h2, std.simd.f32x8.splat(-0.010238483f32))
+    h2 = std.simd.f32x8.fma(a, h2, std.simd.f32x8.splat(0.0898426f32))
+    h2 = std.simd.f32x8.fma(a, h2, std.simd.f32x8.splat(-0.42061132f32))
+    h2 = std.simd.f32x8.fma(a, h2, std.simd.f32x8.splat(0.826231f32))
+    std.simd.f32x8.sub(std.simd.f32x8.max(x, zero), std.simd.f32x8.select(a < 3.5f32, h1, h2))
+}
+
+/// Local 6x16 register-blocked GEMM + Bias + `rgb_silu_pw66` for stem layers (`model.0` K=27, `model.1` K=144).
+priv fn rgb_gemm_6x16_silu_pw66(
+    a: [f32],
+    a_base: u64,
+    m: u64,
+    k_dim: u64,
+    w16: [f32],
+    w_base: u64,
+    b_base: u64,
+    oc: u64,
+    mut out: [f32],
+    out_base: u64,
+    out_stride: u64,
+) {
+    assert oc % 16 == 0
+    assert a_base + m * k_dim <= a.len()
+    assert w_base + oc * k_dim <= w16.len()
+    assert b_base + oc <= w16.len()
+    assert out_base + m * out_stride <= out.len()
+    let blocks = oc / 16
+    let block_stride = k_dim * 16
+    for nb in 0u64..blocks {
+        let oc_i = nb * 16
+        let wb = w_base + nb * block_stride
+        let w_blk = w16[wb..wb + block_stride]
+        let b0 = std.simd.f32x8.load_slice(w16, b_base + oc_i)
+        let b1 = std.simd.f32x8.load_slice(w16, b_base + oc_i + 8)
+        let col = out_base + oc_i
+        let r = 0u64
+        while r + 6 <= m {
+            let ab = a_base + r * k_dim
+            let a0 = a[ab..ab + k_dim]
+            let a1 = a[ab + k_dim..ab + k_dim * 2]
+            let a2 = a[ab + k_dim * 2..ab + k_dim * 3]
+            let a3 = a[ab + k_dim * 3..ab + k_dim * 4]
+            let a4 = a[ab + k_dim * 4..ab + k_dim * 5]
+            let a5 = a[ab + k_dim * 5..ab + k_dim * 6]
+            let c00 = b0; let c01 = b1
+            let c10 = b0; let c11 = b1
+            let c20 = b0; let c21 = b1
+            let c30 = b0; let c31 = b1
+            let c40 = b0; let c41 = b1
+            let c50 = b0; let c51 = b1
+            for k in 0u64..k_dim {
+                let wk = k * 16
+                let w0 = std.simd.f32x8.load_slice(w_blk, wk)
+                let w1 = std.simd.f32x8.load_slice(w_blk, wk + 8)
+                let v0 = std.simd.f32x8.splat(a0[k]); c00 = std.simd.f32x8.fma(v0, w0, c00); c01 = std.simd.f32x8.fma(v0, w1, c01)
+                let v1 = std.simd.f32x8.splat(a1[k]); c10 = std.simd.f32x8.fma(v1, w0, c10); c11 = std.simd.f32x8.fma(v1, w1, c11)
+                let v2 = std.simd.f32x8.splat(a2[k]); c20 = std.simd.f32x8.fma(v2, w0, c20); c21 = std.simd.f32x8.fma(v2, w1, c21)
+                let v3 = std.simd.f32x8.splat(a3[k]); c30 = std.simd.f32x8.fma(v3, w0, c30); c31 = std.simd.f32x8.fma(v3, w1, c31)
+                let v4 = std.simd.f32x8.splat(a4[k]); c40 = std.simd.f32x8.fma(v4, w0, c40); c41 = std.simd.f32x8.fma(v4, w1, c41)
+                let v5 = std.simd.f32x8.splat(a5[k]); c50 = std.simd.f32x8.fma(v5, w0, c50); c51 = std.simd.f32x8.fma(v5, w1, c51)
+            }
+            let d0 = col + r * out_stride
+            let d1 = d0 + out_stride
+            let d2 = d1 + out_stride
+            let d3 = d2 + out_stride
+            let d4 = d3 + out_stride
+            let d5 = d4 + out_stride
+            std.simd.f32x8.store_slice(rgb_silu_pw66(c00), mut out, d0); std.simd.f32x8.store_slice(rgb_silu_pw66(c01), mut out, d0 + 8)
+            std.simd.f32x8.store_slice(rgb_silu_pw66(c10), mut out, d1); std.simd.f32x8.store_slice(rgb_silu_pw66(c11), mut out, d1 + 8)
+            std.simd.f32x8.store_slice(rgb_silu_pw66(c20), mut out, d2); std.simd.f32x8.store_slice(rgb_silu_pw66(c21), mut out, d2 + 8)
+            std.simd.f32x8.store_slice(rgb_silu_pw66(c30), mut out, d3); std.simd.f32x8.store_slice(rgb_silu_pw66(c31), mut out, d3 + 8)
+            std.simd.f32x8.store_slice(rgb_silu_pw66(c40), mut out, d4); std.simd.f32x8.store_slice(rgb_silu_pw66(c41), mut out, d4 + 8)
+            std.simd.f32x8.store_slice(rgb_silu_pw66(c50), mut out, d5); std.simd.f32x8.store_slice(rgb_silu_pw66(c51), mut out, d5 + 8)
+            r += 6
+        }
+        while r < m {
+            let ab = a_base + r * k_dim
+            let a0 = a[ab..ab + k_dim]
+            let c0 = b0; let c1 = b1
+            for k in 0u64..k_dim {
+                let wk = k * 16
+                let v0 = std.simd.f32x8.splat(a0[k])
+                c0 = std.simd.f32x8.fma(v0, std.simd.f32x8.load_slice(w_blk, wk), c0)
+                c1 = std.simd.f32x8.fma(v0, std.simd.f32x8.load_slice(w_blk, wk + 8), c1)
+            }
+            let d = col + r * out_stride
+            std.simd.f32x8.store_slice(rgb_silu_pw66(c0), mut out, d)
+            std.simd.f32x8.store_slice(rgb_silu_pw66(c1), mut out, d + 8)
+            r += 1
+        }
+    }
+}
+
+priv fn shift_rgb_row_down_f32x8(mut buf: [f32], src_off: u64, count: u64) {
+    let i = 0u64
+    while i + 8 <= count {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(buf, src_off + i), mut buf, i)
+        i += 8
+    }
+    while i < count {
+        buf[i] = buf[src_off + i]
+        i += 1
+    }
+}
+
+/// Expands one letterboxed RGB24 input row (`iy_p1 == 0 || iy_p1 > size` -> 0.0 zero-pad;
+/// `1..=size` -> letterboxed `[0, 1]` packed R,G,B floats) into `dst[dst_off .. dst_off + size*3]`.
+priv fn expand_rgb24_letterbox_row(
+    frame_data: [u8],
+    frame_stride: u64,
+    size: u64,
+    iy_p1: u64,
+    new_w: u64,
+    new_h: u64,
+    pad_x: u64,
+    pad_y: u64,
+    x_lut: [u64],
+    y_lut: [u64],
+    scale_lut: [f32; 256],
+    mut dst: [f32],
+    dst_off: u64,
+) {
+    let row_elems = size * 3
+    if iy_p1 == 0 || iy_p1 > size {
+        let zero = std.simd.f32x8.splat(0.0f32)
+        let i = 0u64
+        while i + 8 <= row_elems {
+            std.simd.f32x8.store_slice(zero, mut dst, dst_off + i)
+            i += 8
+        }
+        while i < row_elems { dst[dst_off + i] = 0.0f32; i += 1 }
+        return
+    }
+    let dy = iy_p1 - 1
+    let pad_val = 114.0f32 / 255.0f32
+    if dy < pad_y || dy >= pad_y + new_h {
+        let vpad = std.simd.f32x8.splat(pad_val)
+        let i = 0u64
+        while i + 8 <= row_elems {
+            std.simd.f32x8.store_slice(vpad, mut dst, dst_off + i)
+            i += 8
+        }
+        while i < row_elems { dst[dst_off + i] = pad_val; i += 1 }
+        return
+    }
+    let src_row = y_lut[dy - pad_y] * frame_stride
+    if pad_x == 0 && new_w == size {
+        for lx in 0u64..size {
+            let sp = src_row + x_lut[lx] * 3
+            let dp = dst_off + lx * 3
+            dst[dp] = scale_lut[frame_data[sp].to_u64()]
+            dst[dp + 1] = scale_lut[frame_data[sp + 1].to_u64()]
+            dst[dp + 2] = scale_lut[frame_data[sp + 2].to_u64()]
+        }
+    } else {
+        for dx in 0u64..pad_x {
+            let dp = dst_off + dx * 3
+            dst[dp] = pad_val; dst[dp + 1] = pad_val; dst[dp + 2] = pad_val
+        }
+        for lx in 0u64..new_w {
+            let sp = src_row + x_lut[lx] * 3
+            let dp = dst_off + (pad_x + lx) * 3
+            dst[dp] = scale_lut[frame_data[sp].to_u64()]
+            dst[dp + 1] = scale_lut[frame_data[sp + 1].to_u64()]
+            dst[dp + 2] = scale_lut[frame_data[sp + 2].to_u64()]
+        }
+        for dx in (pad_x + new_w)..size {
+            let dp = dst_off + dx * 3
+            dst[dp] = pad_val; dst[dp + 1] = pad_val; dst[dp + 2] = pad_val
+        }
+    }
+}
+
+/// Computes one row `gy1_p1` (0 = top pad, 1..=h1 = valid, h1+1 = bottom pad) of `model.0`
+/// (3-channel RGB, K=27) directly from packed `Rgb24` `frame_data` into `strip_slice[slot*h1*16..]`.
+priv fn compute_m0_row_rgb24(
+    frame_data: [u8],
+    frame_stride: u64,
+    size: u64,
+    h1: u64,
+    gy1_p1: u64,
+    new_w: u64,
+    new_h: u64,
+    pad_x: u64,
+    pad_y: u64,
+    x_lut: [u64],
+    y_lut: [u64],
+    scale_lut: [f32; 256],
+    w: [f32],
+    w0_base: u64,
+    b0_base: u64,
+    mut rgb_rows: [f32],
+    reuse_row0: bool,
+    mut im0_slice: [f32],
+    mut strip_slice: [f32],
+    slot: u64,
+) -> bool {
+    let dst_row = slot * h1 * 16
+    let zero = std.simd.f32x8.splat(0.0f32)
+    if gy1_p1 == 0 || gy1_p1 > h1 {
+        let i = 0u64
+        while i < h1 * 16 {
+            std.simd.f32x8.store_slice(zero, mut strip_slice, dst_row + i)
+            i += 8
+        }
+        return true
+    }
+    let gy1 = gy1_p1 - 1
+    let pad_val = 114.0f32 / 255.0f32
+    let in_top_pad = (pad_x == 0) && (gy1 > 0) && (gy1 * 2 + 1 < pad_y)
+    let in_bot_pad = (pad_x == 0) && (gy1 * 2 >= pad_y + new_h + 1) && (gy1 * 2 + 1 < size)
+    if in_top_pad || in_bot_pad {
+        let xs: [u64; 3] = [0u64, 1u64, h1 - 1]
+        let pos = 0u64
+        for idx in 0u64..3 {
+            let ox1 = xs[idx]
+            for ky in 0u64..3 {
+                let iy_p1 = gy1 * 2 + ky
+                let valid_y = iy_p1 >= 1 && iy_p1 <= size
+                for kx in 0u64..3 {
+                    let ix_p1 = ox1 * 2 + kx
+                    let v = if valid_y && ix_p1 >= 1 && ix_p1 <= size { pad_val } else { 0.0f32 }
+                    im0_slice[pos] = v
+                    im0_slice[pos + 1] = v
+                    im0_slice[pos + 2] = v
+                    pos += 3
+                }
+            }
+        }
+        rgb_gemm_6x16_silu_pw66(im0_slice, 0, 3, 27, w, w0_base, b0_base, 16, mut strip_slice, dst_row, 16)
+        let r0 = std.simd.f32x8.load_slice(strip_slice, dst_row + 32)
+        let r1 = std.simd.f32x8.load_slice(strip_slice, dst_row + 40)
+        let m0 = std.simd.f32x8.load_slice(strip_slice, dst_row + 16)
+        let m1 = std.simd.f32x8.load_slice(strip_slice, dst_row + 24)
+        for ox1 in 2u64..(h1 - 1) {
+            let d = dst_row + ox1 * 16
+            std.simd.f32x8.store_slice(m0, mut strip_slice, d)
+            std.simd.f32x8.store_slice(m1, mut strip_slice, d + 8)
+        }
+        let d_last = dst_row + (h1 - 1) * 16
+        std.simd.f32x8.store_slice(r0, mut strip_slice, d_last)
+        std.simd.f32x8.store_slice(r1, mut strip_slice, d_last + 8)
+        return true
+    }
+
+    let row_elems = size * 3
+    if reuse_row0 {
+        shift_rgb_row_down_f32x8(mut rgb_rows, row_elems * 2, row_elems)
+    } else {
+        expand_rgb24_letterbox_row(
+            frame_data, frame_stride, size, gy1 * 2,
+            new_w, new_h, pad_x, pad_y, x_lut, y_lut, scale_lut,
+            mut rgb_rows, 0,
+        )
+    }
+    expand_rgb24_letterbox_row(
+        frame_data, frame_stride, size, gy1 * 2 + 1,
+        new_w, new_h, pad_x, pad_y, x_lut, y_lut, scale_lut,
+        mut rgb_rows, row_elems,
+    )
+    expand_rgb24_letterbox_row(
+        frame_data, frame_stride, size, gy1 * 2 + 2,
+        new_w, new_h, pad_x, pad_y, x_lut, y_lut, scale_lut,
+        mut rgb_rows, row_elems * 2,
+    )
+
+    let r0_base = 0u64
+    let r1_base = row_elems
+    let r2_base = row_elems * 2
+
+    // ox1 = 0 (left zero-pad at kx = 0 -> 3 zeros + 2 RGB pixels per kernel row)
+    im0_slice[0] = 0.0f32; im0_slice[1] = 0.0f32; im0_slice[2] = 0.0f32
+    for j in 0u64..6 { im0_slice[3 + j] = rgb_rows[r0_base + j] }
+    im0_slice[9] = 0.0f32; im0_slice[10] = 0.0f32; im0_slice[11] = 0.0f32
+    for j in 0u64..6 { im0_slice[12 + j] = rgb_rows[r1_base + j] }
+    im0_slice[18] = 0.0f32; im0_slice[19] = 0.0f32; im0_slice[20] = 0.0f32
+    for j in 0u64..6 { im0_slice[21 + j] = rgb_rows[r2_base + j] }
+
+    // ox1 in 1..h1 (all 27 samples strictly in-bounds since 2*(h1-1)+1 == size-1!)
+    let pos = 27u64
+    for ox1 in 1u64..h1 {
+        let ix3 = (ox1 * 2 - 1) * 3
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(rgb_rows, r0_base + ix3), mut im0_slice, pos)
+        im0_slice[pos + 8] = rgb_rows[r0_base + ix3 + 8]
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(rgb_rows, r1_base + ix3), mut im0_slice, pos + 9)
+        im0_slice[pos + 17] = rgb_rows[r1_base + ix3 + 8]
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(rgb_rows, r2_base + ix3), mut im0_slice, pos + 18)
+        im0_slice[pos + 26] = rgb_rows[r2_base + ix3 + 8]
+        pos += 27
+    }
+    rgb_gemm_6x16_silu_pw66(im0_slice, 0, h1, 27, w, w0_base, b0_base, 16, mut strip_slice, dst_row, 16)
+    false
+}
+
+/// Fused RGB24 Letterbox + 3-row L2 ring-buffer stem (`model.0` 3-ch K=27 + `model.1` K=144 -> `p2`)
+/// with bit-exact 16:9 constant-pad row shortcut and zero intermediate full-frame tensor!
+pub fn fused_stem_m0_m1_turbo_rgb24(
+    frame_data: [u8],
+    frame_stride: u64,
+    size: u64,
+    new_w: u64,
+    new_h: u64,
+    pad_x: u64,
+    pad_y: u64,
+    x_lut: [u64],
+    y_lut: [u64],
+    scale_lut: [f32; 256],
+    w: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    mut p2_out: [f32],
+    stem_pool: std.sync.Channel<RgbStemScratch>,
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let h1 = size / 2
+    let h2 = size / 4
+    let w0_base = w_off[0]
+    let b0_base = b_off[0]
+    let w1_base = w_off[1]
+    let b1_base = b_off[1]
+    let t = if threads <= 1 { 1u64 } else { threads.to_u64() }
+    let n_chunks = if t >= 4 { t * 2 } else { t }
+    let chunk_rows = (h2 + n_chunks - 1) / n_chunks
+    let out_row_elems = h2 * 32
+
+    std.tasks.par_for_chunks_mut(mut p2_out[0..h2 * out_row_elems], chunk_rows * out_row_elems, |c_idx, mut chunk| {
+        let y2_start = c_idx * chunk_rows
+        let n_rows = chunk.len() / out_row_elems
+        let ts = take_rgb_stem_scratch(stem_pool, size)
+        let strip_slice = ts.strip.slice_mut(0, 3 * h1 * 16)
+        let rgb_rows = ts.rgb_rows.slice_mut(0, 3 * size * 3)
+        let im0_slice = ts.im0.slice_mut(0, h1 * 27)
+        let im1_slice = ts.im1.slice_mut(0, h2 * 144)
+        let zero = std.simd.f32x8.splat(0.0f32)
+
+        // Prime ring slot 0 with row `y2_start * 2`.
+        let u_flag = [false; 3]
+        u_flag[0] = compute_m0_row_rgb24(
+            frame_data, frame_stride, size, h1, y2_start * 2, new_w, new_h, pad_x, pad_y,
+            x_lut, y_lut, scale_lut, w, w0_base, b0_base, mut rgb_rows, false, mut im0_slice, mut strip_slice, 0,
+        )
+        let prev_expanded = !u_flag[0]
+
+        for ly2 in 0u64..n_rows {
+            let gy2 = y2_start + ly2
+            let s0 = (ly2 * 2) % 3
+            let s1 = (ly2 * 2 + 1) % 3
+            let s2 = (ly2 * 2 + 2) % 3
+            u_flag[s1] = compute_m0_row_rgb24(
+                frame_data, frame_stride, size, h1, gy2 * 2 + 1, new_w, new_h, pad_x, pad_y,
+                x_lut, y_lut, scale_lut, w, w0_base, b0_base, mut rgb_rows, prev_expanded, mut im0_slice, mut strip_slice, s1,
+            )
+            prev_expanded = !u_flag[s1]
+            u_flag[s2] = compute_m0_row_rgb24(
+                frame_data, frame_stride, size, h1, gy2 * 2 + 2, new_w, new_h, pad_x, pad_y,
+                x_lut, y_lut, scale_lut, w, w0_base, b0_base, mut rgb_rows, prev_expanded, mut im0_slice, mut strip_slice, s2,
+            )
+            prev_expanded = !u_flag[s2]
+
+            let slots: [u64; 3] = [s0, s1, s2]
+            if u_flag[s0] && u_flag[s1] && u_flag[s2] && h2 >= 4 {
+                let xs: [u64; 4] = [0u64, 1u64, 2u64, h2 - 1]
+                let pos = 0u64
+                for idx in 0u64..4 {
+                    let ox2 = xs[idx]
+                    for ky in 0u64..3 {
+                        let s_row = slots[ky] * h1 * 16
+                        for kx in 0u64..3 {
+                            let ix_p1 = ox2 * 2 + kx
+                            if ix_p1 >= 1 && ix_p1 <= h1 {
+                                let src = s_row + (ix_p1 - 1) * 16
+                                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(strip_slice, src), mut im1_slice, pos)
+                                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(strip_slice, src + 8), mut im1_slice, pos + 8)
+                            } else {
+                                std.simd.f32x8.store_slice(zero, mut im1_slice, pos)
+                                std.simd.f32x8.store_slice(zero, mut im1_slice, pos + 8)
+                            }
+                            pos += 16
+                        }
+                    }
+                }
+                let out_base = ly2 * out_row_elems
+                rgb_gemm_6x16_silu_pw66(im1_slice, 0, 4, 144, w, w1_base, b1_base, 32, mut chunk, out_base, 32)
+                let l0 = std.simd.f32x8.load_slice(chunk, out_base + 96)
+                let l1 = std.simd.f32x8.load_slice(chunk, out_base + 104)
+                let l2 = std.simd.f32x8.load_slice(chunk, out_base + 112)
+                let l3 = std.simd.f32x8.load_slice(chunk, out_base + 120)
+                let m0 = std.simd.f32x8.load_slice(chunk, out_base + 64)
+                let m1 = std.simd.f32x8.load_slice(chunk, out_base + 72)
+                let m2 = std.simd.f32x8.load_slice(chunk, out_base + 80)
+                let m3 = std.simd.f32x8.load_slice(chunk, out_base + 88)
+                for ox2 in 3u64..(h2 - 1) {
+                    let d = out_base + ox2 * 32
+                    std.simd.f32x8.store_slice(m0, mut chunk, d)
+                    std.simd.f32x8.store_slice(m1, mut chunk, d + 8)
+                    std.simd.f32x8.store_slice(m2, mut chunk, d + 16)
+                    std.simd.f32x8.store_slice(m3, mut chunk, d + 24)
+                }
+                let d_last = out_base + (h2 - 1) * 32
+                std.simd.f32x8.store_slice(l0, mut chunk, d_last)
+                std.simd.f32x8.store_slice(l1, mut chunk, d_last + 8)
+                std.simd.f32x8.store_slice(l2, mut chunk, d_last + 16)
+                std.simd.f32x8.store_slice(l3, mut chunk, d_last + 24)
+            } else {
+                let pos = 0u64
+                for ox2 in 0u64..h2 {
+                    for ky in 0u64..3 {
+                        let s_row = slots[ky] * h1 * 16
+                        for kx in 0u64..3 {
+                            let ix_p1 = ox2 * 2 + kx
+                            if ix_p1 >= 1 && ix_p1 <= h1 {
+                                let src = s_row + (ix_p1 - 1) * 16
+                                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(strip_slice, src), mut im1_slice, pos)
+                                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(strip_slice, src + 8), mut im1_slice, pos + 8)
+                            } else {
+                                std.simd.f32x8.store_slice(zero, mut im1_slice, pos)
+                                std.simd.f32x8.store_slice(zero, mut im1_slice, pos + 8)
+                            }
+                            pos += 16
+                        }
+                    }
+                }
+                rgb_gemm_6x16_silu_pw66(
+                    im1_slice, 0, h2, 144, w, w1_base, b1_base, 32,
+                    mut chunk, ly2 * out_row_elems, 32,
+                )
+            }
+        }
+        return_rgb_stem_scratch(stem_pool, move ts)
+    })
+}
+
+// ============================================================================
+// Full-Color YOLOv8n (`VNY80006`) Worker Pools + Gray8 Fallback (`VNY80004/5`)
+// ============================================================================
+
+priv fn run_aot_yolo_rgb_worker(
+    w24: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    size: u64,
+    threads: u32,
+    metrics_enabled: bool,
+    log_enabled: bool,
+    ready: std.sync.Channel<Video<Rgb24>>,
+    free: std.sync.Channel<Video<Rgb24>>,
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let scratch = YoloTurboScratch.new(size)
+    let raw_cap = if threads <= 1 { 1u64 } else if threads >= 4 { threads.to_u64() * 2 } else { threads.to_u64() }
+    let pool_cap = if raw_cap > 8 { 8u64 } else { raw_cap }
+    let ts_pool = std.sync.Channel.new<TurboThreadScratch>(pool_cap)
+    defer std.sync.Channel.release(move ts_pool)
+    let stem_pool = std.sync.Channel.new<RgbStemScratch>(pool_cap)
+    defer std.sync.Channel.release(move stem_pool)
+    for _ in 0u64..pool_cap {
+        let _ = ts_pool.try_send(TurboThreadScratch.new(size))
+        let _ = stem_pool.try_send(RgbStemScratch.new(size))
+    }
+    let tables = NormTables.imagenet()
+    let cached_w = 0u64
+    let cached_h = 0u64
+    let lb_new_w = 0u64
+    let lb_new_h = 0u64
+    let lb_pad_x = 0u64
+    let lb_pad_y = 0u64
+    let lb_scale = 1.0
+    let x_lut: Vec<u64> = []
+    let y_lut: Vec<u64> = []
+
+    let metrics = StageMetrics.new(metrics_enabled, 4096)
+    let log_rows: Vec<InferLogRow> = []
+    let frames = 0u64
+    let last_class = 0u64
+    let last_score_milli = 0i64
+    let preprocess_ns_total = 0u64
+    let infer_ns_total = 0u64
+
+    loop {
+        let .Some(frame) = FrameEdge.recv(ready) else { break }
+        let fw = frame.width
+        let fh = frame.height
+        let fpts = frame.pts_us
+        if fw != cached_w || fh != cached_h {
+            let sw = fw.to_f64()
+            let sh = fh.to_f64()
+            let s_f = size.to_f64()
+            let sx = s_f / sw
+            let sy = s_f / sh
+            lb_scale = if sx < sy { sx } else { sy }
+            lb_new_w = (sw * lb_scale + 0.5).to_u64()
+            lb_new_h = (sh * lb_scale + 0.5).to_u64()
+            lb_pad_x = (size - lb_new_w) / 2
+            lb_pad_y = (size - lb_new_h) / 2
+            x_lut = build_resize_lut(fw, lb_new_w)
+            y_lut = build_resize_lut(fh, lb_new_h)
+            cached_w = fw
+            cached_h = fh
+        }
+        let t0 = std.sys.Clock.now()
+        let p2_len = scratch.p2.len()
+        fused_stem_m0_m1_turbo_rgb24(
+            frame.data.view_of(), frame.stride, size,
+            lb_new_w, lb_new_h, lb_pad_x, lb_pad_y,
+            x_lut.view_of(), y_lut.view_of(), tables.gray,
+            w24, w_off, b_off, mut scratch.p2.slice_mut(0, p2_len),
+            stem_pool, threads,
+        )
+        FrameEdge.recycle(free, move frame)
+        let dets = yolov8_turbo_forward_detect_from_p2(
+            w24, w_off, b_off, mut scratch, ts_pool,
+            fw, fh, lb_scale, lb_pad_x, lb_pad_y, threads,
+        )
+        let t2 = std.sys.Clock.now()
+        let inf_ns = t2 - t0
+        if dets.len() > 0 {
+            last_class = dets[0].cls
+            last_score_milli = dets[0].score_milli
+        }
+        if log_enabled {
+            log_rows.push(InferLogRow {
+                pts_us: fpts,
+                line: format_det_log_line(fpts, fw, fh, 0, inf_ns / 1000, dets.view_of()),
+            })
+        }
+        infer_ns_total += inf_ns
+        if metrics_enabled {
+            metrics.record(inf_ns)
+        }
+        frames += 1
+    }
+    (InferStats { frames, last_class, last_score_milli, preprocess_ns_total, infer_ns_total }, metrics, log_rows)
+}
+
+priv fn run_aot_yolo_rgb_workers(
+    w24: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    size: u64,
+    workers: u32,
+    threads: u32,
+    metrics_enabled: bool,
+    log_enabled: bool,
+    ready: std.sync.Channel<Video<Rgb24>>,
+    free: std.sync.Channel<Video<Rgb24>>,
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Clock, std.tasks.Tasks } {
+    if workers <= 1 {
+        return run_aot_yolo_rgb_worker(w24, w_off, b_off, size, threads, metrics_enabled, log_enabled, ready, free)
+    }
+    scope {
+        let task = fork { run_aot_yolo_rgb_worker(w24, w_off, b_off, size, threads, metrics_enabled, log_enabled, ready, free) }
+        let rest = run_aot_yolo_rgb_workers(w24, w_off, b_off, size, workers - 1, threads, metrics_enabled, log_enabled, ready, free)
+        let first = std.tasks.Task.join_ok(move task)
+        merge_infer_results(move first, move rest)
+    }
+}
+
+/// Runs Full-Color Turbo YOLOv8n (`VNY80006`) over `Video<Rgb24>` frames from already-read bytes.
+pub fn run_aot_yolo_rgb_pool_bytes(
+    raw_bytes: [u8],
+    infer_log_path: str,
+    size: u64,
+    workers: u32,
+    threads: u32,
+    metrics_enabled: bool,
+    ready: std.sync.Channel<Video<Rgb24>>,
+    free: std.sync.Channel<Video<Rgb24>>,
+) -> (InferStats, StageMetrics) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    defer FrameEdge.close_all(ready, free)
+    let weights = YoloRgbWeights.from_bytes(raw_bytes)?
+    let log_enabled = !infer_log_path.is_empty()
+    let eff_threads = if threads == 0 { 1u32 } else { threads }
+    let (stats, metrics, rows) = run_aot_yolo_rgb_workers(
+        weights.data.view_of(), weights.w_off, weights.b_off,
+        size, workers, eff_threads, metrics_enabled, log_enabled, ready, free,
+    )
+    write_infer_log(infer_log_path, move rows)?
+    (stats, metrics)
+}
+
+priv fn run_aot_yolo_rgb_det_worker(
+    w24: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    size: u64,
+    threads: u32,
+    det_ready: std.sync.Channel<RgbInferJob>,
+    post_ready: std.sync.Channel<RgbDetResult>,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    let scratch = YoloTurboScratch.new(size)
+    let raw_cap = if threads <= 1 { 1u64 } else if threads >= 4 { threads.to_u64() * 2 } else { threads.to_u64() }
+    let pool_cap = if raw_cap > 8 { 8u64 } else { raw_cap }
+    let ts_pool = std.sync.Channel.new<TurboThreadScratch>(pool_cap)
+    defer std.sync.Channel.release(move ts_pool)
+    let stem_pool = std.sync.Channel.new<RgbStemScratch>(pool_cap)
+    defer std.sync.Channel.release(move stem_pool)
+    for _ in 0u64..pool_cap {
+        let _ = ts_pool.try_send(TurboThreadScratch.new(size))
+        let _ = stem_pool.try_send(RgbStemScratch.new(size))
+    }
+    let tables = NormTables.imagenet()
+    let cached_w = 0u64
+    let cached_h = 0u64
+    let lb_new_w = 0u64
+    let lb_new_h = 0u64
+    let lb_pad_x = 0u64
+    let lb_pad_y = 0u64
+    let lb_scale = 1.0
+    let x_lut: Vec<u64> = []
+    let y_lut: Vec<u64> = []
+
+    loop {
+        let job = match move (try det_ready.recv()) {
+            .Ok(j) => j,
+            .Err(_) => break,
+        }
+        let seq = job.seq
+        let frame = job.frame
+        let fw = frame.width
+        let fh = frame.height
+        if fw != cached_w || fh != cached_h {
+            let sw = fw.to_f64()
+            let sh = fh.to_f64()
+            let s_f = size.to_f64()
+            let sx = s_f / sw
+            let sy = s_f / sh
+            lb_scale = if sx < sy { sx } else { sy }
+            lb_new_w = (sw * lb_scale + 0.5).to_u64()
+            lb_new_h = (sh * lb_scale + 0.5).to_u64()
+            lb_pad_x = (size - lb_new_w) / 2
+            lb_pad_y = (size - lb_new_h) / 2
+            x_lut = build_resize_lut(fw, lb_new_w)
+            y_lut = build_resize_lut(fh, lb_new_h)
+            cached_w = fw
+            cached_h = fh
+        }
+        let t0 = std.sys.Clock.now()
+        let p2_len = scratch.p2.len()
+        fused_stem_m0_m1_turbo_rgb24(
+            frame.data.view_of(), frame.stride, size,
+            lb_new_w, lb_new_h, lb_pad_x, lb_pad_y,
+            x_lut.view_of(), y_lut.view_of(), tables.gray,
+            w24, w_off, b_off, mut scratch.p2.slice_mut(0, p2_len),
+            stem_pool, threads,
+        )
+        let dets = yolov8_turbo_forward_detect_from_p2(
+            w24, w_off, b_off, mut scratch, ts_pool,
+            fw, fh, lb_scale, lb_pad_x, lb_pad_y, threads,
+        )
+        let t2 = std.sys.Clock.now()
+        let res = RgbDetResult {
+            seq,
+            frame,
+            has_dets: true,
+            dets,
+            pre_ns: 0u64,
+            inf_ns: t2 - t0,
+        }
+        if !(post_ready.send(move res) is .Ok(_)) { break }
+    }
+}
+
+priv fn run_aot_yolo_rgb_det_workers(
+    w24: [f32],
+    w_off: [u64; 63],
+    b_off: [u64; 63],
+    size: u64,
+    workers: u32,
+    threads: u32,
+    det_ready: std.sync.Channel<RgbInferJob>,
+    post_ready: std.sync.Channel<RgbDetResult>,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    if workers <= 1 {
+        run_aot_yolo_rgb_det_worker(w24, w_off, b_off, size, threads, det_ready, post_ready)
+        return
+    }
+    scope {
+        let task = fork { run_aot_yolo_rgb_det_worker(w24, w_off, b_off, size, threads, det_ready, post_ready) }
+        run_aot_yolo_rgb_det_workers(w24, w_off, b_off, size, workers - 1, threads, det_ready, post_ready)
+        std.tasks.Task.join_ok(move task)
+    }
+}
+
+/// Runs Full-Color Turbo YOLOv8n (`VNY80006`) forwarding owned `Video<Rgb24>` frames
+/// and `DetBox`es to `post_ready` for ordered tracking and color OSD rendering.
+pub fn run_aot_yolo_rgb_det_pool_bytes(
+    raw_bytes: [u8],
+    size: u64,
+    workers: u32,
+    threads: u32,
+    det_ready: std.sync.Channel<RgbInferJob>,
+    post_ready: std.sync.Channel<RgbDetResult>,
+) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    let weights = YoloRgbWeights.from_bytes(raw_bytes)?
+    let eff_threads = if threads == 0 { 1u32 } else { threads }
+    run_aot_yolo_rgb_det_workers(
+        weights.data.view_of(), weights.w_off, weights.b_off,
+        size, workers, eff_threads, det_ready, post_ready,
+    )
+}
+
+// --- Gray8-Fallback Workers on `Video<Rgb24>` (`VNY80004` Turbo & `VNY80005` vpmaddwd) ---
+
+priv fn run_aot_yolo_gray_fallback_det_worker(
+    use_vpmadd: bool,
+    w_f32: [f32],
+    w_i16: [i16],
+    neg_sw: [f32],
+    w_off: [u64; 63],
+    s_off: [u64; 63],
+    b_off: [u64; 63],
+    size: u64,
+    threads: u32,
+    det_ready: std.sync.Channel<RgbInferJob>,
+    post_ready: std.sync.Channel<RgbDetResult>,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    let scratch = YoloTurboScratch.new(size)
+    let raw_cap = if threads <= 1 { 1u64 } else if threads >= 4 { threads.to_u64() * 2 } else { threads.to_u64() }
+    let pool_cap = if raw_cap > 8 { 8u64 } else { raw_cap }
+    let ts_pool = std.sync.Channel.new<TurboThreadScratch>(pool_cap)
+    defer std.sync.Channel.release(move ts_pool)
+    for _ in 0u64..pool_cap {
+        let _ = ts_pool.try_send(TurboThreadScratch.new(size))
+    }
+    let tables = NormTables.imagenet()
+    let gray_pool = FramePool.new(Gray8 {})
+    let gray_buf = FramePool.take(mut gray_pool, 1, 1, 0)
+    let cached_w = 0u64
+    let cached_h = 0u64
+    let lb_new_w = 0u64
+    let lb_new_h = 0u64
+    let lb_pad_x = 0u64
+    let lb_pad_y = 0u64
+    let lb_scale = 1.0
+    let x_lut: Vec<u64> = []
+    let y_lut: Vec<u64> = []
+
+    loop {
+        let job = match move (try det_ready.recv()) {
+            .Ok(j) => j,
+            .Err(_) => break,
+        }
+        let seq = job.seq
+        let frame = job.frame
+        let fw = frame.width
+        let fh = frame.height
+        if fw != cached_w || fh != cached_h {
+            let sw = fw.to_f64()
+            let sh = fh.to_f64()
+            let s_f = size.to_f64()
+            let sx = s_f / sw
+            let sy = s_f / sh
+            lb_scale = if sx < sy { sx } else { sy }
+            lb_new_w = (sw * lb_scale + 0.5).to_u64()
+            lb_new_h = (sh * lb_scale + 0.5).to_u64()
+            lb_pad_x = (size - lb_new_w) / 2
+            lb_pad_y = (size - lb_new_h) / 2
+            x_lut = build_resize_lut(fw, lb_new_w)
+            y_lut = build_resize_lut(fh, lb_new_h)
+            FramePool.give(mut gray_pool, move gray_buf)
+            gray_buf = FramePool.take(mut gray_pool, fw, fh, 0)
+            cached_w = fw
+            cached_h = fh
+        }
+        let t0 = std.sys.Clock.now()
+        rgb24_to_gray8_into(frame, mut gray_buf)
+        let t1 = std.sys.Clock.now()
+        let p2_len = scratch.p2.len()
+        fused_stem_m0_m1_turbo_gray8(
+            gray_buf.data.view_of(), gray_buf.stride, size,
+            lb_new_w, lb_new_h, lb_pad_x, lb_pad_y,
+            x_lut.view_of(), y_lut.view_of(), tables.gray,
+            w_f32, w_off, b_off, mut scratch.p2.slice_mut(0, p2_len),
+            ts_pool, threads,
+        )
+        let dets = if use_vpmadd {
+            yolov8_vpmadd_forward_detect_from_p2(
+                w_f32, w_i16, neg_sw, w_off, s_off, b_off, mut scratch, ts_pool,
+                fw, fh, lb_scale, lb_pad_x, lb_pad_y, threads,
+            )
+        } else {
+            yolov8_turbo_forward_detect_from_p2(
+                w_f32, w_off, b_off, mut scratch, ts_pool,
+                fw, fh, lb_scale, lb_pad_x, lb_pad_y, threads,
+            )
+        }
+        let t2 = std.sys.Clock.now()
+        let res = RgbDetResult {
+            seq,
+            frame,
+            has_dets: true,
+            dets,
+            pre_ns: t1 - t0,
+            inf_ns: t2 - t1,
+        }
+        if !(post_ready.send(move res) is .Ok(_)) { break }
+    }
+    FramePool.give(mut gray_pool, move gray_buf)
+}
+
+priv fn run_aot_yolo_gray_fallback_det_workers(
+    use_vpmadd: bool,
+    w_f32: [f32],
+    w_i16: [i16],
+    neg_sw: [f32],
+    w_off: [u64; 63],
+    s_off: [u64; 63],
+    b_off: [u64; 63],
+    size: u64,
+    workers: u32,
+    threads: u32,
+    det_ready: std.sync.Channel<RgbInferJob>,
+    post_ready: std.sync.Channel<RgbDetResult>,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    if workers <= 1 {
+        run_aot_yolo_gray_fallback_det_worker(use_vpmadd, w_f32, w_i16, neg_sw, w_off, s_off, b_off, size, threads, det_ready, post_ready)
+        return
+    }
+    scope {
+        let task = fork { run_aot_yolo_gray_fallback_det_worker(use_vpmadd, w_f32, w_i16, neg_sw, w_off, s_off, b_off, size, threads, det_ready, post_ready) }
+        run_aot_yolo_gray_fallback_det_workers(use_vpmadd, w_f32, w_i16, neg_sw, w_off, s_off, b_off, size, workers - 1, threads, det_ready, post_ready)
+        std.tasks.Task.join_ok(move task)
+    }
+}
+
+priv fn run_aot_yolo_gray_fallback_worker(
+    use_vpmadd: bool,
+    w_f32: [f32],
+    w_i16: [i16],
+    neg_sw: [f32],
+    w_off: [u64; 63],
+    s_off: [u64; 63],
+    b_off: [u64; 63],
+    size: u64,
+    threads: u32,
+    metrics_enabled: bool,
+    log_enabled: bool,
+    ready: std.sync.Channel<Video<Rgb24>>,
+    free: std.sync.Channel<Video<Rgb24>>,
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let scratch = YoloTurboScratch.new(size)
+    let raw_cap = if threads <= 1 { 1u64 } else if threads >= 4 { threads.to_u64() * 2 } else { threads.to_u64() }
+    let pool_cap = if raw_cap > 8 { 8u64 } else { raw_cap }
+    let ts_pool = std.sync.Channel.new<TurboThreadScratch>(pool_cap)
+    defer std.sync.Channel.release(move ts_pool)
+    for _ in 0u64..pool_cap {
+        let _ = ts_pool.try_send(TurboThreadScratch.new(size))
+    }
+    let tables = NormTables.imagenet()
+    let gray_pool = FramePool.new(Gray8 {})
+    let gray_buf = FramePool.take(mut gray_pool, 1, 1, 0)
+    let cached_w = 0u64
+    let cached_h = 0u64
+    let lb_new_w = 0u64
+    let lb_new_h = 0u64
+    let lb_pad_x = 0u64
+    let lb_pad_y = 0u64
+    let lb_scale = 1.0
+    let x_lut: Vec<u64> = []
+    let y_lut: Vec<u64> = []
+
+    let metrics = StageMetrics.new(metrics_enabled, 4096)
+    let log_rows: Vec<InferLogRow> = []
+    let frames = 0u64
+    let last_class = 0u64
+    let last_score_milli = 0i64
+    let preprocess_ns_total = 0u64
+    let infer_ns_total = 0u64
+
+    loop {
+        let .Some(frame) = FrameEdge.recv(ready) else { break }
+        let fw = frame.width
+        let fh = frame.height
+        let fpts = frame.pts_us
+        if fw != cached_w || fh != cached_h {
+            let sw = fw.to_f64()
+            let sh = fh.to_f64()
+            let s_f = size.to_f64()
+            let sx = s_f / sw
+            let sy = s_f / sh
+            lb_scale = if sx < sy { sx } else { sy }
+            lb_new_w = (sw * lb_scale + 0.5).to_u64()
+            lb_new_h = (sh * lb_scale + 0.5).to_u64()
+            lb_pad_x = (size - lb_new_w) / 2
+            lb_pad_y = (size - lb_new_h) / 2
+            x_lut = build_resize_lut(fw, lb_new_w)
+            y_lut = build_resize_lut(fh, lb_new_h)
+            FramePool.give(mut gray_pool, move gray_buf)
+            gray_buf = FramePool.take(mut gray_pool, fw, fh, 0)
+            cached_w = fw
+            cached_h = fh
+        }
+        let t0 = std.sys.Clock.now()
+        rgb24_to_gray8_into(frame, mut gray_buf)
+        FrameEdge.recycle(free, move frame)
+        let t1 = std.sys.Clock.now()
+        let p2_len = scratch.p2.len()
+        fused_stem_m0_m1_turbo_gray8(
+            gray_buf.data.view_of(), gray_buf.stride, size,
+            lb_new_w, lb_new_h, lb_pad_x, lb_pad_y,
+            x_lut.view_of(), y_lut.view_of(), tables.gray,
+            w_f32, w_off, b_off, mut scratch.p2.slice_mut(0, p2_len),
+            ts_pool, threads,
+        )
+        let dets = if use_vpmadd {
+            yolov8_vpmadd_forward_detect_from_p2(
+                w_f32, w_i16, neg_sw, w_off, s_off, b_off, mut scratch, ts_pool,
+                fw, fh, lb_scale, lb_pad_x, lb_pad_y, threads,
+            )
+        } else {
+            yolov8_turbo_forward_detect_from_p2(
+                w_f32, w_off, b_off, mut scratch, ts_pool,
+                fw, fh, lb_scale, lb_pad_x, lb_pad_y, threads,
+            )
+        }
+        let t2 = std.sys.Clock.now()
+        let pre_ns = t1 - t0
+        let inf_ns = t2 - t1
+        if dets.len() > 0 {
+            last_class = dets[0].cls
+            last_score_milli = dets[0].score_milli
+        }
+        if log_enabled {
+            log_rows.push(InferLogRow {
+                pts_us: fpts,
+                line: format_det_log_line(fpts, fw, fh, pre_ns / 1000, inf_ns / 1000, dets.view_of()),
+            })
+        }
+        preprocess_ns_total += pre_ns
+        infer_ns_total += inf_ns
+        if metrics_enabled { metrics.record(t2 - t0) }
+        frames += 1
+    }
+    FramePool.give(mut gray_pool, move gray_buf)
+    (InferStats { frames, last_class, last_score_milli, preprocess_ns_total, infer_ns_total }, metrics, log_rows)
+}
+
+priv fn run_aot_yolo_gray_fallback_workers(
+    use_vpmadd: bool,
+    w_f32: [f32],
+    w_i16: [i16],
+    neg_sw: [f32],
+    w_off: [u64; 63],
+    s_off: [u64; 63],
+    b_off: [u64; 63],
+    size: u64,
+    workers: u32,
+    threads: u32,
+    metrics_enabled: bool,
+    log_enabled: bool,
+    ready: std.sync.Channel<Video<Rgb24>>,
+    free: std.sync.Channel<Video<Rgb24>>,
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Clock, std.tasks.Tasks } {
+    if workers <= 1 {
+        return run_aot_yolo_gray_fallback_worker(
+            use_vpmadd, w_f32, w_i16, neg_sw, w_off, s_off, b_off, size, threads, metrics_enabled, log_enabled, ready, free,
+        )
+    }
+    scope {
+        let task = fork {
+            run_aot_yolo_gray_fallback_worker(
+                use_vpmadd, w_f32, w_i16, neg_sw, w_off, s_off, b_off, size, threads, metrics_enabled, log_enabled, ready, free,
+            )
+        }
+        let rest = run_aot_yolo_gray_fallback_workers(
+            use_vpmadd, w_f32, w_i16, neg_sw, w_off, s_off, b_off, size, workers - 1, threads, metrics_enabled, log_enabled, ready, free,
+        )
+        let first = std.tasks.Task.join_ok(move task)
+        merge_infer_results(move first, move rest)
+    }
+}
+
+/// Dispatches `--color --aot MODEL.veinsy` (with `--track`/`--osd`):
+/// - `VNY80006`: native 3-channel RGB24 fused stem + Turbo backbone/neck/head.
+/// - `VNY80004` / `VNY80005`: fast SIMD `rgb24_to_gray8` fallback into Turbo / vpmaddwd.
+pub fn run_aot_yolo_rgb_det_pool(
+    weights_path: str,
+    size: u64,
+    workers: u32,
+    threads: u32,
+    det_ready: std.sync.Channel<RgbInferJob>,
+    post_ready: std.sync.Channel<RgbDetResult>,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    defer std.sync.Channel.close(det_ready)
+    defer std.sync.Channel.close(post_ready)
+    let raw = try {
+        std.sys.Fs.read(weights_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("aot-yolo-rgb: failed to read weight file")
+            fail StreamError {}
+        }
+    }
+    if raw.len() >= 8 && raw[7] == 54u8 {
+        run_aot_yolo_rgb_det_pool_bytes(raw.view_of(), size, workers, threads, det_ready, post_ready)?
+        return
+    }
+    let eff_threads = if threads == 0 { 1u32 } else { threads }
+    if raw.len() >= 8 && raw[7] == 52u8 {
+        let weights = YoloTurboWeights.from_bytes(raw.view_of())?
+        let empty_i16: Vec<i16> = []
+        let empty_f32: Vec<f32> = []
+        let zero_s = [0u64; 63]
+        run_aot_yolo_gray_fallback_det_workers(
+            false, weights.data.view_of(), empty_i16.view_of(), empty_f32.view_of(),
+            weights.w_off, zero_s, weights.b_off, size, workers, eff_threads, det_ready, post_ready,
+        )
+        return
+    }
+    if raw.len() >= 8 && raw[7] == 53u8 {
+        let weights = YoloVpmaddWeights.from_bytes(raw.view_of())?
+        run_aot_yolo_gray_fallback_det_workers(
+            true, weights.data_f32.view_of(), weights.data_i16.view_of(), weights.neg_scales.view_of(),
+            weights.w_off, weights.s_off, weights.b_off, size, workers, eff_threads, det_ready, post_ready,
+        )
+        return
+    }
+    std.sys.Stdio.eprintln("aot-yolo-rgb: unsupported .veinsy magic (expected VNY80006, VNY80004, or VNY80005)")
+    fail StreamError {}
+}
+
+/// Dispatches `--color --aot MODEL.veinsy` (without `--track`/`--osd`) over `Video<Rgb24>`.
+pub fn run_aot_yolo_rgb_pool(
+    weights_path: str,
+    infer_log_path: str,
+    size: u64,
+    workers: u32,
+    threads: u32,
+    metrics_enabled: bool,
+    ready: std.sync.Channel<Video<Rgb24>>,
+    free: std.sync.Channel<Video<Rgb24>>,
+) -> (InferStats, StageMetrics) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    let raw = try {
+        std.sys.Fs.read(weights_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            FrameEdge.close_all(ready, free)
+            std.sys.Stdio.eprintln("aot-yolo-rgb: failed to read weight file")
+            fail StreamError {}
+        }
+    }
+    if raw.len() >= 8 && raw[7] == 54u8 {
+        return run_aot_yolo_rgb_pool_bytes(raw.view_of(), infer_log_path, size, workers, threads, metrics_enabled, ready, free)?
+    }
+    defer FrameEdge.close_all(ready, free)
+    let log_enabled = !infer_log_path.is_empty()
+    let eff_threads = if threads == 0 { 1u32 } else { threads }
+    if raw.len() >= 8 && raw[7] == 52u8 {
+        let weights = YoloTurboWeights.from_bytes(raw.view_of())?
+        let empty_i16: Vec<i16> = []
+        let empty_f32: Vec<f32> = []
+        let zero_s = [0u64; 63]
+        let (stats, metrics, rows) = run_aot_yolo_gray_fallback_workers(
+            false, weights.data.view_of(), empty_i16.view_of(), empty_f32.view_of(),
+            weights.w_off, zero_s, weights.b_off, size, workers, eff_threads, metrics_enabled, log_enabled, ready, free,
+        )
+        write_infer_log(infer_log_path, move rows)?
+        return (stats, metrics)
+    }
+    if raw.len() >= 8 && raw[7] == 53u8 {
+        let weights = YoloVpmaddWeights.from_bytes(raw.view_of())?
+        let (stats, metrics, rows) = run_aot_yolo_gray_fallback_workers(
+            true, weights.data_f32.view_of(), weights.data_i16.view_of(), weights.neg_scales.view_of(),
+            weights.w_off, weights.s_off, weights.b_off, size, workers, eff_threads, metrics_enabled, log_enabled, ready, free,
+        )
+        write_infer_log(infer_log_path, move rows)?
+        return (stats, metrics)
+    }
+    std.sys.Stdio.eprintln("aot-yolo-rgb: unsupported .veinsy magic (expected VNY80006, VNY80004, or VNY80005)")
+    fail StreamError {}
+}
+
+// ============================================================================
+// Native RGB24 Preprocessing & Worker Pool for `.veinsm` (`VNMG0001`) Models
+// ============================================================================
+
+/// Resizes and normalizes a `Video<Rgb24>` frame directly into a `.veinsm` NHWC
+/// `[in_h, in_w, in_c]` tensor buffer using real per-channel R, G, B values
+/// (supports ImageNet mean/std, `[0, 1]` resize, and `[0, 1]` letterbox).
+/// Allocates zero heap memory.
+pub fn preprocess_rgb24_nhwc(
+    frame: Video<Rgb24>,
+    model: GraphModel,
+    lb_new_w: u64,
+    lb_new_h: u64,
+    lb_pad_x: u64,
+    lb_pad_y: u64,
+    x_lut: [u64],
+    y_lut: [u64],
+    mut dst: [f32],
+) {
+    let h = model.in_h
+    let w = model.in_w
+    let c = model.in_c
+    if model.pre_mode == GRAPH_PRE_LETTERBOX_01 {
+        let pad_val = 114.0f32 / 255.0f32
+        for dy in 0u64..h {
+            let out_row = dy * w * c
+            if dy < lb_pad_y || dy >= lb_pad_y + lb_new_h {
+                for i in 0u64..(w * c) { dst[out_row + i] = pad_val }
+            } else {
+                let src_row = y_lut[dy - lb_pad_y] * frame.stride
+                for dx in 0u64..lb_pad_x {
+                    for ch in 0u64..c { dst[out_row + dx * c + ch] = pad_val }
+                }
+                for lx in 0u64..lb_new_w {
+                    let sp = src_row + x_lut[lx] * 3
+                    let o = out_row + (lb_pad_x + lx) * c
+                    if c == 1 {
+                        let r = frame.data[sp].to_u64()
+                        let g = frame.data[sp + 1].to_u64()
+                        let b = frame.data[sp + 2].to_u64()
+                        let yv = (r * 77 + g * 150 + b * 29 + 128) >> 8
+                        dst[o] = model.norm_gray[yv]
+                    } else {
+                        dst[o] = model.norm_gray[frame.data[sp].to_u64()]
+                        dst[o + 1] = model.norm_gray[frame.data[sp + 1].to_u64()]
+                        dst[o + 2] = model.norm_gray[frame.data[sp + 2].to_u64()]
+                    }
+                }
+                for dx in (lb_pad_x + lb_new_w)..w {
+                    for ch in 0u64..c { dst[out_row + dx * c + ch] = pad_val }
+                }
+            }
+        }
+        return
+    }
+    if c == 1 {
+        let out_i = 0u64
+        for dy in 0u64..h {
+            let src_row = y_lut[dy] * frame.stride
+            for dx in 0u64..w {
+                let sp = src_row + x_lut[dx] * 3
+                let r = frame.data[sp].to_u64()
+                let g = frame.data[sp + 1].to_u64()
+                let b = frame.data[sp + 2].to_u64()
+                let yv = (r * 77 + g * 150 + b * 29 + 128) >> 8
+                dst[out_i] = model.norm_gray[yv]
+                out_i += 1
+            }
+        }
+    } else if model.pre_mode == GRAPH_PRE_RESIZE_IMAGENET {
+        let out_i = 0u64
+        for dy in 0u64..h {
+            let src_row = y_lut[dy] * frame.stride
+            for dx in 0u64..w {
+                let sp = src_row + x_lut[dx] * 3
+                dst[out_i] = model.norm_r[frame.data[sp].to_u64()]
+                dst[out_i + 1] = model.norm_g[frame.data[sp + 1].to_u64()]
+                dst[out_i + 2] = model.norm_b[frame.data[sp + 2].to_u64()]
+                out_i += 3
+            }
+        }
+    } else {
+        let out_i = 0u64
+        for dy in 0u64..h {
+            let src_row = y_lut[dy] * frame.stride
+            for dx in 0u64..w {
+                let sp = src_row + x_lut[dx] * 3
+                dst[out_i] = model.norm_gray[frame.data[sp].to_u64()]
+                dst[out_i + 1] = model.norm_gray[frame.data[sp + 1].to_u64()]
+                dst[out_i + 2] = model.norm_gray[frame.data[sp + 2].to_u64()]
+                out_i += 3
+            }
+        }
+    }
+}
+
+priv fn take_rgb_graph_slot(sc: GraphScratch, idx: u64) -> Vec<f32> {
+    match move sc.slot_ch[idx].try_recv() {
+        .Ok(v) => v,
+        .Err(_) => alloc_zeros_f32(16),
+    }
+}
+
+priv fn put_rgb_graph_slot(sc: GraphScratch, idx: u64, move v: Vec<f32>) {
+    let _ = sc.slot_ch[idx].try_send(move v)
+}
+
+priv fn run_aot_graph_rgb_worker(
+    model: GraphModel,
+    threads: u32,
+    metrics_enabled: bool,
+    log_enabled: bool,
+    ready: std.sync.Channel<Video<Rgb24>>,
+    free: std.sync.Channel<Video<Rgb24>>,
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let sc = GraphScratch.new(model.slot_elems.view_of())
+    defer GraphScratch.release(move sc)
+    let raw_cap = if threads <= 1 { 1u64 } else if threads >= 4 { threads.to_u64() * 2 } else { threads.to_u64() }
+    let pool_cap = if raw_cap > 8 { 8u64 } else { raw_cap }
+    let ts_pool = std.sync.Channel.new<GraphThreadScratch>(pool_cap)
+    defer std.sync.Channel.release(move ts_pool)
+    for _ in 0u64..pool_cap {
+        let _ = ts_pool.try_send(GraphThreadScratch.new(model.max_im2col, model.max_wino))
+    }
+
+    let cached_w = 0u64
+    let cached_h = 0u64
+    let lb_new_w = 0u64
+    let lb_new_h = 0u64
+    let lb_pad_x = 0u64
+    let lb_pad_y = 0u64
+    let lb_scale = 1.0
+    let x_lut: Vec<u64> = []
+    let y_lut: Vec<u64> = []
+
+    let metrics = StageMetrics.new(metrics_enabled, 4096)
+    let log_rows: Vec<InferLogRow> = []
+    let frames = 0u64
+    let last_class = 0u64
+    let last_score_milli = 0i64
+    let preprocess_ns_total = 0u64
+    let infer_ns_total = 0u64
+
+    loop {
+        let .Some(frame) = FrameEdge.recv(ready) else { break }
+        let fw = frame.width
+        let fh = frame.height
+        let fpts = frame.pts_us
+        if fw != cached_w || fh != cached_h {
+            if model.pre_mode == GRAPH_PRE_LETTERBOX_01 {
+                let sw = fw.to_f64()
+                let sh = fh.to_f64()
+                let sx = model.in_w.to_f64() / sw
+                let sy = model.in_h.to_f64() / sh
+                lb_scale = if sx < sy { sx } else { sy }
+                lb_new_w = (sw * lb_scale + 0.5).to_u64()
+                lb_new_h = (sh * lb_scale + 0.5).to_u64()
+                lb_pad_x = (model.in_w - lb_new_w) / 2
+                lb_pad_y = (model.in_h - lb_new_h) / 2
+                x_lut = build_resize_lut(fw, lb_new_w)
+                y_lut = build_resize_lut(fh, lb_new_h)
+            } else {
+                x_lut = build_resize_lut(fw, model.in_w)
+                y_lut = build_resize_lut(fh, model.in_h)
+            }
+            cached_w = fw
+            cached_h = fh
+        }
+        let t0 = std.sys.Clock.now()
+        let in_buf = take_rgb_graph_slot(sc, 0)
+        let in_n = in_buf.len()
+        preprocess_rgb24_nhwc(
+            frame, model, lb_new_w, lb_new_h, lb_pad_x, lb_pad_y,
+            x_lut.view_of(), y_lut.view_of(), mut in_buf.slice_mut(0, in_n),
+        )
+        put_rgb_graph_slot(sc, 0, move in_buf)
+        FrameEdge.recycle(free, move frame)
+        let t1 = std.sys.Clock.now()
+
+        if model.head_kind == GRAPH_HEAD_YOLO_DETECT {
+            let dets = graph_forward_detect(
+                model, sc, ts_pool, fw, fh, lb_scale, lb_pad_x.to_f64(), lb_pad_y.to_f64(),
+                0.28f32, 0.45, threads,
+            )
+            let t2 = std.sys.Clock.now()
+            let pre_ns = t1 - t0
+            let inf_ns = t2 - t1
+            if dets.len() > 0 {
+                last_class = dets[0].cls
+                last_score_milli = dets[0].score_milli
+            }
+            if log_enabled {
+                log_rows.push(InferLogRow {
+                    pts_us: fpts,
+                    line: format_det_log_line(fpts, fw, fh, pre_ns / 1000, inf_ns / 1000, dets.view_of()),
+                })
+            }
+            preprocess_ns_total += pre_ns
+            infer_ns_total += inf_ns
+            if metrics_enabled { metrics.record(t2 - t0) }
+        } else {
+            let (cls, score_milli) = graph_forward_classify(model, sc, ts_pool, threads)
+            let t2 = std.sys.Clock.now()
+            let pre_ns = t1 - t0
+            let inf_ns = t2 - t1
+            last_class = cls
+            last_score_milli = score_milli
+            if log_enabled {
+                log_rows.push(InferLogRow {
+                    pts_us: fpts,
+                    line: format_cls_log_line(fpts, fw, fh, pre_ns / 1000, inf_ns / 1000, cls, score_milli),
+                })
+            }
+            preprocess_ns_total += pre_ns
+            infer_ns_total += inf_ns
+            if metrics_enabled { metrics.record(t2 - t0) }
+        }
+        frames += 1
+    }
+    (InferStats { frames, last_class, last_score_milli, preprocess_ns_total, infer_ns_total }, metrics, log_rows)
+}
+
+priv fn run_aot_graph_rgb_workers(
+    model: GraphModel,
+    workers: u32,
+    threads: u32,
+    metrics_enabled: bool,
+    log_enabled: bool,
+    ready: std.sync.Channel<Video<Rgb24>>,
+    free: std.sync.Channel<Video<Rgb24>>,
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Clock, std.tasks.Tasks } {
+    if workers <= 1 {
+        return run_aot_graph_rgb_worker(model, threads, metrics_enabled, log_enabled, ready, free)
+    }
+    scope {
+        let task = fork { run_aot_graph_rgb_worker(model, threads, metrics_enabled, log_enabled, ready, free) }
+        let rest = run_aot_graph_rgb_workers(model, workers - 1, threads, metrics_enabled, log_enabled, ready, free)
+        let first = std.tasks.Task.join_ok(move task)
+        merge_infer_results(move first, move rest)
+    }
+}
+
+/// Runs any compiled `.veinsm` (`VNMG0001`) model directly on `Video<Rgb24>` frames.
+pub fn run_aot_graph_rgb_pool(
+    model_path: str,
+    infer_log_path: str,
+    workers: u32,
+    threads: u32,
+    metrics_enabled: bool,
+    ready: std.sync.Channel<Video<Rgb24>>,
+    free: std.sync.Channel<Video<Rgb24>>,
+) -> (InferStats, StageMetrics) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    defer FrameEdge.close_all(ready, free)
+    let model = GraphModel.load(model_path)?
+    let log_enabled = !infer_log_path.is_empty()
+    let eff_threads = if threads == 0 { 1u32 } else { threads }
+    let (stats, metrics, rows) = run_aot_graph_rgb_workers(
+        model, workers, eff_threads, metrics_enabled, log_enabled, ready, free,
+    )
+    write_infer_log(infer_log_path, move rows)?
+    (stats, metrics)
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "aot_yolo_rgb fused_stem_m0_m1_turbo_rgb24 preserves distinct R,G,B channels" {
+    let size = 32u64
+    let h2 = size / 4
+    let pool = FramePool.new(Rgb24 {})
+    let frame = FramePool.take(mut pool, 32, 32, 0)
+    // Fill distinct R=255, G=0, B=128 everywhere so channel-selective weights produce known outputs.
+    for px in 0u64..(32 * 32) {
+        frame.data[px * 3] = 255u8
+        frame.data[px * 3 + 1] = 0u8
+        frame.data[px * 3 + 2] = 128u8
+    }
+
+    let w_off = [0u64; 63]
+    let b_off = [0u64; 63]
+    // Layout: w0 (27*16=432), b0 (16), w1 (144*32=4608), b1 (32)
+    w_off[0] = 0
+    b_off[0] = 432
+    w_off[1] = 448
+    b_off[1] = 448 + 4608
+    let weights = alloc_zeros_f32(448 + 4608 + 32)
+    // model.0: center tap (ky=1, kx=1 -> k_spatial=4) weights:
+    //   out channel 0 reads R (c=0, ki=4*3+0=12) = 1.0
+    //   out channel 1 reads G (c=1, ki=4*3+1=13) = 1.0
+    //   out channel 2 reads B (c=2, ki=4*3+2=14) = 1.0
+    weights[12 * 16 + 0] = 1.0f32
+    weights[13 * 16 + 1] = 1.0f32
+    weights[14 * 16 + 2] = 1.0f32
+    // model.1: center tap (ky=1, kx=1 -> k_spatial=4) copies ch 0,1,2 -> out 0,1,2:
+    //   in block nb=0 (oc 0..15): ki = 4*16 + c -> w_off[1] + (64 + c) * 16 + c = 1.0
+    weights[w_off[1] + (64 + 0) * 16 + 0] = 1.0f32
+    weights[w_off[1] + (64 + 1) * 16 + 1] = 1.0f32
+    weights[w_off[1] + (64 + 2) * 16 + 2] = 1.0f32
+
+    let tables = NormTables.imagenet()
+    let x_lut = build_resize_lut(32, 32)
+    let y_lut = build_resize_lut(32, 32)
+    let p2 = alloc_zeros_f32(h2 * h2 * 32)
+    let stem_pool = std.sync.Channel.new<RgbStemScratch>(2)
+    defer std.sync.Channel.release(move stem_pool)
+    let _ = stem_pool.try_send(RgbStemScratch.new(size))
+
+    provide { std.tasks.PoolTasks } {
+        fused_stem_m0_m1_turbo_rgb24(
+            frame.data.view_of(), frame.stride, size,
+            32, 32, 0, 0, x_lut.view_of(), y_lut.view_of(), tables.gray,
+            weights.view_of(), w_off, b_off, mut p2.slice_mut(0, p2.len()),
+            stem_pool, 1,
+        )
+    }
+
+    // Center spatial position (y2=4, x2=4):
+    //   R=1.0 -> silu(1.0)=0.7311 -> silu(0.7311)=0.4937
+    //   G=0.0 -> silu(0.0)=0.0    -> silu(0.0)=0.0
+    //   B=128/255=0.5020 -> silu(0.5020)=0.3127 -> silu(0.3127)=0.1806
+    let center = (4 * h2 + 4) * 32
+    let r_out = p2[center + 0].to_f64()
+    let g_out = p2[center + 1].to_f64()
+    let b_out = p2[center + 2].to_f64()
+    assert r_out > 0.49 && r_out < 0.50
+    assert g_out > -0.001 && g_out < 0.001
+    assert b_out > 0.175 && b_out < 0.186
+}
+
+test "aot_yolo_rgb preprocess_rgb24_nhwc preserves distinct R,G,B channels with ImageNet norm" {
+    let tables = NormTables.imagenet()
+    let model = GraphModel {
+        in_h: 2, in_w: 2, in_c: 3, head_kind: GRAPH_HEAD_CLASSIFIER, pre_mode: GRAPH_PRE_RESIZE_IMAGENET,
+        num_slots: 1, out_slot: 0, out_len: 1, max_im2col: 16, max_wino: 16,
+        norm_r: tables.r, norm_g: tables.g, norm_b: tables.b, norm_gray: tables.gray,
+        slot_elems: [12u64], ops: [], data_f32: [], data_i16: [], neg_scales: [],
+    }
+    let pool = FramePool.new(Rgb24 {})
+    let frame = FramePool.take(mut pool, 2, 2, 0)
+    // Pixel (0,0): R=255, G=0, B=128
+    frame.data[0] = 255u8; frame.data[1] = 0u8; frame.data[2] = 128u8
+    let x_lut = build_resize_lut(2, 2)
+    let y_lut = build_resize_lut(2, 2)
+    let dst = alloc_zeros_f32(12)
+    preprocess_rgb24_nhwc(frame, model, 2, 2, 0, 0, x_lut.view_of(), y_lut.view_of(), mut dst.slice_mut(0, 12))
+    assert dst[0] == tables.r[255]
+    assert dst[1] == tables.g[0]
+    assert dst[2] == tables.b[128]
+}

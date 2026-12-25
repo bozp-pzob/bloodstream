@@ -36,14 +36,17 @@ MAGIC_W8 = b"VNY80002"
 MAGIC_F16 = b"VNY80003"
 MAGIC_TURBO = b"VNY80004"
 MAGIC_VPMADD = b"VNY80005"
+MAGIC_TURBO_RGB = b"VNY80006"
 
 # Detect head box branch 3x3 layers evaluated sparsely on surviving anchors.
 SPARSE_BOX_LAYERS = {45, 46, 51, 52, 57, 58}
 
 # Heavy layers (IC >= 64, OC >= 64, OC % 16 == 0, IC % 16 == 0, K <= 512) compiled
-# for 256-bit AVX2 `vpmaddwd` W11A12 ([-1023, 1023] i16 weights x [-4095, 4095] i16 acts).
+# for 256-bit AVX2 `vpmaddwd` W11A12 ([-1023, 1023] i16 weights x [-4095, 4095] i16 acts),
+# plus the 4 heavy stride-2 3x3 layers (K <= 1152) compiled to W10A12 ([-511, 511] x [-2047, 2047]).
 VPMADD_WINO_LAYERS = {15, 16, 17, 18, 22, 23, 28, 29, 37, 38, 42, 43, 48, 49, 54, 55, 60, 61}
 VPMADD_1X1_LAYERS = {7, 12, 14, 19, 21, 24, 25, 26, 27, 30, 31, 34, 36, 39, 41, 44, 50, 56, 62}
+VPMADD_S2_LAYERS = {13, 20, 35, 40}
 
 G_MAT_F4 = (
     ( 0.25,       0.0,       0.0      ),
@@ -396,6 +399,24 @@ def pack_vpmadd_1x1_i16(w: list[float], oc: int, ic: int, qmax: int = 1023) -> t
     return out, neg_scales
 
 
+def pack_vpmadd_s2_i16(w: list[float], oc: int, ic: int, qmax: int = 511) -> tuple[list[int], list[float]]:
+    """Quantize 3x3 s=2 [oc, ic, 3, 3] to symmetric W10 i16 ([-511, 511]) in NHWC K-order
+    and pack [oc/16, 9*(ic/2), 32] for direct zero-im2col 256-bit `vpmaddwd`.
+    Overflow-proof even at K=1152: 1152 * 2047 * 511 = 1.205e9 < 2^31.
+    """
+    assert oc % 16 == 0 and ic % 16 == 0
+    k_dim = 9 * ic
+    w_nhwc = [0.0] * (oc * k_dim)
+    for o in range(oc):
+        dst_o = o * k_dim
+        for ky in range(3):
+            for kx in range(3):
+                tap_off = dst_o + (ky * 3 + kx) * ic
+                for c in range(ic):
+                    w_nhwc[tap_off + c] = w[((o * ic + c) * 3 + ky) * 3 + kx]
+    return pack_vpmadd_1x1_i16(w_nhwc, oc, k_dim, qmax=qmax)
+
+
 def pack_vpmadd_wino4_i16(w: list[float], oc: int, ic: int, qmax: int = 1023) -> tuple[list[int], list[float]]:
     """Transform [oc, ic, 3, 3] via balanced F(4x4, 3x3), quantize per-(p, o) to W11 i16,
     and pack [36, oc/16, ic/2, 32] for `vpmaddwd`. Returns (packed_i16, neg_scales[36*oc]).
@@ -453,7 +474,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Compile stock YOLOv8n ONNX into pure-Blood .veinsy")
     ap.add_argument("src", nargs="?", default=".deps/models/yolov8n.onnx")
     ap.add_argument("dst", nargs="?", default=".deps/models/yolov8n.veinsy")
-    ap.add_argument("--dtype", choices=["fp32", "w8", "f16", "turbo", "vpmadd"], default="fp32")
+    ap.add_argument("--dtype", choices=["fp32", "w8", "f16", "turbo", "vpmadd", "turbo-rgb"], default="fp32")
     args = ap.parse_args()
 
     src = Path(args.src)
@@ -487,6 +508,13 @@ def main() -> None:
                 s_offsets.append(len(all_neg_s))
                 all_i16.extend(q16)
                 all_neg_s.extend(ns)
+            elif idx in VPMADD_S2_LAYERS:
+                q16, ns = pack_vpmadd_s2_i16(w_vals, oc, ic, qmax=511)
+                kinds.append(2)
+                w_offsets.append(len(all_i16))
+                s_offsets.append(len(all_neg_s))
+                all_i16.extend(q16)
+                all_neg_s.extend(ns)
             else:
                 kinds.append(0)
                 w_offsets.append(len(all_f32))
@@ -513,11 +541,12 @@ def main() -> None:
         s_bytes = struct.pack(f"<{len(all_neg_s)}f", *all_neg_s)
         total_b = len(header) + len(f32_bytes) + len(i16_bytes) + len(s_bytes)
         dst.write_bytes(bytes(header) + f32_bytes + i16_bytes + s_bytes)
-        print(f"packed {len(LAYERS)} YOLOv8n layers [vpmadd] (37 W11A12 vpmaddwd + 26 FP32), "
+        print(f"packed {len(LAYERS)} YOLOv8n layers [vpmadd] (41 vpmaddwd: 18 Wino4 + 19 1x1 + 4 s=2, 22 FP32), "
               f"{len(all_f32)} f32 + {len(all_i16)} i16 + {len(all_neg_s)} neg_scales -> {dst} ({total_b:,} bytes)")
         return
 
-    if args.dtype == "turbo":
+    if args.dtype in ("turbo", "turbo-rgb"):
+        is_rgb = args.dtype == "turbo-rgb"
         all_floats: list[float] = []
         w_offsets: list[int] = []
         b_offsets: list[int] = []
@@ -528,7 +557,10 @@ def main() -> None:
             assert b_dims == [oc], f"{pfx}.bias: expected {[oc]}, got {b_dims}"
             w_offsets.append(len(all_floats))
             if idx == 0:
-                all_floats.extend(pack_conv0_gray8(w_vals))
+                if is_rgb:
+                    all_floats.extend(pack_conv_nhwc(w_vals, oc, ic, 3))
+                else:
+                    all_floats.extend(pack_conv0_gray8(w_vals))
             elif idx in SPARSE_BOX_LAYERS:
                 all_floats.extend(pack_conv_nhwc(w_vals, oc, ic, 3))
             elif k == 3 and stride == 1:
@@ -540,13 +572,14 @@ def main() -> None:
             b_offsets.append(len(all_floats))
             all_floats.extend(b_vals)
 
-        header = bytearray(MAGIC_TURBO)
+        header = bytearray(MAGIC_TURBO_RGB if is_rgb else MAGIC_TURBO)
         header += struct.pack("<II", len(LAYERS), len(all_floats))
         for wo, bo in zip(w_offsets, b_offsets):
             header += struct.pack("<II", wo, bo)
         payload = struct.pack(f"<{len(all_floats)}f", *all_floats)
         dst.write_bytes(bytes(header) + payload)
-        print(f"packed {len(LAYERS)} YOLOv8n layers [turbo] (Gray8-stem + Winograd F(4x4,3x3) 4x24 + direct s=2 + sparse cv2), "
+        stem_desc = "RGB24-3ch-stem" if is_rgb else "Gray8-stem"
+        print(f"packed {len(LAYERS)} YOLOv8n layers [{args.dtype}] ({stem_desc} + Winograd F(4x4,3x3) 4x24 + direct s=2 + sparse cv2), "
               f"{len(all_floats)} floats -> {dst} ({len(header) + len(payload):,} bytes)")
         return
 

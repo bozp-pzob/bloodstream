@@ -4,6 +4,7 @@ namespace veins
 shareable extern service RtspOut {
     fn open(url: [u8], width: u64, height: u64, fps: u32) -> Option<std.ffi.MutPtr<u8>> = "veins_rtsp_open";
     fn push(ctx: std.ffi.MutPtr<u8>, data: [u8], width: u64, height: u64, stride: u64, pts_us: i64) -> i32 = "veins_rtsp_push";
+    fn push_rgb24(ctx: std.ffi.MutPtr<u8>, rgb: [u8], pts_us: i64) -> i32 = "veins_rtsp_sink_push_rgb24";
     fn close(ctx: std.ffi.MutPtr<u8>) -> i32 = "veins_rtsp_close";
 }
 
@@ -201,6 +202,121 @@ pub fn run_preview_sink(
     (SinkStats { frames, bytes }, metrics)
 }
 
+/// Renders a full-color `Video<Rgb24>` frame into a reusable `Bytes` buffer
+/// using true 24-bit ANSI RGB upper half-block (`▀`) cells (2 vertical RGB
+/// pixels per character cell) plus a live status line. Zero per-frame
+/// allocation once `out` is warmed.
+pub fn render_preview_rgb24_into(frame: Video<Rgb24>, cols: u64, rows: u64, number: u64, mut out: std.bytes.Bytes) {
+    out.clear()
+    let px_h = rows * 2
+    out.push_str("\x1b[H")
+    for r in 0u64..rows {
+        let y_top = (r * 2) * frame.height / px_h
+        let y_bot = (r * 2 + 1) * frame.height / px_h
+        let top_row = y_top * frame.stride
+        let bot_row = y_bot * frame.stride
+        for c in 0u64..cols {
+            let x3 = (c * frame.width / cols) * 3
+            let tp = top_row + x3
+            let bp = bot_row + x3
+            out.push_str("\x1b[38;2;")
+            out.push_u64(frame.data[tp].to_u64())
+            out.push_byte(';')
+            out.push_u64(frame.data[tp + 1].to_u64())
+            out.push_byte(';')
+            out.push_u64(frame.data[tp + 2].to_u64())
+            out.push_str(";48;2;")
+            out.push_u64(frame.data[bp].to_u64())
+            out.push_byte(';')
+            out.push_u64(frame.data[bp + 1].to_u64())
+            out.push_byte(';')
+            out.push_u64(frame.data[bp + 2].to_u64())
+            out.push_str("m\u{2580}")
+        }
+        out.push_str("\x1b[0m\n")
+    }
+    out.push_str("veins rgb24 preview frame=")
+    out.push_u64(number)
+    out.push_str(" size=")
+    out.push_u64(frame.width)
+    out.push_byte('x')
+    out.push_u64(frame.height)
+    out.push_str(" pts_us=")
+    if frame.pts_us == PTS_UNKNOWN {
+        out.push_str("unknown")
+    } else {
+        out.push_i64(frame.pts_us)
+    }
+    out.push_str("\x1b[K\n")
+}
+
+/// Concurrent full-color H.264/RTSP publishing sink stage driven by a bounded
+/// `FrameEdge<Rgb24>`. Encodes each `Video<Rgb24>` frame via cached
+/// `RGB24 -> YUV420P` + `libx264` while recycling buffers upstream.
+pub fn run_rtsp_sink_rgb24(
+    url: str,
+    width: u64,
+    height: u64,
+    metrics_enabled: bool,
+    ready: std.sync.Channel<Video<Rgb24>>,
+    free: std.sync.Channel<Video<Rgb24>>,
+) -> (SinkStats, StageMetrics) needs { RtspOut, std.sys.Clock } fails { StreamError } {
+    defer FrameEdge.close_all(ready, free)
+    let .Some(ctx) = RtspOut.open(url, width, height, 30) else { fail StreamError {} }
+    let metrics = StageMetrics.new(metrics_enabled, 4096)
+    let frames = 0u64
+    let bytes = 0u64
+    let failed = false
+    loop {
+        let .Some(frame) = FrameEdge.recv(ready) else { break }
+        let before = if metrics_enabled { std.sys.Clock.now() } else { 0u64 }
+        let rc = RtspOut.push_rgb24(ctx, frame.data, frame.pts_us)
+        let flen = frame.data.len()
+        FrameEdge.recycle(free, move frame)
+        if rc < 0 {
+            failed = true
+            break
+        }
+        if metrics_enabled {
+            metrics.record(std.sys.Clock.now() - before)
+        }
+        frames += 1
+        bytes += flen
+    }
+    let close_rc = RtspOut.close(ctx)
+    if failed || close_rc < 0 { fail StreamError {} }
+    (SinkStats { frames, bytes }, metrics)
+}
+
+/// Concurrent full-color 24-bit ANSI half-block terminal preview sink stage
+/// driven by a bounded `FrameEdge<Rgb24>`.
+pub fn run_preview_sink_rgb24(
+    cols: u64,
+    rows: u64,
+    metrics_enabled: bool,
+    ready: std.sync.Channel<Video<Rgb24>>,
+    free: std.sync.Channel<Video<Rgb24>>,
+) -> (SinkStats, StageMetrics) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    defer FrameEdge.close_all(ready, free)
+    let metrics = StageMetrics.new(metrics_enabled, 4096)
+    let buf = std.bytes.Bytes.with_capacity(cols * rows * 44 + 128)
+    let frames = 0u64
+    let bytes = 0u64
+    loop {
+        let .Some(frame) = FrameEdge.recv(ready) else { break }
+        let before = if metrics_enabled { std.sys.Clock.now() } else { 0u64 }
+        frames += 1
+        bytes += frame.data.len()
+        render_preview_rgb24_into(frame, cols, rows, frames, mut buf)
+        FrameEdge.recycle(free, move frame)
+        std.sys.Stdio.write_out(buf.view_of())?
+        if metrics_enabled {
+            metrics.record(std.sys.Clock.now() - before)
+        }
+    }
+    (SinkStats { frames, bytes }, metrics)
+}
+
 test "sink spec parses fake, preview, rtsp, and file sinks" {
     assert parse_sink_spec("fake")? == .Fake
     assert parse_sink_spec("null")? == .Fake
@@ -247,4 +363,31 @@ test "preview sink renders ansi truecolor half-blocks with zero steady-state all
     assert text.contains("\x1b[38;2;200;200;200;48;2;200;200;200m\u{2580}")
     assert text.contains("\x1b[38;2;40;40;40;48;2;40;40;40m\u{2580}")
     assert text.contains("veins preview frame=3 size=8x8 pts_us=12345")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn render_preview_rgb24_zero_alloc(frame: Video<Rgb24>, mut buf: std.bytes.Bytes) {
+    render_preview_rgb24_into(frame, 8, 4, 5, mut buf)
+}
+
+test "preview sink rgb24 renders true 24-bit color half-blocks with zero steady-state allocs" {
+    let pool = FramePool.new(Rgb24 {})
+    let frame = FramePool.take(mut pool, 8, 8, 54321)
+    for y in 0u64..8 {
+        for x in 0u64..8 {
+            let p = (y * 8 + x) * 3
+            if y < 4 {
+                frame.data[p] = 250u8; frame.data[p + 1] = 80u8; frame.data[p + 2] = 20u8
+            } else {
+                frame.data[p] = 10u8; frame.data[p + 1] = 190u8; frame.data[p + 2] = 240u8
+            }
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    render_preview_rgb24_into(frame, 8, 4, 1, mut buf)
+    render_preview_rgb24_zero_alloc(frame, mut buf)
+    let text = buf.to_str()?
+    assert text.contains("\x1b[38;2;250;80;20;48;2;250;80;20m\u{2580}")
+    assert text.contains("\x1b[38;2;10;190;240;48;2;10;190;240m\u{2580}")
+    assert text.contains("veins rgb24 preview frame=5 size=8x8 pts_us=54321")
 }

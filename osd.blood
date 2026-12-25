@@ -10,8 +10,8 @@ pub struct Rgb {
 
 /// Companion namespace for the Pure-Blood SIMD On-Screen Display (`nvdsosd` equivalent).
 /// Renders crisp 2px bounding boxes, embedded 5x7 ASCII bitmap labels, trajectory
-/// trail dots, and a translucent HUD bar in-place on `Video<Gray8>` and `Video<RGBA>`
-/// with zero heap allocations.
+/// trail dots, and a translucent HUD bar in-place on `Video<Gray8>`, `Video<Rgb24>`,
+/// and `Video<RGBA>` with zero heap allocations.
 @derive(Copy)
 pub struct Osd {}
 
@@ -622,6 +622,188 @@ pub fn Osd.draw_rgba(mut frame: Video<RGBA>, tracks: [TrackedBox], fps_tenths: u
 }
 
 // ============================================================================
+// Rgb24 Drawing Primitives (Pure-Blood AVX2 SIMD, Zero Heap Allocations)
+// ============================================================================
+
+priv fn simd_fill_rgb24_span(mut data: [u8], off: u64, px_len: u64, c: Rgb) {
+    let r = c.r
+    let g = c.g
+    let b = c.b
+    // 32 packed RGB24 pixels = 96 bytes = 3 contiguous u8x32 AVX2 vectors.
+    let v0 = std.simd.u8x32.from_array([
+        r, g, b, r, g, b, r, g, b, r, g, b, r, g, b, r,
+        g, b, r, g, b, r, g, b, r, g, b, r, g, b, r, g,
+    ])
+    let v1 = std.simd.u8x32.from_array([
+        b, r, g, b, r, g, b, r, g, b, r, g, b, r, g, b,
+        r, g, b, r, g, b, r, g, b, r, g, b, r, g, b, r,
+    ])
+    let v2 = std.simd.u8x32.from_array([
+        g, b, r, g, b, r, g, b, r, g, b, r, g, b, r, g,
+        b, r, g, b, r, g, b, r, g, b, r, g, b, r, g, b,
+    ])
+    let i = 0u64
+    while px_len - i >= 32 {
+        let p = off + i * 3
+        std.simd.u8x32.store_slice(v0, mut data, p)
+        std.simd.u8x32.store_slice(v1, mut data, p + 32)
+        std.simd.u8x32.store_slice(v2, mut data, p + 64)
+        i += 32
+    }
+    while i < px_len {
+        let p = off + i * 3
+        data[p] = r
+        data[p + 1] = g
+        data[p + 2] = b
+        i += 1
+    }
+}
+
+priv fn simd_darken_rgb24_span(mut data: [u8], off: u64, px_len: u64, amount: u8) {
+    // Every byte in RGB24 is an R, G, or B channel, so saturating subtract
+    // runs at full 32 bytes/iter AVX2 speed with zero alpha masking overhead.
+    simd_darken_gray8_span(mut data, off, px_len * 3, amount)
+}
+
+priv fn rgb24_fill_rect(mut frame: Video<Rgb24>, x1: u64, y1: u64, x2: u64, y2: u64, c: Rgb) {
+    let cx1 = if x1 > frame.width { frame.width } else { x1 }
+    let cy1 = if y1 > frame.height { frame.height } else { y1 }
+    let cx2 = if x2 > frame.width { frame.width } else { x2 }
+    let cy2 = if y2 > frame.height { frame.height } else { y2 }
+    if cx2 <= cx1 || cy2 <= cy1 { return }
+    let px_span = cx2 - cx1
+    let dlen = frame.data.len()
+    for y in cy1..cy2 {
+        simd_fill_rgb24_span(mut frame.data.slice_mut(0, dlen), y * frame.stride + cx1 * 3, px_span, c)
+    }
+}
+
+priv fn rgb24_darken_rect(mut frame: Video<Rgb24>, x1: u64, y1: u64, x2: u64, y2: u64, amount: u8) {
+    let cx1 = if x1 > frame.width { frame.width } else { x1 }
+    let cy1 = if y1 > frame.height { frame.height } else { y1 }
+    let cx2 = if x2 > frame.width { frame.width } else { x2 }
+    let cy2 = if y2 > frame.height { frame.height } else { y2 }
+    if cx2 <= cx1 || cy2 <= cy1 { return }
+    let px_span = cx2 - cx1
+    let dlen = frame.data.len()
+    for y in cy1..cy2 {
+        simd_darken_rgb24_span(mut frame.data.slice_mut(0, dlen), y * frame.stride + cx1 * 3, px_span, amount)
+    }
+}
+
+priv fn rgb24_draw_rect_outline(mut frame: Video<Rgb24>, x1: u64, y1: u64, x2: u64, y2: u64, thickness: u64, c: Rgb) {
+    if x2 <= x1 || y2 <= y1 || thickness == 0 { return }
+    let t = thickness
+    let top_y2 = if y1 + t < y2 { y1 + t } else { y2 }
+    let bot_y1 = if y2 > y1 + t { y2 - t } else { y1 }
+    let left_x2 = if x1 + t < x2 { x1 + t } else { x2 }
+    let right_x1 = if x2 > x1 + t { x2 - t } else { x1 }
+    rgb24_fill_rect(mut frame, x1, y1, x2, top_y2, c)
+    rgb24_fill_rect(mut frame, x1, bot_y1, x2, y2, c)
+    rgb24_fill_rect(mut frame, x1, top_y2, left_x2, bot_y1, c)
+    rgb24_fill_rect(mut frame, right_x1, top_y2, x2, bot_y1, c)
+}
+
+priv fn rgb24_draw_text(mut frame: Video<Rgb24>, x0: u64, y0: u64, text: [u8], c: Rgb) {
+    for ci in 0u64..text.len() {
+        let gx = x0 + ci * 6
+        if gx >= frame.width { break }
+        let bits = glyph_5x7(text[ci])
+        if bits == 0 { continue }
+        for r in 0u64..7 {
+            let py = y0 + r
+            if py >= frame.height { break }
+            let row_bits = (bits >> (r * 5)) & 31u64
+            if row_bits == 0 { continue }
+            let row_off = py * frame.stride
+            for col in 0u64..5 {
+                let px = gx + col
+                if px >= frame.width { break }
+                if ((row_bits >> (4 - col)) & 1u64) != 0 {
+                    let p = row_off + px * 3
+                    frame.data[p] = c.r
+                    frame.data[p + 1] = c.g
+                    frame.data[p + 2] = c.b
+                }
+            }
+        }
+    }
+}
+
+/// Renders full-color live OSD annotations (per-class vivid 2px color boxes
+/// with 1px dark outer hairline, colored 5x7 label pills with adaptive contrast
+/// text, trajectory trail dots, and dark translucent top-left HUD bar)
+/// in-place on `Video<Rgb24>` with zero heap allocations.
+pub fn Osd.draw_rgb24(mut frame: Video<Rgb24>, tracks: [TrackedBox], fps_tenths: u64) {
+    let w = frame.width
+    let h = frame.height
+    if w == 0 || h == 0 || frame.data.len() < h * frame.stride { return }
+
+    let dark = Rgb { r: 16, g: 16, b: 18 }
+    let white = Rgb { r: 250, g: 250, b: 252 }
+    let label_buf = [0u8; 64]
+    let valid_objs = 0u64
+    for ti in 0u64..tracks.len() {
+        let b = tracks[ti]
+        if b.x2 <= b.x1 || b.y2 <= b.y1 { continue }
+        let x1 = clamp_coord(b.x1, w)
+        let y1 = clamp_coord(b.y1, h)
+        let x2 = clamp_coord(b.x2, w)
+        let y2 = clamp_coord(b.y2, h)
+        if x2 <= x1 || y2 <= y1 { continue }
+        valid_objs += 1
+
+        let color = osd_class_color(b.cls)
+
+        // 1. Trajectory trail dots (3x3 class-colored dots)
+        if b.trail_len > 1 {
+            for pi in 0u64..b.trail_len {
+                let (px_i, py_i) = TrackedBox.trail_point(b, pi)
+                if px_i < 0 || py_i < 0 { continue }
+                let px = px_i.to_u64()
+                let py = py_i.to_u64()
+                if px >= w || py >= h { continue }
+                let dx1 = if px > 0 { px - 1 } else { 0u64 }
+                let dy1 = if py > 0 { py - 1 } else { 0u64 }
+                let dx2 = if px + 2 <= w { px + 2 } else { w }
+                let dy2 = if py + 2 <= h { py + 2 } else { h }
+                rgb24_fill_rect(mut frame, dx1, dy1, dx2, dy2, color)
+            }
+        }
+
+        // 2. Crisp 2px class-colored bounding box border with 1px dark outer hairline
+        let ox1 = if x1 > 0 { x1 - 1 } else { 0u64 }
+        let oy1 = if y1 > 0 { y1 - 1 } else { 0u64 }
+        let ox2 = if x2 < w { x2 + 1 } else { w }
+        let oy2 = if y2 < h { y2 + 1 } else { h }
+        rgb24_draw_rect_outline(mut frame, ox1, oy1, ox2, oy2, 1, dark)
+        rgb24_draw_rect_outline(mut frame, x1, y1, x2, y2, 2, color)
+
+        // 3. Colored label pill above box with adaptive black/white text contrast
+        let label_len = format_track_label(b, mut label_buf)
+        let pill_w = label_len * 6 + 4
+        let pill_h = 11u64
+        let pill_x = if x1 + pill_w <= w { x1 } else if pill_w <= w { w - pill_w } else { 0u64 }
+        let pill_y = if y1 >= pill_h { y1 - pill_h } else if y1 + pill_h <= h { y1 } else { 0u64 }
+        let pill_x2 = if pill_x + pill_w <= w { pill_x + pill_w } else { w }
+        let pill_y2 = if pill_y + pill_h <= h { pill_y + pill_h } else { h }
+        rgb24_fill_rect(mut frame, pill_x, pill_y, pill_x2, pill_y2, color)
+        let luma = color.r.to_u64() * 77 + color.g.to_u64() * 150 + color.b.to_u64() * 29
+        let fg = if luma > 34000 { dark } else { white }
+        rgb24_draw_text(mut frame, pill_x + 2, pill_y + 2, label_buf[0..label_len], fg)
+    }
+
+    // 4. Top-left translucent dark HUD bar: "VEINS | 79.2 FPS | 1 OBJ"
+    let hud_buf = [0u8; 64]
+    let hud_len = format_hud_text(fps_tenths, valid_objs, mut hud_buf)
+    let hud_w = hud_len * 6 + 12
+    let hud_x2 = if hud_w <= w { hud_w } else { w }
+    let hud_y2 = if 15u64 <= h { 15u64 } else { h }
+    rgb24_darken_rect(mut frame, 0, 0, hud_x2, hud_y2, 175u8)
+    rgb24_draw_text(mut frame, 6, 4, hud_buf[0..hud_len], white)
+}
+
+// ============================================================================
 // Unit Tests
 // ============================================================================
 
@@ -748,4 +930,53 @@ test "osd draw_gray8 and draw_rgba allocate zero heap memory" {
     let c0 = osd_class_color(0)
     let p0 = (20 * 160 + 12) * 4
     assert rframe.data[p0] == c0.r && rframe.data[p0 + 1] == c0.g && rframe.data[p0 + 2] == c0.b
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_osd_rgb24_zero_alloc(mut frame: Video<Rgb24>, tracks: [TrackedBox]) {
+    Osd.draw_rgb24(mut frame, tracks, 792)
+}
+
+test "osd draw_rgb24 renders full-color boxes, pills, trails, hud with zero allocs" {
+    let pool = FramePool.new(Rgb24 {})
+    let frame = FramePool.take(mut pool, 200, 120, 0)
+    for i in 0u64..frame.data.len() { frame.data[i] = 185u8 }
+
+    let tracks: Vec<TrackedBox> = [
+        TrackedBox {
+            track_id: 1,
+            cls: 0,
+            score_milli: 860,
+            x1: 30,
+            y1: 24,
+            x2: 140,
+            y2: 96,
+            age: 4,
+            hits: 4,
+            time_since_update: 0,
+            trail_len: 3,
+            trail_head: 3,
+            trail_x: [75, 80, 85, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            trail_y: [55, 58, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        },
+        TrackedBox.from_det(DetBox { cls: 2, score_milli: 770, x1: -20, y1: 60, x2: 15, y2: 80 }),
+        TrackedBox.from_det(DetBox { cls: 7, score_milli: 910, x1: 185, y1: 105, x2: 230, y2: 140 }),
+    ]
+
+    run_osd_rgb24_zero_alloc(mut frame, tracks.view_of())
+
+    let c0 = osd_class_color(0)
+    // Verify 2px class-colored border (wide span exercises 96-byte AVX2 fill loop)
+    let p_tl = (24 * 200 + 30) * 3
+    let p_in = (25 * 200 + 100) * 3
+    assert frame.data[p_tl] == c0.r && frame.data[p_tl + 1] == c0.g && frame.data[p_tl + 2] == c0.b
+    assert frame.data[p_in] == c0.r && frame.data[p_in + 1] == c0.g && frame.data[p_in + 2] == c0.b
+    // Verify 1px dark outer hairline at (29, 23)
+    let p_out = (23 * 200 + 29) * 3
+    assert frame.data[p_out] == 16u8 && frame.data[p_out + 1] == 16u8 && frame.data[p_out + 2] == 18u8
+    // Verify trail dot at (85, 60)
+    let p_tr = (60 * 200 + 85) * 3
+    assert frame.data[p_tr] == c0.r && frame.data[p_tr + 1] == c0.g && frame.data[p_tr + 2] == c0.b
+    // Verify HUD bar darkened RGB24 background at (0, 0): 185 - 175 = 10
+    assert frame.data[0] == 10u8 && frame.data[1] == 10u8 && frame.data[2] == 10u8
 }

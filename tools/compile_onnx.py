@@ -74,6 +74,13 @@ OP_GEMM = 14
 OP_ACT = 15
 OP_YOLO_DETECT_SCALE = 16
 OP_CONV_DW_GENERAL = 17
+OP_CONV3X3_S2_DIRECT_4X24 = 18
+OP_FUSED_UP2X_CONCAT_1X1_4X24 = 19
+OP_FUSED_UP2X_CONCAT_1X1_VPMADD = 20
+OP_FUSED_CONCAT2_1X1_4X24 = 21
+OP_FUSED_CONCAT2_1X1_VPMADD = 22
+OP_YOLO_SPARSE_DETECT_SCALE = 23
+OP_CONV3X3_S2_DIRECT_VPMADD = 24
 
 G_MAT_F4 = (
     ( 0.25,       0.0,       0.0      ),
@@ -549,6 +556,51 @@ def pack_vpmadd_wino4_i16(w: list[float], oc: int, ic: int, qmax: int = 1023) ->
     return out, neg_scales
 
 
+def pack_vpmadd_s2_i16(w: list[float], oc: int, ic: int, qmax: int = 511) -> tuple[list[int], list[float]]:
+    """Quantize 3x3 s=2 [oc, ic, 3, 3] to W10 i16 ([-511, 511]) in NHWC K-order
+    and pack [oc/16, 9*(ic/2), 32] for direct zero-im2col 256-bit vpmaddwd.
+    Overflow-proof even at K=1152: 1152 * 2047 * 511 = 1.205e9 < 2^31.
+    """
+    assert oc % 16 == 0 and ic % 16 == 0
+    k_dim = 9 * ic
+    if np is not None:
+        arr = np.asarray(w, dtype=np.float64).reshape(oc, ic, 3, 3)
+        w_nhwc = np.transpose(arr, (0, 2, 3, 1)).reshape(oc, k_dim)
+        amax = np.max(np.abs(w_nhwc), axis=1)
+        scale = np.where(amax > 1e-12, amax / float(qmax), 1.0)
+        q = np.clip(np.rint(w_nhwc / scale[:, None]), -qmax, qmax).astype(np.int16)
+        kp = k_dim // 2
+        q_blk = q.reshape(oc // 16, 2, 8, kp, 2)
+        packed = np.transpose(q_blk, (0, 3, 1, 2, 4)).reshape(-1)
+        neg_scales = (-scale).astype(np.float32)
+        return packed.tolist(), neg_scales.tolist()
+
+    w_nhwc = [0.0] * (oc * k_dim)
+    for o in range(oc):
+        dst_o = o * k_dim
+        for ky in range(3):
+            for kx in range(3):
+                tap_off = dst_o + (ky * 3 + kx) * ic
+                for c in range(ic):
+                    w_nhwc[tap_off + c] = w[((o * ic + c) * 3 + ky) * 3 + kx]
+    return pack_vpmadd_1x1_i16(w_nhwc, oc, k_dim, qmax=qmax)
+
+
+def reorder_1x1_weights_ab(w: list[float], oc: int, c_first: int, c_second: int) -> list[float]:
+    """Swap input channel order of 1x1 [oc, c_first + c_second] -> [oc, c_second + c_first]."""
+    ic = c_first + c_second
+    if np is not None:
+        arr = np.asarray(w, dtype=np.float32).reshape(oc, ic)
+        swapped = np.concatenate([arr[:, c_first:], arr[:, :c_first]], axis=1)
+        return swapped.reshape(-1).tolist()
+    out = [0.0] * (oc * ic)
+    for o in range(oc):
+        src = o * ic
+        out[src:src + c_second] = w[src + c_first:src + ic]
+        out[src + c_second:src + ic] = w[src:src + c_first]
+    return out
+
+
 def pack_dw_kc(w: list[float], c: int, kh: int, kw: int) -> list[float]:
     """Pack depthwise [C, 1, kh, kw] -> [kh*kw, C] for contiguous AVX2 vector streaming."""
     kk = kh * kw
@@ -788,7 +840,15 @@ def compile_onnx_to_veinsm(
     consumers = get_consumers(active_nodes)
     consumed_nodes: set[int] = set()
     ir_ops: list[IROp] = []
-    stats = {"bn_folded": 0, "act_fused": 0, "res_fused": 0, "gray8_stem": False}
+    stats = {
+        "bn_folded": 0,
+        "act_fused": 0,
+        "res_fused": 0,
+        "up2x_concat_1x1_fused": 0,
+        "concat2_1x1_fused": 0,
+        "sparse_detect_scales": 0,
+        "gray8_stem": False,
+    }
 
     for idx, n in enumerate(active_nodes):
         if idx in consumed_nodes:
@@ -1124,6 +1184,106 @@ def compile_onnx_to_veinsm(
         elif op.kind == "Act":
             shapes[op.outputs[0]] = shapes[op.inputs[0]]
             final_ir.append(op)
+        elif op.kind == "FusedUp2xConcat1x1":
+            ha, wa, c_a = shapes[op.inputs[0]]
+            hb, wb, c_b = shapes[op.inputs[1]]
+            oc = op.attrs["oc"]
+            ic_tot = c_a + c_b
+            w_vals = op.weight
+            b_vals = op.bias
+            assert w_vals is not None and b_vals is not None
+            # Reuse per-thread im2col scratch as L1-resident coarse u_row[wa * oc]
+            max_im2col = max(max_im2col, wa * oc + 16)
+            use_vp = (
+                dtype == "vpmadd"
+                and c_a >= 64 and c_b >= 64 and oc >= 64
+                and c_a % 16 == 0 and c_b % 16 == 0 and oc % 16 == 0
+                and c_a <= 512 and c_b <= 512
+            )
+            if use_vp:
+                w_off = len(all_i16)
+                s_off = len(all_scales)
+                q16, ns = pack_vpmadd_1x1_i16(w_vals, oc, ic_tot, qmax=1023)
+                all_i16.extend(q16)
+                all_scales.extend(ns)
+                b_off = len(all_f32)
+                all_f32.extend(b_vals)
+                op_counts["FusedUp2xConcat1x1_vp"] = op_counts.get("FusedUp2xConcat1x1_vp", 0) + 1
+                encoded_ops.append((
+                    OP_FUSED_UP2X_CONCAT_1X1_VPMADD, op.act, FLAG_USE_VPMADD,
+                    tensor_slot[op.inputs[0]], tensor_slot[op.inputs[1]], 0, 0, tensor_slot[op.outputs[0]],
+                    ha, wa, c_a, hb, wb, oc, oc, 1, 1, 0, w_off, b_off, s_off, c_b,
+                ))
+            else:
+                w_off = len(all_f32)
+                all_f32.extend(pack_conv_nhwc_24(w_vals, oc, ic_tot, 1, 1))
+                b_off = len(all_f32)
+                all_f32.extend(b_vals)
+                op_counts["FusedUp2xConcat1x1_4x24"] = op_counts.get("FusedUp2xConcat1x1_4x24", 0) + 1
+                encoded_ops.append((
+                    OP_FUSED_UP2X_CONCAT_1X1_4X24, op.act, 0,
+                    tensor_slot[op.inputs[0]], tensor_slot[op.inputs[1]], 0, 0, tensor_slot[op.outputs[0]],
+                    ha, wa, c_a, hb, wb, oc, oc, 1, 1, 0, w_off, b_off, 0, c_b,
+                ))
+        elif op.kind == "FusedConcat2_1x1":
+            ih, iw, c_a = shapes[op.inputs[0]]
+            _, _, c_b = shapes[op.inputs[1]]
+            oc = op.attrs["oc"]
+            ic_tot = c_a + c_b
+            w_vals = op.weight
+            b_vals = op.bias
+            assert w_vals is not None and b_vals is not None
+            use_vp = (
+                dtype == "vpmadd"
+                and c_a >= 64 and c_b >= 64 and oc >= 64
+                and c_a % 16 == 0 and c_b % 16 == 0 and oc % 16 == 0
+                and ic_tot <= 512
+            )
+            if use_vp:
+                w_off = len(all_i16)
+                s_off = len(all_scales)
+                q16, ns = pack_vpmadd_1x1_i16(w_vals, oc, ic_tot, qmax=1023)
+                all_i16.extend(q16)
+                all_scales.extend(ns)
+                b_off = len(all_f32)
+                all_f32.extend(b_vals)
+                op_counts["FusedConcat2_1x1_vp"] = op_counts.get("FusedConcat2_1x1_vp", 0) + 1
+                encoded_ops.append((
+                    OP_FUSED_CONCAT2_1X1_VPMADD, op.act, FLAG_USE_VPMADD,
+                    tensor_slot[op.inputs[0]], tensor_slot[op.inputs[1]], 0, 0, tensor_slot[op.outputs[0]],
+                    ih, iw, c_a, ih, iw, oc, oc, 1, 1, 0, w_off, b_off, s_off, c_b,
+                ))
+            else:
+                w_off = len(all_f32)
+                all_f32.extend(pack_conv_nhwc_24(w_vals, oc, ic_tot, 1, 1))
+                b_off = len(all_f32)
+                all_f32.extend(b_vals)
+                op_counts["FusedConcat2_1x1_4x24"] = op_counts.get("FusedConcat2_1x1_4x24", 0) + 1
+                encoded_ops.append((
+                    OP_FUSED_CONCAT2_1X1_4X24, op.act, 0,
+                    tensor_slot[op.inputs[0]], tensor_slot[op.inputs[1]], 0, 0, tensor_slot[op.outputs[0]],
+                    ih, iw, c_a, ih, iw, oc, oc, 1, 1, 0, w_off, b_off, 0, c_b,
+                ))
+        elif op.kind == "SparseYoloDetectScale":
+            fh, fw, fic = shapes[op.inputs[0]]
+            mid0_c = op.attrs["mid0_c"]
+            mid1_c = op.attrs["mid1_c"]
+            box_c = op.attrs["box_c"]
+            w_off = len(all_f32)
+            all_f32.extend(pack_conv_nhwc_24(op.attrs["b0_w"], mid0_c, fic, 3, 3))
+            all_f32.extend(op.attrs["b0_b"])
+            all_f32.extend(pack_conv_nhwc_24(op.attrs["b1_w"], mid1_c, mid0_c, 3, 3))
+            all_f32.extend(op.attrs["b1_b"])
+            all_f32.extend(pack_conv_nhwc_24(op.attrs["b2_w"], box_c, mid1_c, 1, 1))
+            all_f32.extend(op.attrs["b2_b"])
+            act_packed = op.attrs["act0"] | (op.attrs["act1"] << 8) | (op.attrs["act2"] << 16)
+            op_counts["SparseYoloDetect"] = op_counts.get("SparseYoloDetect", 0) + 1
+            encoded_ops.append((
+                OP_YOLO_SPARSE_DETECT_SCALE, act_packed, 0,
+                tensor_slot[op.inputs[0]], tensor_slot[op.inputs[1]], 0, 0, 0,
+                fh, fw, fic, mid0_c, mid1_c, box_c, op.attrs["num_classes"],
+                op.attrs["stride"], op.attrs["num_classes"], 0, w_off, 0, 0, op.attrs["reg_max"],
+            ))
         elif op.kind == "Add":
             s0 = shapes[op.inputs[0]]
             s1 = shapes[op.inputs[1]]
@@ -1237,8 +1397,236 @@ def compile_onnx_to_veinsm(
                 attrs={"stride": stride, "num_classes": yolo_num_classes, "reg_max": yolo_reg_max},
             ))
 
-    # Pass 4: Static Tensor-Liveness Slot Allocator (zero steady-state heap allocs!)
+    # Pass 3b: General Turbo Graph Fusions (architecture-agnostic, single-consumer safe)
     final_out_t = resolve(out_name) if head_kind != HEAD_YOLO_DETECT else ""
+
+    def count_final_uses(ops: list[IROp]) -> dict[str, int]:
+        u: dict[str, int] = {}
+        for op in ops:
+            for inp in op.inputs:
+                u[inp] = u.get(inp, 0) + 1
+            if op.res_input is not None:
+                u[op.res_input] = u.get(op.res_input, 0) + 1
+        if final_out_t:
+            u[final_out_t] = u.get(final_out_t, 0) + 1
+        return u
+
+    # Pass 3b-1: Factored Resize2x(A) + Concat(A_up, B) + Conv1x1 -> FusedUp2xConcat1x1(A, B)
+    # Handles both Concat(A_up, B) and Concat(B, A_up) via compile-time weight channel swap.
+    f_uses = count_final_uses(final_ir)
+    f_prod: dict[str, int] = {o: idx for idx, op in enumerate(final_ir) for o in op.outputs}
+    skip_f: set[int] = set()
+    replaced_f: dict[int, IROp] = {}
+    for idx, op in enumerate(final_ir):
+        if idx in skip_f or op.kind != "Conv":
+            continue
+        if (
+            op.attrs["groups"] == 1
+            and op.attrs["kh"] == 1 and op.attrs["kw"] == 1
+            and op.attrs["sh"] == 1 and op.attrs["sw"] == 1
+            and op.attrs["pt"] == 0 and op.attrs["pl"] == 0
+            and op.attrs["pb"] == 0 and op.attrs["pr"] == 0
+            and op.res_input is None
+            and op.attrs["oc"] % 8 == 0
+        ):
+            cat_t = op.inputs[0]
+            if f_uses.get(cat_t, 0) == 1 and cat_t in f_prod:
+                cat_idx = f_prod[cat_t]
+                cat_op = final_ir[cat_idx]
+                if cat_idx not in skip_f and cat_op.kind == "Concat" and len(cat_op.inputs) == 2:
+                    c_in0, c_in1 = cat_op.inputs
+                    matched = None
+                    if (
+                        f_uses.get(c_in0, 0) == 1 and c_in0 in f_prod
+                        and f_prod[c_in0] not in skip_f
+                        and final_ir[f_prod[c_in0]].kind == "Resize2x"
+                    ):
+                        r_idx = f_prod[c_in0]
+                        a_t = final_ir[r_idx].inputs[0]
+                        b_t = c_in1
+                        if a_t != b_t:
+                            matched = (r_idx, a_t, b_t, False)
+                    elif (
+                        f_uses.get(c_in1, 0) == 1 and c_in1 in f_prod
+                        and f_prod[c_in1] not in skip_f
+                        and final_ir[f_prod[c_in1]].kind == "Resize2x"
+                    ):
+                        r_idx = f_prod[c_in1]
+                        a_t = final_ir[r_idx].inputs[0]
+                        b_t = c_in0
+                        if a_t != b_t:
+                            matched = (r_idx, a_t, b_t, True)
+                    if matched is not None:
+                        r_idx, a_t, b_t, swapped = matched
+                        ha, wa, c_a = shapes[a_t]
+                        hb, wb, c_b = shapes[b_t]
+                        if hb == ha * 2 and wb == wa * 2:
+                            oc = op.attrs["oc"]
+                            w_vals = op.weight
+                            assert w_vals is not None
+                            if swapped:
+                                w_vals = reorder_1x1_weights_ab(w_vals, oc, c_b, c_a)
+                            skip_f.add(r_idx)
+                            skip_f.add(cat_idx)
+                            replaced_f[idx] = IROp(
+                                kind="FusedUp2xConcat1x1",
+                                inputs=[a_t, b_t],
+                                outputs=list(op.outputs),
+                                attrs={"oc": oc, "c_a": c_a, "c_b": c_b},
+                                weight=w_vals,
+                                bias=op.bias,
+                                act=op.act,
+                            )
+                            stats["up2x_concat_1x1_fused"] += 1
+    final_ir = [replaced_f.get(idx, op) for idx, op in enumerate(final_ir) if idx not in skip_f]
+
+    # Pass 3b-2: 2-input Concat(A, B) + Conv1x1 -> FusedConcat2_1x1(A, B)
+    f_uses = count_final_uses(final_ir)
+    f_prod = {o: idx for idx, op in enumerate(final_ir) for o in op.outputs}
+    skip_f = set()
+    replaced_f = {}
+    for idx, op in enumerate(final_ir):
+        if idx in skip_f or op.kind != "Conv":
+            continue
+        if (
+            op.attrs["groups"] == 1
+            and op.attrs["kh"] == 1 and op.attrs["kw"] == 1
+            and op.attrs["sh"] == 1 and op.attrs["sw"] == 1
+            and op.attrs["pt"] == 0 and op.attrs["pl"] == 0
+            and op.attrs["pb"] == 0 and op.attrs["pr"] == 0
+            and op.res_input is None
+            and op.attrs["oc"] % 8 == 0
+        ):
+            cat_t = op.inputs[0]
+            if f_uses.get(cat_t, 0) == 1 and cat_t in f_prod:
+                cat_idx = f_prod[cat_t]
+                cat_op = final_ir[cat_idx]
+                if cat_idx not in skip_f and cat_op.kind == "Concat" and len(cat_op.inputs) == 2:
+                    a_t, b_t = cat_op.inputs
+                    if a_t != b_t:
+                        _, _, c_a = shapes[a_t]
+                        _, _, c_b = shapes[b_t]
+                        oc = op.attrs["oc"]
+                        skip_f.add(cat_idx)
+                        replaced_f[idx] = IROp(
+                            kind="FusedConcat2_1x1",
+                            inputs=[a_t, b_t],
+                            outputs=list(op.outputs),
+                            attrs={"oc": oc, "c_a": c_a, "c_b": c_b},
+                            weight=op.weight,
+                            bias=op.bias,
+                            act=op.act,
+                        )
+                        stats["concat2_1x1_fused"] += 1
+    final_ir = [replaced_f.get(idx, op) for idx, op in enumerate(final_ir) if idx not in skip_f]
+
+    # Pass 3b-3: Automatic Sparse Demand-Driven Detect Box Head (cv2.0 3x3 -> cv2.1 3x3 -> cv2.2 1x1)
+    # Runs Class branch first, scans surviving anchors with AVX2 u8x32, and evaluates cv2.{0,1,2}
+    # ONLY on deduplicated 3x3 receptive fields of surviving anchors (100% bit-exact!).
+    if head_kind == HEAD_YOLO_DETECT:
+        f_uses = count_final_uses(final_ir)
+        f_prod = {o: idx for idx, op in enumerate(final_ir) for o in op.outputs}
+        skip_f = set()
+        insert_after: dict[int, list[IROp]] = {}
+        for idx, op in enumerate(final_ir):
+            if op.kind != "YoloDetectScale":
+                continue
+            box_t, cls_t = op.inputs[0], op.inputs[1]
+            if f_uses.get(box_t, 0) != 1 or box_t not in f_prod:
+                continue
+            b2_idx = f_prod[box_t]
+            b2 = final_ir[b2_idx]
+            if not (
+                b2_idx not in skip_f and b2.kind == "Conv"
+                and b2.attrs["groups"] == 1
+                and b2.attrs["kh"] == 1 and b2.attrs["kw"] == 1
+                and b2.attrs["sh"] == 1 and b2.attrs["sw"] == 1
+                and b2.attrs["pt"] == 0 and b2.attrs["pl"] == 0
+                and b2.res_input is None and b2.act == ACT_NONE
+                and b2.attrs["oc"] % 8 == 0
+            ):
+                continue
+            b1_out = b2.inputs[0]
+            if f_uses.get(b1_out, 0) != 1 or b1_out not in f_prod:
+                continue
+            b1_idx = f_prod[b1_out]
+            b1 = final_ir[b1_idx]
+            if not (
+                b1_idx not in skip_f and b1.kind == "Conv"
+                and b1.attrs["groups"] == 1
+                and b1.attrs["kh"] == 3 and b1.attrs["kw"] == 3
+                and b1.attrs["sh"] == 1 and b1.attrs["sw"] == 1
+                and b1.attrs["pt"] == 1 and b1.attrs["pl"] == 1
+                and b1.attrs["pb"] == 1 and b1.attrs["pr"] == 1
+                and b1.res_input is None and b1.attrs["oc"] % 8 == 0
+            ):
+                continue
+            b0_out = b1.inputs[0]
+            if f_uses.get(b0_out, 0) != 1 or b0_out not in f_prod:
+                continue
+            b0_idx = f_prod[b0_out]
+            b0 = final_ir[b0_idx]
+            if not (
+                b0_idx not in skip_f and b0.kind == "Conv"
+                and b0.attrs["groups"] == 1
+                and b0.attrs["kh"] == 3 and b0.attrs["kw"] == 3
+                and b0.attrs["sh"] == 1 and b0.attrs["sw"] == 1
+                and b0.attrs["pt"] == 1 and b0.attrs["pl"] == 1
+                and b0.attrs["pb"] == 1 and b0.attrs["pr"] == 1
+                and b0.res_input is None and b0.attrs["oc"] % 8 == 0
+            ):
+                continue
+            feat_t = b0.inputs[0]
+            fh, fw, fic = shapes[feat_t]
+            ch, cw, _ = shapes[cls_t]
+            if fic % 8 != 0 or (fh, fw) != (ch, cw) or feat_t == cls_t:
+                continue
+            if cls_t not in f_prod:
+                continue
+            cls_prod_idx = f_prod[cls_t]
+            feat_prod_idx = f_prod.get(feat_t, -1)
+            if feat_prod_idx >= cls_prod_idx:
+                continue
+            # Lower box branch to demand-driven SparseYoloDetectScale right after cls_t is produced!
+            skip_f.add(b0_idx)
+            skip_f.add(b1_idx)
+            skip_f.add(b2_idx)
+            skip_f.add(idx)
+            sparse_op = IROp(
+                kind="SparseYoloDetectScale",
+                inputs=[feat_t, cls_t],
+                outputs=[],
+                attrs={
+                    "stride": op.attrs["stride"],
+                    "num_classes": op.attrs["num_classes"],
+                    "reg_max": op.attrs["reg_max"],
+                    "mid0_c": b0.attrs["oc"],
+                    "mid1_c": b1.attrs["oc"],
+                    "box_c": b2.attrs["oc"],
+                    "act0": b0.act,
+                    "act1": b1.act,
+                    "act2": b2.act,
+                    "b0_w": b0.weight,
+                    "b0_b": b0.bias,
+                    "b1_w": b1.weight,
+                    "b1_b": b1.bias,
+                    "b2_w": b2.weight,
+                    "b2_b": b2.bias,
+                },
+            )
+            insert_after.setdefault(cls_prod_idx, []).append(sparse_op)
+            stats["sparse_detect_scales"] += 1
+
+        if insert_after:
+            new_ir: list[IROp] = []
+            for idx, op in enumerate(final_ir):
+                if idx not in skip_f:
+                    new_ir.append(op)
+                if idx in insert_after:
+                    new_ir.extend(insert_after[idx])
+            final_ir = new_ir
+
+    # Pass 4: Static Tensor-Liveness Slot Allocator (zero steady-state heap allocs!)
     last_use: dict[str, int] = {in_name: 0}
     for i, op in enumerate(final_ir):
         for inp in op.inputs:
@@ -1404,6 +1792,44 @@ def compile_onnx_to_veinsm(
                         OP_CONV3X3_WINO4_4X24, op.act, flags, in_s, res_s, 0, 0, out_s,
                         ih, iw, ic, oh, ow, oc, oc, 3, 3, sp, w_off, b_off, 0, 0,
                     ))
+            elif (
+                kh == 3 and kw == 3 and sh == 2 and sw == 2
+                and pt == 1 and pl == 1 and op.attrs["pb"] == 1 and op.attrs["pr"] == 1
+                and ic >= 16 and ic % 8 == 0 and oc % 8 == 0
+                and ih >= 4 and iw >= 4 and ih % 2 == 0 and iw % 2 == 0
+                and op.res_input is None
+            ):
+                # Direct zero-im2col 3x3 s=2 p=1 Conv (W10A12 vpmaddwd or FP32 4x24)
+                use_vp = (
+                    dtype == "vpmadd"
+                    and ic >= 64 and oc >= 64
+                    and ic % 16 == 0 and oc % 16 == 0
+                    and ic <= 128
+                )
+                if use_vp:
+                    flags |= FLAG_USE_VPMADD
+                    w_off = len(all_i16)
+                    s_off = len(all_scales)
+                    q16, ns = pack_vpmadd_s2_i16(w_vals, oc, ic, qmax=511)
+                    all_i16.extend(q16)
+                    all_scales.extend(ns)
+                    b_off = len(all_f32)
+                    all_f32.extend(b_vals)
+                    op_counts["Direct3x3S2_vpmadd"] = op_counts.get("Direct3x3S2_vpmadd", 0) + 1
+                    encoded_ops.append((
+                        OP_CONV3X3_S2_DIRECT_VPMADD, op.act, flags, in_s, 0, 0, 0, out_s,
+                        ih, iw, ic, oh, ow, oc, oc, 3, 3, sp, w_off, b_off, s_off, 0,
+                    ))
+                else:
+                    w_off = len(all_f32)
+                    all_f32.extend(pack_conv_nhwc_24(w_vals, oc, ic, 3, 3))
+                    b_off = len(all_f32)
+                    all_f32.extend(b_padded)
+                    op_counts["Direct3x3S2_4x24"] = op_counts.get("Direct3x3S2_4x24", 0) + 1
+                    encoded_ops.append((
+                        OP_CONV3X3_S2_DIRECT_4X24, op.act, flags, in_s, 0, 0, 0, out_s,
+                        ih, iw, ic, oh, ow, oc, oc_pad, 3, 3, sp, w_off, b_off, 0, 0,
+                    ))
             else:
                 # General KxK row-tiled im2col + 4x24 GEMM
                 w_off = len(all_f32)
@@ -1417,6 +1843,106 @@ def compile_onnx_to_veinsm(
                     OP_CONV_IM2COL_4X24, op.act, flags, in_s, res_s, 0, 0, out_s,
                     ih, iw, ic, oh, ow, oc, oc_pad, kh, kw, sp, w_off, b_off, 0, 0,
                 ))
+        elif op.kind == "FusedUp2xConcat1x1":
+            ha, wa, c_a = shapes[op.inputs[0]]
+            hb, wb, c_b = shapes[op.inputs[1]]
+            oc = op.attrs["oc"]
+            ic_tot = c_a + c_b
+            w_vals = op.weight
+            b_vals = op.bias
+            assert w_vals is not None and b_vals is not None
+            # Reuse per-thread im2col scratch as L1-resident coarse u_row[wa * oc]
+            max_im2col = max(max_im2col, wa * oc + 16)
+            use_vp = (
+                dtype == "vpmadd"
+                and c_a >= 64 and c_b >= 64 and oc >= 64
+                and c_a % 16 == 0 and c_b % 16 == 0 and oc % 16 == 0
+                and c_a <= 512 and c_b <= 512
+            )
+            if use_vp:
+                w_off = len(all_i16)
+                s_off = len(all_scales)
+                q16, ns = pack_vpmadd_1x1_i16(w_vals, oc, ic_tot, qmax=1023)
+                all_i16.extend(q16)
+                all_scales.extend(ns)
+                b_off = len(all_f32)
+                all_f32.extend(b_vals)
+                op_counts["FusedUp2xConcat1x1_vp"] = op_counts.get("FusedUp2xConcat1x1_vp", 0) + 1
+                encoded_ops.append((
+                    OP_FUSED_UP2X_CONCAT_1X1_VPMADD, op.act, FLAG_USE_VPMADD,
+                    tensor_slot[op.inputs[0]], tensor_slot[op.inputs[1]], 0, 0, tensor_slot[op.outputs[0]],
+                    ha, wa, c_a, hb, wb, oc, oc, 1, 1, 0, w_off, b_off, s_off, c_b,
+                ))
+            else:
+                w_off = len(all_f32)
+                all_f32.extend(pack_conv_nhwc_24(w_vals, oc, ic_tot, 1, 1))
+                b_off = len(all_f32)
+                all_f32.extend(b_vals)
+                op_counts["FusedUp2xConcat1x1_4x24"] = op_counts.get("FusedUp2xConcat1x1_4x24", 0) + 1
+                encoded_ops.append((
+                    OP_FUSED_UP2X_CONCAT_1X1_4X24, op.act, 0,
+                    tensor_slot[op.inputs[0]], tensor_slot[op.inputs[1]], 0, 0, tensor_slot[op.outputs[0]],
+                    ha, wa, c_a, hb, wb, oc, oc, 1, 1, 0, w_off, b_off, 0, c_b,
+                ))
+        elif op.kind == "FusedConcat2_1x1":
+            ih, iw, c_a = shapes[op.inputs[0]]
+            _, _, c_b = shapes[op.inputs[1]]
+            oc = op.attrs["oc"]
+            ic_tot = c_a + c_b
+            w_vals = op.weight
+            b_vals = op.bias
+            assert w_vals is not None and b_vals is not None
+            use_vp = (
+                dtype == "vpmadd"
+                and c_a >= 64 and c_b >= 64 and oc >= 64
+                and c_a % 16 == 0 and c_b % 16 == 0 and oc % 16 == 0
+                and ic_tot <= 512
+            )
+            if use_vp:
+                w_off = len(all_i16)
+                s_off = len(all_scales)
+                q16, ns = pack_vpmadd_1x1_i16(w_vals, oc, ic_tot, qmax=1023)
+                all_i16.extend(q16)
+                all_scales.extend(ns)
+                b_off = len(all_f32)
+                all_f32.extend(b_vals)
+                op_counts["FusedConcat2_1x1_vp"] = op_counts.get("FusedConcat2_1x1_vp", 0) + 1
+                encoded_ops.append((
+                    OP_FUSED_CONCAT2_1X1_VPMADD, op.act, FLAG_USE_VPMADD,
+                    tensor_slot[op.inputs[0]], tensor_slot[op.inputs[1]], 0, 0, tensor_slot[op.outputs[0]],
+                    ih, iw, c_a, ih, iw, oc, oc, 1, 1, 0, w_off, b_off, s_off, c_b,
+                ))
+            else:
+                w_off = len(all_f32)
+                all_f32.extend(pack_conv_nhwc_24(w_vals, oc, ic_tot, 1, 1))
+                b_off = len(all_f32)
+                all_f32.extend(b_vals)
+                op_counts["FusedConcat2_1x1_4x24"] = op_counts.get("FusedConcat2_1x1_4x24", 0) + 1
+                encoded_ops.append((
+                    OP_FUSED_CONCAT2_1X1_4X24, op.act, 0,
+                    tensor_slot[op.inputs[0]], tensor_slot[op.inputs[1]], 0, 0, tensor_slot[op.outputs[0]],
+                    ih, iw, c_a, ih, iw, oc, oc, 1, 1, 0, w_off, b_off, 0, c_b,
+                ))
+        elif op.kind == "SparseYoloDetectScale":
+            fh, fw, fic = shapes[op.inputs[0]]
+            mid0_c = op.attrs["mid0_c"]
+            mid1_c = op.attrs["mid1_c"]
+            box_c = op.attrs["box_c"]
+            w_off = len(all_f32)
+            all_f32.extend(pack_conv_nhwc_24(op.attrs["b0_w"], mid0_c, fic, 3, 3))
+            all_f32.extend(op.attrs["b0_b"])
+            all_f32.extend(pack_conv_nhwc_24(op.attrs["b1_w"], mid1_c, mid0_c, 3, 3))
+            all_f32.extend(op.attrs["b1_b"])
+            all_f32.extend(pack_conv_nhwc_24(op.attrs["b2_w"], box_c, mid1_c, 1, 1))
+            all_f32.extend(op.attrs["b2_b"])
+            act_packed = op.attrs["act0"] | (op.attrs["act1"] << 8) | (op.attrs["act2"] << 16)
+            op_counts["SparseYoloDetect"] = op_counts.get("SparseYoloDetect", 0) + 1
+            encoded_ops.append((
+                OP_YOLO_SPARSE_DETECT_SCALE, act_packed, 0,
+                tensor_slot[op.inputs[0]], tensor_slot[op.inputs[1]], 0, 0, 0,
+                fh, fw, fic, mid0_c, mid1_c, box_c, op.attrs["num_classes"],
+                op.attrs["stride"], op.attrs["num_classes"], 0, w_off, 0, 0, op.attrs["reg_max"],
+            ))
         elif op.kind == "Add":
             ih, iw, ic = shapes[op.inputs[0]]
             op_counts["Add"] = op_counts.get("Add", 0) + 1
@@ -1459,6 +1985,8 @@ def compile_onnx_to_veinsm(
             kh, kw = op.attrs["kh"], op.attrs["kw"]
             sh, sw = op.attrs["sh"], op.attrs["sw"]
             pt, pl = op.attrs["pt"], op.attrs["pl"]
+            if op.kind == "MaxPool" and kh == 5 and kw == 5 and sh == 1 and sw == 1 and pt == 2 and pl == 2:
+                max_im2col = max(max_im2col, 5 * iw * ic + 16)
             sp = ((sh & 0xFF) << 24) | ((sw & 0xFF) << 16) | ((pt & 0xFF) << 8) | (pl & 0xFF)
             opcode = OP_MAXPOOL if op.kind == "MaxPool" else OP_AVGPOOL
             op_counts[op.kind] = op_counts.get(op.kind, 0) + 1
@@ -1563,7 +2091,9 @@ def compile_onnx_to_veinsm(
         f"  input={in_h}x{in_w}x{eff_in_c} head={head_str} out_len={out_len} pre={preprocess_mode} dtype={dtype}\n"
         f"  ops={len(encoded_ops)} {op_counts}\n"
         f"  fusions: bn_folded={stats['bn_folded']} act_fused={stats['act_fused']} "
-        f"res_fused={stats['res_fused']} gray8_stem={stats['gray8_stem']}\n"
+        f"res_fused={stats['res_fused']} up2x_cat_1x1={stats['up2x_concat_1x1_fused']} "
+        f"cat2_1x1={stats['concat2_1x1_fused']} sparse_det={stats['sparse_detect_scales']} "
+        f"gray8_stem={stats['gray8_stem']}\n"
         f"  liveness slots={len(slot_elems)} worker_ram={ram_kb:.1f} KB "
         f"(f32={len(all_f32):,} i16={len(all_i16):,} scales={len(all_scales):,})"
     )

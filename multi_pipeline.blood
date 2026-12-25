@@ -1,0 +1,1133 @@
+namespace veins
+
+// Pure-Blood DeepStream Multi-Camera Orchestration & General `.veinsm` Detector Pool.
+//
+// Executes the complete DeepStream multi-camera pipeline in 100% Pure Blood:
+//   Decode x N -> StreamMux -> Batched PGIE (V5 vpmadd / V4 FP32 / general .veinsm)
+//              -> DeepStream --infer-interval N (Kalman predict on skipped frames)
+//              -> Per-Stream ByteTrack[0..N] -> Optional SGIE (.veinsm ROI cascade)
+//              -> StreamTiler (2x2 / 3x3 / 4x4) + Per-Cell Native SIMD OSD + Global HUD
+//              -> Sink (rtsp / preview / file .pgm|.ppm / fake)
+
+const MP_GRAPH_HEAD_DETECT: u64 = 1
+const MP_GRAPH_PRE_LETTERBOX: u64 = 2
+
+priv fn mp_empty_graph_model() -> GraphModel {
+    GraphModel {
+        in_h: 1, in_w: 1, in_c: 1, head_kind: 0, pre_mode: 0,
+        num_slots: 1, out_slot: 0, out_len: 1, max_im2col: 16, max_wino: 16,
+        norm_r: [0.0f32; 256], norm_g: [0.0f32; 256], norm_b: [0.0f32; 256], norm_gray: [0.0f32; 256],
+        slot_elems: [16u64], ops: [], data_f32: [], data_i16: [], neg_scales: [],
+    }
+}
+
+priv fn mp_take_slot(sc: GraphScratch, idx: u64) -> Vec<f32> {
+    match move sc.slot_ch[idx].try_recv() {
+        .Ok(v) => v,
+        .Err(_) => alloc_zeros_f32(16),
+    }
+}
+
+priv fn mp_put_slot(sc: GraphScratch, idx: u64, move v: Vec<f32>) {
+    let _ = sc.slot_ch[idx].try_send(move v)
+}
+
+/// Formats one single-stream JSONL log line containing both tracked boxes and
+/// secondary classifier (`--sgie`) ROI classifications.
+pub fn format_tracked_sgie_log_line(
+    pts_us: i64,
+    src_w: u64,
+    src_h: u64,
+    pre_us: u64,
+    inf_us: u64,
+    tracks: [TrackedBox],
+    sgie: [SgieResult],
+) -> str {
+    let out = "{\"pts_us\":${pts_us},\"w\":${src_w},\"h\":${src_h},\"preprocess_us\":${pre_us},\"infer_us\":${inf_us},\"tracks\":["
+    for i in 0u64..tracks.len() {
+        let b = tracks[i]
+        let sep = if i == 0 { "" } else { "," }
+        out = "${out}${sep}{\"track_id\":${b.track_id},\"cls\":${b.cls},\"score_milli\":${b.score_milli},\"x1\":${b.x1},\"y1\":${b.y1},\"x2\":${b.x2},\"y2\":${b.y2}}"
+    }
+    out = "${out}],\"sgie\":["
+    for i in 0u64..sgie.len() {
+        let s = sgie[i]
+        let sep = if i == 0 { "" } else { "," }
+        out = "${out}${sep}{\"det_idx\":${s.det_idx},\"cls\":${s.cls},\"score_milli\":${s.score_milli}}"
+    }
+    "${out}]}\n"
+}
+
+/// Formats one multi-stream JSONL log line with `stream_id`, `seq`, tracks or
+/// raw detections, and optional `--sgie` ROI classifications.
+priv fn format_multi_log_line(
+    stream_id: u32,
+    seq: u64,
+    pts_us: i64,
+    src_w: u64,
+    src_h: u64,
+    inf_us: u64,
+    use_tracks: bool,
+    tracks: [TrackedBox],
+    dets: [DetBox],
+    has_sgie: bool,
+    sgie: [SgieResult],
+) -> str {
+    let out = "{\"stream_id\":${stream_id},\"seq\":${seq},\"pts_us\":${pts_us},\"w\":${src_w},\"h\":${src_h},\"infer_us\":${inf_us}"
+    if use_tracks {
+        out = "${out},\"tracks\":["
+        for i in 0u64..tracks.len() {
+            let b = tracks[i]
+            let sep = if i == 0 { "" } else { "," }
+            out = "${out}${sep}{\"track_id\":${b.track_id},\"cls\":${b.cls},\"score_milli\":${b.score_milli},\"x1\":${b.x1},\"y1\":${b.y1},\"x2\":${b.x2},\"y2\":${b.y2}}"
+        }
+        out = "${out}]"
+    } else {
+        out = "${out},\"dets\":["
+        for i in 0u64..dets.len() {
+            let d = dets[i]
+            let sep = if i == 0 { "" } else { "," }
+            out = "${out}${sep}{\"cls\":${d.cls},\"score_milli\":${d.score_milli},\"x1\":${d.x1},\"y1\":${d.y1},\"x2\":${d.x2},\"y2\":${d.y2}}"
+        }
+        out = "${out}]"
+    }
+    if has_sgie {
+        out = "${out},\"sgie\":["
+        for i in 0u64..sgie.len() {
+            let s = sgie[i]
+            let sep = if i == 0 { "" } else { "," }
+            out = "${out}${sep}{\"det_idx\":${s.det_idx},\"cls\":${s.cls},\"score_milli\":${s.score_milli}}"
+        }
+        out = "${out}]"
+    }
+    "${out}}\n"
+}
+
+// ============================================================================
+// Single-Stream General `.veinsm` Detector Worker Pool (`--track --osd`)
+// ============================================================================
+
+priv fn run_aot_graph_det_worker(
+    model: GraphModel,
+    threads: u32,
+    det_ready: std.sync.Channel<InferJob>,
+    post_ready: std.sync.Channel<DetResult>,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    let sc = GraphScratch.new(model.slot_elems.view_of())
+    defer GraphScratch.release(move sc)
+    let raw_cap = if threads <= 1 { 1u64 } else if threads >= 4 { threads.to_u64() * 2 } else { threads.to_u64() }
+    let pool_cap = if raw_cap > 8 { 8u64 } else { raw_cap }
+    let ts_pool = std.sync.Channel.new<GraphThreadScratch>(pool_cap)
+    defer std.sync.Channel.release(move ts_pool)
+    for _ in 0u64..pool_cap {
+        let _ = ts_pool.try_send(GraphThreadScratch.new(model.max_im2col, model.max_wino))
+    }
+
+    let cached_w = 0u64
+    let cached_h = 0u64
+    let lb_new_w = 0u64
+    let lb_new_h = 0u64
+    let lb_pad_x = 0u64
+    let lb_pad_y = 0u64
+    let lb_scale = 1.0
+    let x_lut: Vec<u64> = []
+    let y_lut: Vec<u64> = []
+
+    loop {
+        let job = match move (try det_ready.recv()) {
+            .Ok(j) => j,
+            .Err(_) => break,
+        }
+        let fw = job.frame.width
+        let fh = job.frame.height
+        if fw != cached_w || fh != cached_h {
+            if model.pre_mode == MP_GRAPH_PRE_LETTERBOX {
+                let sw = fw.to_f64()
+                let sh = fh.to_f64()
+                let sx = model.in_w.to_f64() / sw
+                let sy = model.in_h.to_f64() / sh
+                lb_scale = if sx < sy { sx } else { sy }
+                lb_new_w = (sw * lb_scale + 0.5).to_u64()
+                lb_new_h = (sh * lb_scale + 0.5).to_u64()
+                lb_pad_x = (model.in_w - lb_new_w) / 2
+                lb_pad_y = (model.in_h - lb_new_h) / 2
+                x_lut = build_resize_lut(fw, lb_new_w)
+                y_lut = build_resize_lut(fh, lb_new_h)
+            } else {
+                lb_scale = 1.0
+                lb_new_w = model.in_w
+                lb_new_h = model.in_h
+                lb_pad_x = 0
+                lb_pad_y = 0
+                x_lut = build_resize_lut(fw, model.in_w)
+                y_lut = build_resize_lut(fh, model.in_h)
+            }
+            cached_w = fw
+            cached_h = fh
+        }
+        let t0 = std.sys.Clock.now()
+        let in_buf = mp_take_slot(sc, 0)
+        let in_n = in_buf.len()
+        preprocess_graph_frame(
+            job.frame, model, lb_new_w, lb_new_h, lb_pad_x, lb_pad_y,
+            x_lut.view_of(), y_lut.view_of(), mut in_buf.slice_mut(0, in_n),
+        )
+        mp_put_slot(sc, 0, move in_buf)
+        let t1 = std.sys.Clock.now()
+        let dets = graph_forward_detect(
+            model, sc, ts_pool, fw, fh, lb_scale, lb_pad_x.to_f64(), lb_pad_y.to_f64(),
+            0.28f32, 0.45, threads,
+        )
+        let t2 = std.sys.Clock.now()
+        let res = DetResult {
+            seq: job.seq,
+            frame: job.frame,
+            has_dets: true,
+            dets,
+            pre_ns: t1 - t0,
+            inf_ns: t2 - t1,
+        }
+        if !(post_ready.send(move res) is .Ok(_)) {
+            break
+        }
+    }
+}
+
+priv fn run_aot_graph_det_workers(
+    model: GraphModel,
+    workers: u32,
+    threads: u32,
+    det_ready: std.sync.Channel<InferJob>,
+    post_ready: std.sync.Channel<DetResult>,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    if workers <= 1 {
+        run_aot_graph_det_worker(model, threads, det_ready, post_ready)
+        return
+    }
+    scope {
+        let task = fork { run_aot_graph_det_worker(model, threads, det_ready, post_ready) }
+        run_aot_graph_det_workers(model, workers - 1, threads, det_ready, post_ready)
+        std.tasks.Task.join_ok(move task)
+    }
+}
+
+/// Runs any detection `.veinsm` (`VNMG0001` with `head_kind == YoloDetect`)
+/// model in the ordered single-stream `--track --osd` detector worker pool.
+pub fn run_aot_graph_det_pool(
+    model_path: str,
+    workers: u32,
+    threads: u32,
+    det_ready: std.sync.Channel<InferJob>,
+    post_ready: std.sync.Channel<DetResult>,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    defer std.sync.Channel.close(det_ready)
+    defer std.sync.Channel.close(post_ready)
+    let model = GraphModel.load(model_path)?
+    if model.head_kind != MP_GRAPH_HEAD_DETECT {
+        std.sys.Stdio.eprintln("--track/--osd requires a detection .veinsm model")
+        fail StreamError {}
+    }
+    let eff_threads = if threads == 0 { 1u32 } else { threads }
+    let eff_workers = if workers == 0 { 1u32 } else { workers }
+    run_aot_graph_det_workers(model, eff_workers, eff_threads, det_ready, post_ready)
+}
+
+// ============================================================================
+// Multi-Camera Per-Stream ByteTrack + Interval State
+// ============================================================================
+
+/// Holds independent per-stream ByteTrack trackers, active tracked boxes,
+/// per-stream sequence counters (for DeepStream `--infer-interval N`), and
+/// per-stream source frame dimensions across `N` concurrent cameras.
+pub struct MultiStreamState {
+    pub num_streams: u64
+    pub infer_interval: u64
+    pub track_enabled: bool
+    pub trackers: Vec<Tracker>
+    pub active_tracks: Vec<Vec<TrackedBox>>
+    pub stream_seq: Vec<u64>
+    pub cell_src_w: Vec<u64>
+    pub cell_src_h: Vec<u64>
+}
+
+pub fn MultiStreamState.new(
+    num_streams: u64,
+    infer_interval: u64,
+    track_enabled: bool,
+) -> MultiStreamState {
+    let eff_iv = if infer_interval == 0 { 1u64 } else { infer_interval }
+    let trackers = Vec.with_capacity<Tracker>(num_streams)
+    let active_tracks = Vec.with_capacity<Vec<TrackedBox>>(num_streams)
+    let stream_seq = Vec.with_capacity<u64>(num_streams)
+    let cell_src_w = Vec.with_capacity<u64>(num_streams)
+    let cell_src_h = Vec.with_capacity<u64>(num_streams)
+    for _ in 0u64..num_streams {
+        trackers.push(Tracker.new())
+        active_tracks.push(Vec.with_capacity<TrackedBox>(128))
+        stream_seq.push(0u64)
+        cell_src_w.push(0u64)
+        cell_src_h.push(0u64)
+    }
+    MultiStreamState {
+        num_streams,
+        infer_interval: eff_iv,
+        track_enabled,
+        trackers,
+        active_tracks,
+        stream_seq,
+        cell_src_w,
+        cell_src_h,
+    }
+}
+
+/// Advances stream `sid`'s frame counter and returns true if this frame should
+/// run PGIE (`seq % infer_interval == 0`) or false if it should run Kalman
+/// prediction only.
+pub fn MultiStreamState.should_infer(mut st: MultiStreamState, sid: u64) -> bool {
+    if sid >= st.num_streams { return false }
+    let cur = st.stream_seq[sid]
+    st.stream_seq[sid] = cur + 1
+    (cur % st.infer_interval) == 0
+}
+
+/// Updates stream `sid` with freshly inferred PGIE detections.
+pub fn MultiStreamState.step_with_dets(mut st: MultiStreamState, sid: u64, dets: [DetBox]) {
+    if sid >= st.num_streams { return }
+    if st.track_enabled {
+        st.trackers[sid].update_into(dets, mut st.active_tracks[sid])
+    } else {
+        st.active_tracks[sid].clear()
+        for d in dets {
+            st.active_tracks[sid].push(TrackedBox.from_det(d))
+        }
+    }
+}
+
+/// Advances stream `sid` on a skipped `--infer-interval` frame using
+/// constant-velocity Kalman prediction (`< 50 us`).
+pub fn MultiStreamState.step_skip(mut st: MultiStreamState, sid: u64) {
+    if sid >= st.num_streams { return }
+    if st.track_enabled {
+        st.trackers[sid].predict_into(mut st.active_tracks[sid])
+    }
+}
+
+/// Total currently active tracked objects across all `N` cameras.
+pub fn MultiStreamState.total_active_objects(st: MultiStreamState) -> u64 {
+    let total = 0u64
+    for s in 0u64..st.num_streams {
+        total += st.active_tracks[s].len()
+    }
+    total
+}
+
+/// Total unique track IDs issued across all `N` independent per-stream trackers.
+pub fn MultiStreamState.total_tracked_ids(st: MultiStreamState) -> u64 {
+    let total = 0u64
+    for s in 0u64..st.num_streams {
+        total += st.trackers[s].next_id
+    }
+    total
+}
+
+// ============================================================================
+// Multi-Camera Batched PGIE Engine (`VNY80005` / `VNY80004` / `.veinsm`)
+// ============================================================================
+
+@derive(Copy)
+priv enum MultiPgieKind {
+    None
+    Vpmadd
+    Turbo
+    Graph
+}
+
+@derive(Copy)
+priv struct MultiStageConfig {
+    num_streams: u64
+    max_batch: u64
+    aot_size: u64
+    threads: u32
+    infer_interval: u64
+    track_enabled: bool
+    osd_enabled: bool
+    tile_enabled: bool
+    tile_w: u64
+    tile_h: u64
+    sink_fake: bool
+    sink_stream: bool
+    osd_ppm_clean: bool
+    metrics_enabled: bool
+    log_enabled: bool
+}
+
+priv struct MultiStageOutcome {
+    infer_stats: InferStats
+    infer_skipped: u64
+    infer_metrics: StageMetrics
+    sink_stats: SinkStats
+    total_tracks: u64
+    active_tracks_last: u64
+    last_fps_tenths: u64
+    last_canvas: Option<Video<Gray8>>
+    clean_rgba: Option<Video<RGBA>>
+    log_rows: Vec<InferLogRow>
+}
+
+priv fn infer_graph_batch(
+    model: GraphModel,
+    sc: GraphScratch,
+    ts_pool: std.sync.Channel<GraphThreadScratch>,
+    items: [MuxItem<Gray8>],
+    threads: u32,
+    mut cached_w: u64,
+    mut cached_h: u64,
+    mut lb_new_w: u64,
+    mut lb_new_h: u64,
+    mut lb_pad_x: u64,
+    mut lb_pad_y: u64,
+    mut lb_scale: f64,
+    mut x_lut: Vec<u64>,
+    mut y_lut: Vec<u64>,
+) -> Vec<Vec<DetBox>> needs { std.tasks.Tasks } {
+    let bn = items.len()
+    let out = Vec.with_capacity<Vec<DetBox>>(bn)
+    for b in 0u64..bn {
+        let fw = items[b].frame.width
+        let fh = items[b].frame.height
+        if fw != cached_w || fh != cached_h {
+            if model.pre_mode == MP_GRAPH_PRE_LETTERBOX {
+                let sw = fw.to_f64()
+                let sh = fh.to_f64()
+                let sx = model.in_w.to_f64() / sw
+                let sy = model.in_h.to_f64() / sh
+                lb_scale = if sx < sy { sx } else { sy }
+                lb_new_w = (sw * lb_scale + 0.5).to_u64()
+                lb_new_h = (sh * lb_scale + 0.5).to_u64()
+                lb_pad_x = (model.in_w - lb_new_w) / 2
+                lb_pad_y = (model.in_h - lb_new_h) / 2
+                x_lut = build_resize_lut(fw, lb_new_w)
+                y_lut = build_resize_lut(fh, lb_new_h)
+            } else {
+                lb_scale = 1.0
+                lb_new_w = model.in_w
+                lb_new_h = model.in_h
+                lb_pad_x = 0
+                lb_pad_y = 0
+                x_lut = build_resize_lut(fw, model.in_w)
+                y_lut = build_resize_lut(fh, model.in_h)
+            }
+            cached_w = fw
+            cached_h = fh
+        }
+        let in_buf = mp_take_slot(sc, 0)
+        let in_n = in_buf.len()
+        preprocess_graph_frame(
+            items[b].frame, model, lb_new_w, lb_new_h, lb_pad_x, lb_pad_y,
+            x_lut.view_of(), y_lut.view_of(), mut in_buf.slice_mut(0, in_n),
+        )
+        mp_put_slot(sc, 0, move in_buf)
+        let dets = graph_forward_detect(
+            model, sc, ts_pool, fw, fh, lb_scale, lb_pad_x.to_f64(), lb_pad_y.to_f64(),
+            0.28f32, 0.45, threads,
+        )
+        out.push(move dets)
+    }
+    out
+}
+
+priv fn run_multi_deepstream_stage(
+    cfg: MultiStageConfig,
+    pgie_kind: MultiPgieKind,
+    vp_weights: YoloVpmaddWeights,
+    tb_weights: YoloTurboWeights,
+    graph_model: GraphModel,
+    has_sgie: bool,
+    sgie_model: GraphModel,
+    mux_ready: std.sync.Channel<FrameBatch<Gray8>>,
+    in_free: std.sync.Channel<Video<Gray8>>,
+    sink_ready: std.sync.Channel<Video<Gray8>>,
+    sink_free: std.sync.Channel<Video<Gray8>>,
+) -> MultiStageOutcome needs { std.sys.Clock, std.tasks.Tasks } {
+    defer FrameEdge.close_ready(sink_ready)
+
+    let eff_threads = if cfg.threads == 0 { 1u32 } else { cfg.threads }
+    let use_yolo_batch = (pgie_kind is .Vpmadd) || (pgie_kind is .Turbo)
+    let use_graph = pgie_kind is .Graph
+    let has_pgie = !(pgie_kind is .None)
+
+    // Pre-allocate batched YOLO workspaces only when needed.
+    let y_size = if use_yolo_batch { cfg.aot_size } else { 64u64 }
+    let y_max_b = if use_yolo_batch { cfg.max_batch } else { 1u64 }
+    let y_sc = YoloBatchScratch.new(y_size, y_max_b)
+
+    let raw_cap = if eff_threads <= 1 { 1u64 } else if eff_threads >= 4 { eff_threads.to_u64() * 2 } else { eff_threads.to_u64() }
+    let pool_cap = if raw_cap > 8 { 8u64 } else { raw_cap }
+    let bs_cap = if eff_threads <= 1 { 1u64 } else if eff_threads.to_u64() > 8 { 8u64 } else { eff_threads.to_u64() }
+
+    let ts_pool = std.sync.Channel.new<TurboThreadScratch>(pool_cap)
+    defer std.sync.Channel.release(move ts_pool)
+    let bs_pool = std.sync.Channel.new<BatchThreadScratch>(bs_cap)
+    defer std.sync.Channel.release(move bs_pool)
+    if use_yolo_batch {
+        for _ in 0u64..pool_cap {
+            let _ = ts_pool.try_send(TurboThreadScratch.new(cfg.aot_size))
+        }
+        for _ in 0u64..bs_cap {
+            let _ = bs_pool.try_send(BatchThreadScratch.new(cfg.aot_size))
+        }
+    }
+
+    // Pre-allocate general `.veinsm` PGIE workspace only when needed.
+    let g_sc = if use_graph { GraphScratch.new(graph_model.slot_elems.view_of()) } else { GraphScratch.new([16u64]) }
+    defer GraphScratch.release(move g_sc)
+    let g_ts = std.sync.Channel.new<GraphThreadScratch>(pool_cap)
+    defer std.sync.Channel.release(move g_ts)
+    if use_graph {
+        for _ in 0u64..pool_cap {
+            let _ = g_ts.try_send(GraphThreadScratch.new(graph_model.max_im2col, graph_model.max_wino))
+        }
+    }
+
+    // Pre-allocate optional `--sgie` workspace only when enabled.
+    let sgie_sc = if has_sgie { GraphScratch.new(sgie_model.slot_elems.view_of()) } else { GraphScratch.new([16u64]) }
+    defer GraphScratch.release(move sgie_sc)
+    let sgie_ts = std.sync.Channel.new<GraphThreadScratch>(pool_cap)
+    defer std.sync.Channel.release(move sgie_ts)
+    if has_sgie {
+        for _ in 0u64..pool_cap {
+            let _ = sgie_ts.try_send(GraphThreadScratch.new(sgie_model.max_im2col, sgie_model.max_wino))
+        }
+    }
+
+    // Pre-allocate StreamTiler(s), trackers, and reusable per-batch routing buffers.
+    let t_w = if cfg.tile_enabled { cfg.tile_w } else { 64u64 }
+    let t_h = if cfg.tile_enabled { cfg.tile_h } else { 64u64 }
+    let tiler = StreamTiler.new(cfg.num_streams, t_w, t_h)
+    let clean_w = if cfg.osd_ppm_clean { cfg.tile_w } else { 64u64 }
+    let clean_h = if cfg.osd_ppm_clean { cfg.tile_h } else { 64u64 }
+    let clean_tiler = StreamTiler.new(cfg.num_streams, clean_w, clean_h)
+
+    let st = MultiStreamState.new(cfg.num_streams, cfg.infer_interval, cfg.track_enabled)
+    let tables = NormTables.imagenet()
+    let cached_w = 0u64
+    let cached_h = 0u64
+    let cached_meta = BatchFrameMeta { src_w: 0, src_h: 0, new_w: 0, new_h: 0, pad_x: 0, pad_y: 0, scale: 1.0 }
+    let y_x_lut: Vec<u64> = []
+    let y_y_lut: Vec<u64> = []
+
+    let g_cw = 0u64
+    let g_ch = 0u64
+    let g_lb_nw = 0u64
+    let g_lb_nh = 0u64
+    let g_lb_px = 0u64
+    let g_lb_py = 0u64
+    let g_lb_sc = 1.0
+    let g_x_lut: Vec<u64> = []
+    let g_y_lut: Vec<u64> = []
+
+    let item_is_infer = Vec.with_capacity<u8>(cfg.max_batch + 2)
+    let item_sub_idx = Vec.with_capacity<u64>(cfg.max_batch + 2)
+    let infer_items = Vec.with_capacity<MuxItem<Gray8>>(cfg.max_batch + 2)
+    let skip_items = Vec.with_capacity<MuxItem<Gray8>>(cfg.max_batch + 2)
+    let fake_sink = FakeSink.new()
+    let metrics = StageMetrics.new(cfg.metrics_enabled, 4096)
+    let log_rows: Vec<InferLogRow> = []
+    let empty_dets: [DetBox; 0] = []
+    let empty_sgie: [SgieResult; 0] = []
+
+    let infer_frames = 0u64
+    let infer_skipped = 0u64
+    let last_class = 0u64
+    let last_score_milli = 0i64
+    let infer_ns_total = 0u64
+    let processed_frames = 0u64
+    let last_fps_tenths = 0u64
+    let stage_start = std.sys.Clock.now()
+
+    loop {
+        let batch = match move (try mux_ready.recv()) {
+            .Ok(b) => b,
+            .Err(_) => break,
+        }
+        let bn = batch.len()
+        if bn == 0 { continue }
+
+        if !has_pgie {
+            if cfg.tile_enabled {
+                tiler.compose_batch(batch)
+                if cfg.sink_fake { fake_sink.push(tiler.canvas) }
+                if cfg.sink_stream {
+                    let _ = FrameEdge.dispatch(sink_ready, sink_free, tiler.canvas)
+                }
+            } else if cfg.sink_fake {
+                for item in batch.items.view_of() {
+                    fake_sink.push(item.frame)
+                }
+            }
+            FrameBatch.recycle(in_free, move batch)
+            processed_frames += bn
+            continue
+        }
+
+        // 1. Decide per-item PGIE execution via per-stream `--infer-interval N`.
+        item_is_infer.clear()
+        item_sub_idx.clear()
+        let n_inf = 0u64
+        let n_skip = 0u64
+        for i in 0u64..bn {
+            let sid = batch.items[i].stream_id.to_u64()
+            let do_inf = has_pgie && st.should_infer(sid)
+            if do_inf {
+                item_is_infer.push(1u8)
+                item_sub_idx.push(n_inf)
+                n_inf += 1
+            } else {
+                item_is_infer.push(0u8)
+                item_sub_idx.push(n_skip)
+                n_skip += 1
+            }
+        }
+        if has_pgie {
+            infer_skipped += n_skip
+        }
+
+        // 2. Partition `batch.items` into reusable `infer_items` and `skip_items` (zero heap allocs).
+        let idx = 0u64
+        for item in move batch.items {
+            if item_is_infer[idx] != 0u8 {
+                infer_items.push(move item)
+            } else {
+                skip_items.push(move item)
+            }
+            idx += 1
+        }
+
+        // 3. Execute ONE batched PGIE call on ONLY the items due for inference.
+        let dets_all: Vec<Vec<DetBox>> = []
+        let per_frame_us = 0u64
+        if n_inf > 0 {
+            let t0 = std.sys.Clock.now()
+            let inf_slice = infer_items.view_of()
+            if pgie_kind is .Vpmadd {
+                let metas = fill_batch_p3_from_frames(
+                    inf_slice, cfg.aot_size, tables.gray,
+                    vp_weights.data_f32.view_of(), vp_weights.w_off, vp_weights.b_off,
+                    mut y_sc, bs_pool, ts_pool, eff_threads,
+                    mut cached_w, mut cached_h, mut cached_meta, mut y_x_lut, mut y_y_lut,
+                )
+                dets_all = yolov8_vpmadd_forward_detect_batch_from_p3(
+                    vp_weights.data_f32.view_of(), vp_weights.data_i16.view_of(), vp_weights.neg_scales.view_of(),
+                    vp_weights.kinds, vp_weights.w_off, vp_weights.s_off, vp_weights.b_off,
+                    n_inf, metas.view_of(), mut y_sc, bs_pool, ts_pool, eff_threads,
+                )
+            } else if pgie_kind is .Turbo {
+                let metas = fill_batch_p3_from_frames(
+                    inf_slice, cfg.aot_size, tables.gray,
+                    tb_weights.data.view_of(), tb_weights.w_off, tb_weights.b_off,
+                    mut y_sc, bs_pool, ts_pool, eff_threads,
+                    mut cached_w, mut cached_h, mut cached_meta, mut y_x_lut, mut y_y_lut,
+                )
+                dets_all = yolov8_turbo_forward_detect_batch_from_p3(
+                    tb_weights.data.view_of(), tb_weights.w_off, tb_weights.b_off,
+                    n_inf, metas.view_of(), mut y_sc, bs_pool, ts_pool, eff_threads,
+                )
+            } else if pgie_kind is .Graph {
+                dets_all = infer_graph_batch(
+                    graph_model, g_sc, g_ts, inf_slice, eff_threads,
+                    mut g_cw, mut g_ch, mut g_lb_nw, mut g_lb_nh, mut g_lb_px, mut g_lb_py,
+                    mut g_lb_sc, mut g_x_lut, mut g_y_lut,
+                )
+            }
+            let t1 = std.sys.Clock.now()
+            let elapsed = t1 - t0
+            infer_ns_total += elapsed
+            infer_frames += n_inf
+            per_frame_us = (elapsed / n_inf) / 1000
+            if cfg.metrics_enabled {
+                metrics.record(elapsed)
+            }
+        }
+
+        // 4. Replay per-stream ByteTrack + optional SGIE + StreamTiler + per-cell SIMD OSD
+        //    in exact arrival order across all `bn` items in the batch.
+        for i in 0u64..bn {
+            let was_inf = item_is_infer[i] != 0u8
+            let sub = item_sub_idx[i]
+            let item_sid = if was_inf { infer_items[sub].stream_id } else { skip_items[sub].stream_id }
+            let item_seq = if was_inf { infer_items[sub].seq } else { skip_items[sub].seq }
+            let sid = item_sid.to_u64()
+            let fw = if was_inf { infer_items[sub].frame.width } else { skip_items[sub].frame.width }
+            let fh = if was_inf { infer_items[sub].frame.height } else { skip_items[sub].frame.height }
+            let fpts = if was_inf { infer_items[sub].frame.pts_us } else { skip_items[sub].frame.pts_us }
+            if sid < st.num_streams {
+                st.cell_src_w[sid] = fw
+                st.cell_src_h[sid] = fh
+            }
+
+            if was_inf {
+                let dets = dets_all[sub].view_of()
+                if dets.len() > 0 {
+                    last_class = dets[0].cls
+                    last_score_milli = dets[0].score_milli
+                }
+                let sgie_res: Vec<SgieResult> = if has_sgie && dets.len() > 0 {
+                    classify_roi_crops(infer_items[sub].frame, dets, sgie_model, sgie_sc, sgie_ts, eff_threads)
+                } else {
+                    []
+                }
+                if has_sgie && sgie_res.len() > 0 {
+                    last_class = sgie_res[0].cls
+                    last_score_milli = sgie_res[0].score_milli
+                }
+                st.step_with_dets(sid, dets)
+                if cfg.log_enabled {
+                    let line = format_multi_log_line(
+                        item_sid, item_seq, fpts, fw, fh, per_frame_us,
+                        cfg.track_enabled, st.active_tracks[sid].view_of(), dets,
+                        has_sgie, sgie_res.view_of(),
+                    )
+                    log_rows.push(InferLogRow { pts_us: fpts, line })
+                }
+            } else if has_pgie {
+                st.step_skip(sid)
+                if cfg.log_enabled && cfg.track_enabled {
+                    let line = format_multi_log_line(
+                        item_sid, item_seq, fpts, fw, fh, 0,
+                        true, st.active_tracks[sid].view_of(), empty_dets,
+                        false, empty_sgie,
+                    )
+                    log_rows.push(InferLogRow { pts_us: fpts, line })
+                }
+            }
+
+            if cfg.tile_enabled {
+                if was_inf {
+                    tiler.blit_stream(item_sid, infer_items[sub].frame)
+                    if cfg.osd_ppm_clean { clean_tiler.blit_stream(item_sid, infer_items[sub].frame) }
+                } else {
+                    tiler.blit_stream(item_sid, skip_items[sub].frame)
+                    if cfg.osd_ppm_clean { clean_tiler.blit_stream(item_sid, skip_items[sub].frame) }
+                }
+                if cfg.osd_enabled && sid < st.num_streams {
+                    tiler.draw_cell_osd_gray8(item_sid, fw, fh, st.active_tracks[sid].view_of())
+                }
+            } else if cfg.sink_fake {
+                if was_inf { fake_sink.push(infer_items[sub].frame) } else { fake_sink.push(skip_items[sub].frame) }
+            }
+        }
+
+        // 5. Update aggregate FPS HUD and emit composite tiled canvas to sink.
+        processed_frames += bn
+        let wall_ns = std.sys.Clock.now() - stage_start
+        last_fps_tenths = if wall_ns > 0 {
+            (processed_frames * 10_000_000_000) / wall_ns
+        } else {
+            0u64
+        }
+        if cfg.tile_enabled {
+            if cfg.osd_enabled {
+                let total_objs = st.total_active_objects()
+                tiler.draw_global_hud_gray8(cfg.num_streams, last_fps_tenths, total_objs)
+            }
+            if cfg.sink_fake {
+                fake_sink.push(tiler.canvas)
+            }
+            if cfg.sink_stream {
+                let _ = FrameEdge.dispatch(sink_ready, sink_free, tiler.canvas)
+            }
+        }
+
+        // 6. Recycle all frame buffers back to the shared decoder pool.
+        while move infer_items.try_pop() is .Some(item) {
+            let _ = in_free.try_send(move item.frame)
+        }
+        while move skip_items.try_pop() is .Some(item) {
+            let _ = in_free.try_send(move item.frame)
+        }
+    }
+
+    // Optional color RGBA OSD rendering for `.ppm` tiled snapshot export.
+    let clean_rgba: Option<Video<RGBA>> = if cfg.osd_ppm_clean {
+        let rgba_pool = FramePool.new(RGBA {})
+        let rgba = convert_frame(ConvertPlan.new(Gray8 {}, RGBA {}), clean_tiler.canvas, mut rgba_pool)
+        for s in 0u64..st.num_streams {
+            if st.cell_src_w[s] > 0 && st.cell_src_h[s] > 0 {
+                tiler.draw_cell_osd_rgba(mut rgba, s.to_u32(), st.cell_src_w[s], st.cell_src_h[s], st.active_tracks[s].view_of())
+            }
+        }
+        tiler.draw_global_hud_rgba(mut rgba, cfg.num_streams, last_fps_tenths, st.total_active_objects())
+        .Some(rgba)
+    } else {
+        .None
+    }
+
+    let last_canvas: Option<Video<Gray8>> = if cfg.tile_enabled { .Some(tiler.canvas) } else { .None }
+
+    MultiStageOutcome {
+        infer_stats: InferStats {
+            frames: infer_frames,
+            last_class,
+            last_score_milli,
+            preprocess_ns_total: 0,
+            infer_ns_total,
+        },
+        infer_skipped,
+        infer_metrics: metrics,
+        sink_stats: fake_sink.stats(),
+        total_tracks: st.total_tracked_ids(),
+        active_tracks_last: st.total_active_objects(),
+        last_fps_tenths,
+        last_canvas,
+        clean_rgba,
+        log_rows,
+    }
+}
+
+priv fn dummy_vpmadd_weights() -> YoloVpmaddWeights {
+    YoloVpmaddWeights {
+        data_f32: [],
+        data_i16: [],
+        neg_scales: [],
+        kinds: [0u32; 63],
+        w_off: [0u64; 63],
+        s_off: [0u64; 63],
+        b_off: [0u64; 63],
+    }
+}
+
+priv fn dummy_turbo_weights() -> YoloTurboWeights {
+    YoloTurboWeights {
+        data: [],
+        w_off: [0u64; 63],
+        b_off: [0u64; 63],
+    }
+}
+
+/// Top-level pure-Blood DeepStream Multi-Camera pipeline invoked from `main.blood`.
+priv fn run_multi_stream_pipeline(
+    multi_inputs: [str],
+    count: u64,
+    has_output: bool,
+    output: str,
+    filter_set: bool,
+    filters: [FilterOp],
+    sink: SinkKind,
+    onnx_enabled: bool,
+    onnx_aot: bool,
+    onnx_model: str,
+    sgie_model_path: str,
+    infer_log: str,
+    onnx_threads: u32,
+    onnx_workers: u32,
+    aot_size: u64,
+    infer_interval: u64,
+    track: bool,
+    osd: bool,
+    metrics_enabled: bool,
+    batch_size: u64,
+    batch_timeout_us: u64,
+    tile_enabled: bool,
+    tile_w: u64,
+    tile_h: u64,
+) needs { Decoder, RtspOut, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+    fails { StreamError, std.sys.IoError } {
+    if has_output && !tile_enabled {
+        std.sys.Stdio.eprintln("multi-stream file output requires --tile WxH")
+        fail StreamError {}
+    }
+    if (track || osd) && !onnx_enabled {
+        std.sys.Stdio.eprintln("--track/--osd requires a detection model (--aot)")
+        fail StreamError {}
+    }
+    if !sgie_model_path.is_empty() && (!onnx_enabled || !onnx_aot) {
+        std.sys.Stdio.eprintln("--sgie requires a primary --aot detector model")
+        fail StreamError {}
+    }
+    if onnx_enabled && (!onnx_aot || (!onnx_model.ends_with(".veinsy") && !onnx_model.ends_with(".veinsm"))) {
+        std.sys.Stdio.eprintln("multi-stream inference requires a pure-Blood .veinsy or .veinsm model (--aot)")
+        fail StreamError {}
+    }
+    let sink_fake = sink is .Fake
+    let sink_stream = sink is .Rtsp { .. } || sink is .Preview { .. }
+    let sink_explicit = !(sink is .Default)
+    if sink_stream && !tile_enabled {
+        std.sys.Stdio.eprintln("multi-stream rtsp/preview sink requires --tile WxH")
+        fail StreamError {}
+    }
+
+    // Load PGIE + optional SGIE models upfront so invalid paths fail fast before spawning decoders.
+    let pgie_kind: MultiPgieKind = .None
+    let vp_weights = dummy_vpmadd_weights()
+    let tb_weights = dummy_turbo_weights()
+    let graph_model = mp_empty_graph_model()
+    if onnx_enabled {
+        if onnx_model.ends_with(".veinsm") {
+            let gm = GraphModel.load(onnx_model)?
+            if gm.head_kind != MP_GRAPH_HEAD_DETECT {
+                std.sys.Stdio.eprintln("multi-stream .veinsm requires a detection model")
+                fail StreamError {}
+            }
+            graph_model = gm
+            pgie_kind = .Graph
+        } else {
+            let raw = try {
+                std.sys.Fs.read(onnx_model)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("multi-stream: failed to read .veinsy weight file")
+                    fail StreamError {}
+                }
+            }
+            if raw.len() >= 8 && raw[7] == 53u8 {
+                vp_weights = YoloVpmaddWeights.from_bytes(raw.view_of())?
+                pgie_kind = .Vpmadd
+            } else if raw.len() >= 8 && raw[7] == 52u8 {
+                tb_weights = YoloTurboWeights.from_bytes(raw.view_of())?
+                pgie_kind = .Turbo
+            } else {
+                std.sys.Stdio.eprintln("multi-stream .veinsy requires VNY80004 (turbo) or VNY80005 (vpmadd)")
+                fail StreamError {}
+            }
+        }
+    }
+    let has_sgie = !sgie_model_path.is_empty()
+    let sgie_model = if has_sgie { GraphModel.load(sgie_model_path)? } else { mp_empty_graph_model() }
+
+    let num_streams = multi_inputs.len()
+    let max_b = batch_size
+    let active_filters: Vec<FilterOp> = if filter_set {
+        let out_f: Vec<FilterOp> = []
+        for f in filters { out_f.push(f) }
+        out_f
+    } else if onnx_enabled || tile_enabled {
+        [FilterOp.Brighten { delta: 0 }]
+    } else {
+        let out_f: Vec<FilterOp> = []
+        for f in filters { out_f.push(f) }
+        out_f
+    }
+
+    let in_cap = max_b * 4 + num_streams * 2
+    let in_ready = std.sync.Channel.new<MuxItem<Gray8>>(in_cap)
+    let in_free = std.sync.Channel.new<Video<Gray8>>(in_cap + max_b * 4)
+    let mux_ready = std.sync.Channel.new<FrameBatch<Gray8>>(4)
+    let (sink_ready, sink_free) = FrameEdge.open<Gray8>(2)
+    defer std.sync.Channel.release(move in_ready)
+    defer std.sync.Channel.release(move in_free)
+    defer std.sync.Channel.release(move mux_ready)
+    defer FrameEdge.release(move sink_ready, move sink_free)
+    if !tile_enabled || !sink_stream {
+        FrameEdge.close_all(sink_ready, sink_free)
+    }
+
+    let eff_threads = if onnx_threads > 0 { onnx_threads } else if onnx_workers > 1 { onnx_workers } else { 1u32 }
+    let osd_ppm_clean = tile_enabled && osd && has_output && output.ends_with(".ppm")
+    let stage_cfg = MultiStageConfig {
+        num_streams,
+        max_batch: max_b,
+        aot_size,
+        threads: eff_threads,
+        infer_interval,
+        track_enabled: track,
+        osd_enabled: osd,
+        tile_enabled,
+        tile_w,
+        tile_h,
+        sink_fake,
+        sink_stream,
+        osd_ppm_clean,
+        metrics_enabled,
+        log_enabled: !infer_log.is_empty(),
+    }
+
+    let rtsp_url = match sink {
+        .Rtsp { url } => url.clone(),
+        _ => "",
+    }
+    let start = std.sys.Clock.now()
+    let mux_cfg = StreamMuxConfig.new(max_b, batch_timeout_us)
+    let fops = active_filters.view_of()
+
+    let (decoded_total, mux_stats, outcome, stream_sink_stats, sink_metrics) = scope {
+        let decoders_task = fork { run_multi_stream_decoders(multi_inputs, count, fops, in_ready, in_free)? }
+        let mux_task = fork { run_stream_mux(mux_cfg, in_ready, mux_ready) }
+
+        let (out_res, ss_res, sm_res) = try {
+            if sink is .Rtsp { .. } {
+                let sink_task = fork { run_rtsp_sink(rtsp_url, tile_w, tile_h, metrics_enabled, sink_ready, sink_free)? }
+                let oc = run_multi_deepstream_stage(
+                    stage_cfg, pgie_kind, vp_weights, tb_weights, graph_model, has_sgie, sgie_model,
+                    mux_ready, in_free, sink_ready, sink_free,
+                )
+                let (ss0, sm0) = match move std.tasks.Task.join(move sink_task) {
+                    .Ok(r) => r,
+                    .Err(err) => fail err,
+                }
+                (oc, ss0, sm0)
+            } else if sink is .Preview { cols, rows } {
+                let sink_task = fork {
+                    try {
+                        run_preview_sink(cols, rows, metrics_enabled, sink_ready, sink_free)?
+                    } catch {
+                        std.sys.IoError { .. } => fail StreamError {},
+                    }
+                }
+                let oc = run_multi_deepstream_stage(
+                    stage_cfg, pgie_kind, vp_weights, tb_weights, graph_model, has_sgie, sgie_model,
+                    mux_ready, in_free, sink_ready, sink_free,
+                )
+                let (ss0, sm0) = match move std.tasks.Task.join(move sink_task) {
+                    .Ok(r) => r,
+                    .Err(err) => fail err,
+                }
+                (oc, ss0, sm0)
+            } else {
+                let oc = run_multi_deepstream_stage(
+                    stage_cfg, pgie_kind, vp_weights, tb_weights, graph_model, has_sgie, sgie_model,
+                    mux_ready, in_free, sink_ready, sink_free,
+                )
+                (oc, SinkStats { frames: 0, bytes: 0 }, StageMetrics.new(false, 0))
+            }
+        } catch {
+            StreamError { .. } => {
+                std.sync.Channel.close(in_ready)
+                std.sync.Channel.close(mux_ready)
+                FrameEdge.close_all(sink_ready, sink_free)
+                let _ = std.tasks.Task.join_ok(move mux_task)
+                let _ = std.tasks.Task.join(move decoders_task)
+                fail StreamError {}
+            }
+        }
+
+        let mstats = std.tasks.Task.join_ok(move mux_task)
+        let dec = match move std.tasks.Task.join(move decoders_task) {
+            .Ok(n) => n,
+            .Err(err) => fail err,
+        }
+        (dec, mstats, out_res, ss_res, sm_res)
+    }
+
+    if !infer_log.is_empty() {
+        write_infer_log(infer_log, move outcome.log_rows)?
+    }
+
+    let finish = std.sys.Clock.now()
+    let wall_us = (finish - start) / 1000
+    let final_sink_frames = if sink_stream { stream_sink_stats.frames } else { outcome.sink_stats.frames }
+    let final_sink_bytes = if sink_stream { stream_sink_stats.bytes } else { outcome.sink_stats.bytes }
+
+    if has_output {
+        let written = 0u64
+        if move outcome.clean_rgba is .Some(rgba) {
+            let bytes = encode_ppm(rgba)
+            written = bytes.len()
+            std.sys.Fs.write(output, bytes)?
+        } else if move outcome.last_canvas is .Some(canvas) {
+            written = write_image(output, canvas)?
+        }
+        if sink is .File { .. } && written > 0 {
+            final_sink_frames = 1
+            final_sink_bytes = written
+        }
+    }
+
+    let line = "streams=$num_streams frames=${mux_stats.frames} decoded=$decoded_total batches=${mux_stats.batches} full_batches=${mux_stats.full_batches} timeout_batches=${mux_stats.timeout_batches} eof_batches=${mux_stats.eof_batches} batch_size=$max_b wall_us=$wall_us"
+    if tile_enabled {
+        line.push(" tile=${tile_w}x${tile_h}")
+    }
+    if sink_explicit {
+        let sname = sink_kind_name(sink)
+        line.push(" sink=$sname sink_frames=$final_sink_frames sink_bytes=$final_sink_bytes")
+    }
+    if onnx_enabled {
+        let run_us = if outcome.infer_stats.frames > 0 { (outcome.infer_stats.infer_ns_total / outcome.infer_stats.frames) / 1000 } else { 0u64 }
+        line.push(" infer_frames=${outcome.infer_stats.frames} infer_skipped=${outcome.infer_skipped} infer_top1=${outcome.infer_stats.last_class} infer_score_milli=${outcome.infer_stats.last_score_milli} infer_us=$run_us")
+        if track {
+            line.push(" tracked_ids=${outcome.total_tracks} active_tracks=${outcome.active_tracks_last}")
+        }
+    }
+    line.push("\n")
+    std.sys.Stdio.write_out(line)?
+    if metrics_enabled {
+        if sink_stream {
+            std.sys.Stdio.write_out(StageMetrics.format_line("sink", sink_metrics))?
+        }
+        if onnx_enabled {
+            std.sys.Stdio.write_out(StageMetrics.format_line("infer", outcome.infer_metrics))?
+        }
+    }
+}
+
+// ============================================================================
+// Unit Tests: Multi-Stream Interval Scheduling, Per-Stream ByteTrack, Tiled OSD
+// ============================================================================
+
+test "multi_stream_state keeps independent per-stream trackers and exact interval=3 scheduling" {
+    let st = MultiStreamState.new(4, 3, true)
+    let tiler = StreamTiler.new(4, 646, 366)
+    let inferred = [0u64; 4]
+    let skipped = [0u64; 4]
+
+    // Simulate 9 frames across 4 independent cameras with distinct moving targets.
+    for step in 0u64..9 {
+        for sid in 0u64..4 {
+            let do_inf = st.should_infer(sid)
+            if do_inf {
+                inferred[sid] += 1
+                let x = 60i64 + (sid * 40 + step * 10).to_i64()
+                let y = 40i64 + (sid * 20 + step * 4).to_i64()
+                let dets: [DetBox; 1] = [DetBox {
+                    cls: sid % 3,
+                    score_milli: 860,
+                    x1: x,
+                    y1: y,
+                    x2: x + 120,
+                    y2: y + 90,
+                }]
+                st.step_with_dets(sid, dets)
+            } else {
+                skipped[sid] += 1
+                st.step_skip(sid)
+            }
+            tiler.draw_cell_osd_gray8(sid.to_u32(), 640, 360, st.active_tracks[sid].view_of())
+        }
+        tiler.draw_global_hud_gray8(4, 1250, st.total_active_objects())
+    }
+
+    // With 9 frames and interval=3: frames 0, 3, 6 inferred (3) and 1,2,4,5,7,8 skipped (6) per stream!
+    for sid in 0u64..4 {
+        assert inferred[sid] == 3 && skipped[sid] == 6
+        assert st.trackers[sid].next_id == 1
+        assert st.active_tracks[sid].len() == 1
+        assert st.active_tracks[sid][0].track_id == 1
+        assert st.active_tracks[sid][0].cls == sid % 3
+    }
+    assert st.total_tracked_ids() == 4
+    assert st.total_active_objects() == 4
+}
+
+test "multi_stream_state handles mixed batches with multiple frames of same stream in one batch" {
+    let st = MultiStreamState.new(2, 2, true)
+    // Stream 0 receives seq 0 (infer), seq 1 (skip), seq 2 (infer) back-to-back.
+    assert st.should_infer(0)
+    let d0: [DetBox; 1] = [DetBox { cls: 2, score_milli: 900, x1: 100, y1: 100, x2: 200, y2: 180 }]
+    st.step_with_dets(0, d0)
+    assert !st.should_infer(0)
+    st.step_skip(0)
+    assert st.should_infer(0)
+    let d2: [DetBox; 1] = [DetBox { cls: 2, score_milli: 880, x1: 120, y1: 100, x2: 220, y2: 180 }]
+    st.step_with_dets(0, d2)
+
+    // Stream 1 still untouched until its own frame arrives -> independent ID = 1.
+    assert st.active_tracks[1].len() == 0
+    assert st.should_infer(1)
+    let s1d: [DetBox; 2] = [
+        DetBox { cls: 0, score_milli: 850, x1: 20, y1: 20, x2: 70, y2: 140 },
+        DetBox { cls: 0, score_milli: 810, x1: 300, y1: 40, x2: 360, y2: 170 },
+    ]
+    st.step_with_dets(1, s1d)
+    assert st.active_tracks[0].len() == 1 && st.active_tracks[0][0].track_id == 1
+    assert st.active_tracks[1].len() == 2 && st.trackers[1].next_id == 2
+    assert st.total_tracked_ids() == 3 && st.total_active_objects() == 3
+}

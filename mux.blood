@@ -138,30 +138,73 @@ pub fn run_stream_mux<F: Pix + std.Portable>(
     let timeout_ns = cfg.batch_timeout_us * 1000
     let batch_id = 0u64
     let stats = StreamMuxStats.empty()
+    let deferred: Vec<MuxItem<F>> = []
+    let next_deferred: Vec<MuxItem<F>> = []
+    let defer_cap = max_b * 4
+    let upstream_closed = false
 
     loop {
-        let first = match move (try in_ready.recv()) {
-            .Ok(item) => item,
-            .Err(_) => break,
-        }
+        if upstream_closed && deferred.is_empty() { break }
         let batch = FrameBatch.new<F>(batch_id, max_b)
-        batch.push(move first)
+        let seen_mask = 0u64
+
+        // Pull at most 1 oldest deferred frame per stream (preserving strict per-stream FIFO).
+        if !deferred.is_empty() {
+            for item in move deferred {
+                let sid = item.stream_id.to_u64()
+                let bit = if sid < 64 { 1u64 << sid } else { 0u64 }
+                let dup = bit != 0u64 && (seen_mask & bit) != 0u64
+                if batch.len() < max_b && !dup {
+                    seen_mask = seen_mask | bit
+                    batch.push(move item)
+                } else {
+                    next_deferred.push(move item)
+                }
+            }
+            deferred = next_deferred
+            next_deferred = []
+        }
+
+        if batch.is_empty() {
+            if upstream_closed { break }
+            match move (try in_ready.recv()) {
+                .Ok(first) => {
+                    let sid = first.stream_id.to_u64()
+                    let bit = if sid < 64 { 1u64 << sid } else { 0u64 }
+                    seen_mask = seen_mask | bit
+                    batch.push(move first)
+                }
+                .Err(_) => {
+                    upstream_closed = true
+                    break
+                }
+            }
+        }
 
         let hit_timeout = false
-        let hit_eof = false
-        let deadline_ns = if max_b > 1 && timeout_ns > 0 {
+        let deadline_ns = if max_b > 1 && timeout_ns > 0 && !upstream_closed {
             std.sys.Clock.now() + timeout_ns
         } else {
             0u64
         }
 
-        while batch.len() < max_b {
+        while batch.len() < max_b && !upstream_closed && deferred.len() < defer_cap {
             if timeout_ns == 0 {
                 match move in_ready.try_recv() {
-                    .Ok(item) => batch.push(move item),
+                    .Ok(item) => {
+                        let sid = item.stream_id.to_u64()
+                        let bit = if sid < 64 { 1u64 << sid } else { 0u64 }
+                        let dup = bit != 0u64 && (seen_mask & bit) != 0u64
+                        if !dup {
+                            seen_mask = seen_mask | bit
+                            batch.push(move item)
+                        } else {
+                            deferred.push(move item)
+                        }
+                    }
                     .Err(err) => {
                         if err == .Closed {
-                            hit_eof = true
+                            upstream_closed = true
                         } else {
                             hit_timeout = true
                         }
@@ -175,10 +218,20 @@ pub fn run_stream_mux<F: Pix + std.Portable>(
                     break
                 }
                 match move in_ready.recv_timeout(deadline_ns - now) {
-                    .Ok(item) => batch.push(move item),
+                    .Ok(item) => {
+                        let sid = item.stream_id.to_u64()
+                        let bit = if sid < 64 { 1u64 << sid } else { 0u64 }
+                        let dup = bit != 0u64 && (seen_mask & bit) != 0u64
+                        if !dup {
+                            seen_mask = seen_mask | bit
+                            batch.push(move item)
+                        } else {
+                            deferred.push(move item)
+                        }
+                    }
                     .Err(err) => {
                         if err == .Closed {
-                            hit_eof = true
+                            upstream_closed = true
                         } else {
                             hit_timeout = true
                         }
@@ -188,12 +241,24 @@ pub fn run_stream_mux<F: Pix + std.Portable>(
             }
         }
 
+        if batch.len() < max_b && !deferred.is_empty() && (upstream_closed || deferred.len() >= defer_cap) {
+            for item in move deferred {
+                if batch.len() < max_b {
+                    batch.push(move item)
+                } else {
+                    next_deferred.push(move item)
+                }
+            }
+            deferred = next_deferred
+            next_deferred = []
+        }
+
         let n_items = batch.len()
         stats.batches += 1
         stats.frames += n_items
         if n_items == max_b {
             stats.full_batches += 1
-        } else if hit_eof {
+        } else if upstream_closed {
             stats.eof_batches += 1
         } else if hit_timeout {
             stats.timeout_batches += 1
@@ -204,7 +269,6 @@ pub fn run_stream_mux<F: Pix + std.Portable>(
             .Err(_) => break,
         }
         batch_id += 1
-        if hit_eof { break }
     }
     stats
 }

@@ -273,6 +273,55 @@ pub fn compute_letterbox_meta(src_w: u64, src_h: u64, size: u64) -> BatchFrameMe
 // Batched Spatial Kernels (Direct 3x3 s=2, Winograd F4x4 V4 & V5, SPPF Pool)
 // ============================================================================
 
+/// True `B`-frame batched Direct zero-im2col 3x3 s=2 p=1 Conv + `silu_pw66` (`W10A12` `vpmaddwd`).
+priv fn conv3x3_s2_direct_vpmadd_batch_par(
+    inp: [f32],
+    batch_n: u64,
+    in_h: u64,
+    in_w: u64,
+    ic: u64,
+    oc: u64,
+    w_i16: [i16],
+    w_base: u64,
+    neg_sw: [f32],
+    s_base: u64,
+    biases: [f32],
+    b_base: u64,
+    mut out: [f32],
+    ts_pool: std.sync.Channel<TurboThreadScratch>,
+    size: u64,
+    threads: u32,
+) needs { std.tasks.Tasks } {
+    let in_frame = in_h * in_w * ic
+    let out_frame = (in_h / 2) * (in_w / 2) * oc
+    if batch_n <= 1 {
+        conv3x3_s2_direct_vpmadd_par(
+            inp[0..in_frame], in_h, in_w, ic, oc,
+            w_i16, w_base, neg_sw, s_base, biases, b_base,
+            mut out[0..out_frame], ts_pool, size, threads,
+        )
+        return
+    }
+    let t = if threads <= 1 { 1u64 } else { threads.to_u64() }
+    if t >= 2 && batch_n >= t {
+        std.tasks.par_for_chunks_mut(mut out[0..batch_n * out_frame], out_frame, |b, mut out_f| {
+            conv3x3_s2_direct_vpmadd_par(
+                inp[b * in_frame..(b + 1) * in_frame], in_h, in_w, ic, oc,
+                w_i16, w_base, neg_sw, s_base, biases, b_base,
+                mut out_f, ts_pool, size, 1,
+            )
+        })
+    } else {
+        for b in 0u64..batch_n {
+            conv3x3_s2_direct_vpmadd_par(
+                inp[b * in_frame..(b + 1) * in_frame], in_h, in_w, ic, oc,
+                w_i16, w_base, neg_sw, s_base, biases, b_base,
+                mut out[b * out_frame..(b + 1) * out_frame], ts_pool, size, threads,
+            )
+        }
+    }
+}
+
 /// True `B`-frame batched Direct zero-im2col 3x3 s=2 p=1 Conv + `silu_pw66` (`4x24`).
 /// Parallelizes over `B * out_h` rows with `r_strip = 8` `nb`-outer weight reuse
 /// seamlessly spanning frame boundaries while preserving exact per-frame padding.
@@ -1802,6 +1851,7 @@ pub fn yolov8_vpmadd_forward_detect_batch_from_p3(
     w_f32: [f32],
     w_i16: [i16],
     neg_sw: [f32],
+    kinds: [u32; 63],
     w_off: [u64; 63],
     s_off: [u64; 63],
     b_off: [u64; 63],
@@ -1837,13 +1887,21 @@ pub fn yolov8_vpmadd_forward_detect_batch_from_p3(
         mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len), bs_pool, ts_pool, size, threads)
 
     // 4. model.5 -> p4, model.6 -> p4
-    conv3x3_s2_direct_4x24_batch_par(sc.p3.view_of(), batch_n, s8, s8, 64, 128, w_f32, w_off[13], b_off[13], mut sc.p4.slice_mut(0, p4_len), threads)
+    if kinds[13] == 2u32 {
+        conv3x3_s2_direct_vpmadd_batch_par(sc.p3.view_of(), batch_n, s8, s8, 64, 128, w_i16, w_off[13], neg_sw, s_off[13], w_f32, b_off[13], mut sc.p4.slice_mut(0, p4_len), ts_pool, size, threads)
+    } else {
+        conv3x3_s2_direct_4x24_batch_par(sc.p3.view_of(), batch_n, s8, s8, 64, 128, w_f32, w_off[13], b_off[13], mut sc.p4.slice_mut(0, p4_len), threads)
+    }
     run_c2f_inplace_vpmadd_batch(mut sc.p4.slice_mut(0, p4_len), batch_n, s16, s16, 128, 2, true, 14,
         w_f32, w_i16, neg_sw, w_off, s_off, b_off,
         mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len), bs_pool, ts_pool, size, threads)
 
     // 5. model.7 -> p5, model.8 -> h5, SPPF model.9 -> p5
-    conv3x3_s2_direct_4x24_batch_par(sc.p4.view_of(), batch_n, s16, s16, 128, 256, w_f32, w_off[20], b_off[20], mut sc.p5.slice_mut(0, p5_len), threads)
+    if kinds[20] == 2u32 {
+        conv3x3_s2_direct_vpmadd_batch_par(sc.p4.view_of(), batch_n, s16, s16, 128, 256, w_i16, w_off[20], neg_sw, s_off[20], w_f32, b_off[20], mut sc.p5.slice_mut(0, p5_len), ts_pool, size, threads)
+    } else {
+        conv3x3_s2_direct_4x24_batch_par(sc.p4.view_of(), batch_n, s16, s16, 128, 256, w_f32, w_off[20], b_off[20], mut sc.p5.slice_mut(0, p5_len), threads)
+    }
     run_c2f_vpmadd_batch(sc.p5.view_of(), batch_n, s32, s32, 256, 256, 1, true, 21,
         w_f32, w_i16, neg_sw, w_off, s_off, b_off,
         mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len), mut sc.h5.slice_mut(0, h5_len), bs_pool, ts_pool, size, threads)
@@ -1863,14 +1921,22 @@ pub fn yolov8_vpmadd_forward_detect_batch_from_p3(
         mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len), mut sc.p3.slice_mut(0, p3_len), bs_pool, ts_pool, size, threads)
 
     // 8. Neck bottom-up: direct s=2 model.16 -> tmp_a, concat2 + model.18.cv1 -> tail -> h4
-    conv3x3_s2_direct_4x24_batch_par(sc.p3.view_of(), batch_n, s8, s8, 64, 64, w_f32, w_off[35], b_off[35], mut sc.tmp_a.slice_mut(0, ta_len), threads)
+    if kinds[35] == 2u32 {
+        conv3x3_s2_direct_vpmadd_batch_par(sc.p3.view_of(), batch_n, s8, s8, 64, 64, w_i16, w_off[35], neg_sw, s_off[35], w_f32, b_off[35], mut sc.tmp_a.slice_mut(0, ta_len), ts_pool, size, threads)
+    } else {
+        conv3x3_s2_direct_4x24_batch_par(sc.p3.view_of(), batch_n, s8, s8, 64, 64, w_f32, w_off[35], b_off[35], mut sc.tmp_a.slice_mut(0, ta_len), threads)
+    }
     conv1x1_concat2_vpmadd_par(sc.tmp_a.view_of(), sc.n4.view_of(), batch_n * s16 * s16, 64, 128, 128,
         w_i16, w_off[36], neg_sw, s_off[36], w_f32, b_off[36], mut sc.cat_buf.slice_mut(0, cat_len), 192, 0, ts_pool, size, threads)
     run_c2f_tail_vpmadd_batch(batch_n, s16, s16, 128, 1, false, 36, w_f32, w_i16, neg_sw, w_off, s_off, b_off,
         mut sc.cat_buf.slice_mut(0, cat_len), mut sc.tmp_b.slice_mut(0, tb_len), mut sc.h4.slice_mut(0, h4_len), bs_pool, ts_pool, size, threads)
 
     // 9. direct s=2 model.19 -> tmp_a, concat2 + model.21.cv1 -> tail -> h5
-    conv3x3_s2_direct_4x24_batch_par(sc.h4.view_of(), batch_n, s16, s16, 128, 128, w_f32, w_off[40], b_off[40], mut sc.tmp_a.slice_mut(0, ta_len), threads)
+    if kinds[40] == 2u32 {
+        conv3x3_s2_direct_vpmadd_batch_par(sc.h4.view_of(), batch_n, s16, s16, 128, 128, w_i16, w_off[40], neg_sw, s_off[40], w_f32, b_off[40], mut sc.tmp_a.slice_mut(0, ta_len), ts_pool, size, threads)
+    } else {
+        conv3x3_s2_direct_4x24_batch_par(sc.h4.view_of(), batch_n, s16, s16, 128, 128, w_f32, w_off[40], b_off[40], mut sc.tmp_a.slice_mut(0, ta_len), threads)
+    }
     conv1x1_concat2_vpmadd_par(sc.tmp_a.view_of(), sc.p5.view_of(), batch_n * s32 * s32, 128, 256, 256,
         w_i16, w_off[41], neg_sw, s_off[41], w_f32, b_off[41], mut sc.cat_buf.slice_mut(0, cat_len), 384, 0, ts_pool, size, threads)
     run_c2f_tail_vpmadd_batch(batch_n, s32, s32, 256, 1, false, 41, w_f32, w_i16, neg_sw, w_off, s_off, b_off,
@@ -2154,6 +2220,7 @@ priv fn run_batch_vpmadd_worker(
     w_f32: [f32],
     w_i16: [i16],
     neg_sw: [f32],
+    kinds: [u32; 63],
     w_off: [u64; 63],
     s_off: [u64; 63],
     b_off: [u64; 63],
@@ -2220,7 +2287,7 @@ priv fn run_batch_vpmadd_worker(
         FrameBatch.recycle(in_free, move batch)
 
         let dets_all = yolov8_vpmadd_forward_detect_batch_from_p3(
-            w_f32, w_i16, neg_sw, w_off, s_off, b_off,
+            w_f32, w_i16, neg_sw, kinds, w_off, s_off, b_off,
             bn, metas.view_of(), mut sc, bs_pool, ts_pool, threads,
         )
         let t1 = std.sys.Clock.now()
@@ -2251,6 +2318,7 @@ priv fn run_batch_vpmadd_workers(
     w_f32: [f32],
     w_i16: [i16],
     neg_sw: [f32],
+    kinds: [u32; 63],
     w_off: [u64; 63],
     s_off: [u64; 63],
     b_off: [u64; 63],
@@ -2264,11 +2332,11 @@ priv fn run_batch_vpmadd_workers(
     in_free: std.sync.Channel<Video<Gray8>>,
 ) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Clock, std.tasks.Tasks } {
     if workers <= 1 {
-        return run_batch_vpmadd_worker(w_f32, w_i16, neg_sw, w_off, s_off, b_off, size, max_batch, threads, metrics_enabled, log_enabled, batch_ready, in_free)
+        return run_batch_vpmadd_worker(w_f32, w_i16, neg_sw, kinds, w_off, s_off, b_off, size, max_batch, threads, metrics_enabled, log_enabled, batch_ready, in_free)
     }
     scope {
-        let task = fork { run_batch_vpmadd_worker(w_f32, w_i16, neg_sw, w_off, s_off, b_off, size, max_batch, threads, metrics_enabled, log_enabled, batch_ready, in_free) }
-        let rest = run_batch_vpmadd_workers(w_f32, w_i16, neg_sw, w_off, s_off, b_off, size, max_batch, workers - 1, threads, metrics_enabled, log_enabled, batch_ready, in_free)
+        let task = fork { run_batch_vpmadd_worker(w_f32, w_i16, neg_sw, kinds, w_off, s_off, b_off, size, max_batch, threads, metrics_enabled, log_enabled, batch_ready, in_free) }
+        let rest = run_batch_vpmadd_workers(w_f32, w_i16, neg_sw, kinds, w_off, s_off, b_off, size, max_batch, workers - 1, threads, metrics_enabled, log_enabled, batch_ready, in_free)
         let first = std.tasks.Task.join_ok(move task)
         merge_infer_results(move first, move rest)
     }
@@ -2312,7 +2380,7 @@ pub fn run_aot_yolo_batch_pool(
         let weights = YoloVpmaddWeights.from_bytes(raw.view_of())?
         let (stats, metrics, rows) = run_batch_vpmadd_workers(
             weights.data_f32.view_of(), weights.data_i16.view_of(), weights.neg_scales.view_of(),
-            weights.w_off, weights.s_off, weights.b_off,
+            weights.kinds, weights.w_off, weights.s_off, weights.b_off,
             size, max_batch, eff_workers, eff_threads, metrics_enabled, log_enabled, batch_ready, in_free,
         )
         write_infer_log(infer_log_path, move rows)?
@@ -2495,8 +2563,8 @@ test "aot_yolo_batch V5 vpmaddwd B=4 matches B=1 bit-for-bit across real weights
                 wf, weights.w_off, weights.b_off, mut ref_sc.p2.slice_mut(0, p2_len),
                 ts_pool, 1,
             )
-            let dets = yolov8_vpmadd_forward_detect_from_p2(
-                wf, wi, ns, weights.w_off, weights.s_off, weights.b_off,
+            let dets = yolov8_vpmadd_forward_detect_from_p2_kinds(
+                wf, wi, ns, weights.kinds, weights.w_off, weights.s_off, weights.b_off,
                 mut ref_sc, ts_pool, meta.src_w, meta.src_h, meta.scale, meta.pad_x, meta.pad_y, 1,
             )
             for i in 0u64..p3_frame {
@@ -2516,7 +2584,7 @@ test "aot_yolo_batch V5 vpmaddwd B=4 matches B=1 bit-for-bit across real weights
             mut bsc, bs_pool, ts_pool, 4, mut cw, mut ch, mut cm, mut bxl, mut byl,
         )
         let batch_dets = yolov8_vpmadd_forward_detect_batch_from_p3(
-            wf, wi, ns, weights.w_off, weights.s_off, weights.b_off,
+            wf, wi, ns, weights.kinds, weights.w_off, weights.s_off, weights.b_off,
             4, metas.view_of(), mut bsc, bs_pool, ts_pool, 4,
         )
 

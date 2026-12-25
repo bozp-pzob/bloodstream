@@ -15,9 +15,11 @@ typedef struct {
     CudaFilter *filter;
     AVFrame *download;
     AVFrame *gray;
+    AVFrame *rgb;
     atomic_bool cancelled;
     AVPacket *packet;
     struct SwsContext *scale;
+    struct SwsContext *rgb_scale;
     int video, audio, width, height;
     AVRational time_base;
     AVRational audio_time_base;
@@ -40,7 +42,9 @@ static int report(const char *stage, int error) {
 void veins_close(Decoder *d) {
     cuda_filter_free(d->filter);
     sws_freeContext(d->scale);
+    sws_freeContext(d->rgb_scale);
     av_packet_free(&d->packet);
+    av_frame_free(&d->rgb);
     av_frame_free(&d->gray);
     av_frame_free(&d->download);
     for (int i = 0; i < 3; ++i) av_frame_free(&d->frames[i]);
@@ -251,6 +255,63 @@ int32_t veins_render(Decoder *d, uint32_t slot, Filter filter, uint64_t param, u
         size_t span = (size_t)(f->height - 1) * stride + f->width;
         filter(f->data[0], span, f->width, f->height, stride, param, dst, length);
     }
+    return 0;
+}
+
+// Convert decoded AVFrame directly to packed RGB24 into the Blood-owned buffer
+// via a cached SwsContext (zero per-frame mallocs).
+int32_t veins_render_rgb24(Decoder *d, uint32_t slot, uint8_t *dst, size_t length) {
+    size_t row_bytes = (size_t)d->width * 3;
+    if (slot >= 3 || length != row_bytes * (size_t)d->height)
+        return report("invalid rgb24 render target", AVERROR(EINVAL));
+    AVFrame *source = d->frames[slot];
+    if (source->format == AV_PIX_FMT_CUDA) {
+        if (!d->download) d->download = av_frame_alloc();
+        if (!d->download) return report("allocate download frame", AVERROR(ENOMEM));
+        if (d->download->format != ((AVHWFramesContext *)source->hw_frames_ctx->data)->sw_format)
+            av_frame_unref(d->download);
+        int rc = av_hwframe_transfer_data(d->download, source, 0);
+        if (rc < 0) return report("download CUDA frame", rc);
+        source = d->download;
+    }
+    if (source->format == AV_PIX_FMT_RGB24) {
+        ptrdiff_t stride = source->linesize[0];
+        if (stride == (ptrdiff_t)row_bytes) {
+            memcpy(dst, source->data[0], length);
+        } else {
+            for (int y = 0; y < d->height; ++y)
+                memcpy(dst + (size_t)y * row_bytes, source->data[0] + y * stride, row_bytes);
+        }
+        return 0;
+    }
+    d->rgb_scale = sws_getCachedContext(
+        d->rgb_scale, source->width, source->height, source->format,
+        d->width, d->height, AV_PIX_FMT_RGB24, SWS_BILINEAR, NULL, NULL, NULL);
+    if (!d->rgb_scale) return report("create rgb24 scaler", AVERROR(ENOMEM));
+
+    if ((row_bytes & 31) == 0) {
+        uint8_t *dst_data[4] = { dst, NULL, NULL, NULL };
+        int dst_linesize[4] = { (int)row_bytes, 0, 0, 0 };
+        int rows = sws_scale(d->rgb_scale, (const uint8_t *const *)source->data, source->linesize,
+                             0, source->height, dst_data, dst_linesize);
+        if (rows != d->height) return report("convert rgb24 frame", AVERROR_INVALIDDATA);
+        return 0;
+    }
+
+    if (!d->rgb) {
+        d->rgb = av_frame_alloc();
+        if (!d->rgb) return report("allocate rgb24 scratch", AVERROR(ENOMEM));
+        d->rgb->format = AV_PIX_FMT_RGB24;
+        d->rgb->width = d->width;
+        d->rgb->height = d->height;
+        int rc = av_frame_get_buffer(d->rgb, 32);
+        if (rc < 0) return report("allocate rgb24 buffer", rc);
+    }
+    int rows = sws_scale(d->rgb_scale, (const uint8_t *const *)source->data, source->linesize,
+                         0, source->height, d->rgb->data, d->rgb->linesize);
+    if (rows != d->height) return report("convert rgb24 frame", AVERROR_INVALIDDATA);
+    for (int y = 0; y < d->height; ++y)
+        memcpy(dst + (size_t)y * row_bytes, d->rgb->data[0] + (size_t)y * d->rgb->linesize[0], row_bytes);
     return 0;
 }
 

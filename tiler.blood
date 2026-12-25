@@ -259,6 +259,301 @@ pub fn StreamTiler.compose_batch(mut tiler: StreamTiler, batch: FrameBatch<Gray8
     }
 }
 
+priv fn format_cam_tag(stream_id: u32, mut buf: [u8; 64]) -> u64 {
+    let len = 0u64
+    buf_push_str(mut buf, mut len, "CAM ")
+    buf_push_u64(mut buf, mut len, stream_id.to_u64())
+    len
+}
+
+priv fn format_multi_hud_text(num_streams: u64, fps_tenths: u64, total_objs: u64, mut buf: [u8; 64]) -> u64 {
+    let len = 0u64
+    buf_push_str(mut buf, mut len, "VEINS ")
+    buf_push_u64(mut buf, mut len, num_streams)
+    buf_push_str(mut buf, mut len, "-CAM | ")
+    if fps_tenths > 0 {
+        buf_push_u64(mut buf, mut len, fps_tenths / 10)
+        buf_push_byte(mut buf, mut len, 46u8) // '.'
+        buf_push_u64(mut buf, mut len, fps_tenths % 10)
+    } else {
+        buf_push_str(mut buf, mut len, "0.0")
+    }
+    buf_push_str(mut buf, mut len, " FPS | ")
+    buf_push_u64(mut buf, mut len, total_objs)
+    buf_push_str(mut buf, mut len, " OBJ")
+    len
+}
+
+/// Draws crisp native-resolution OSD annotations (scaled 2px bounding boxes,
+/// trajectory trails, 5x7 label pills, and a `CAM N` corner badge) directly
+/// inside `stream_id`'s cell on `tiler.canvas` with zero heap allocations.
+pub fn StreamTiler.draw_cell_osd_gray8(
+    mut tiler: StreamTiler,
+    stream_id: u32,
+    src_w: u64,
+    src_h: u64,
+    tracks: [TrackedBox],
+) {
+    let slot = stream_id.to_u64()
+    if slot >= tiler.rows * tiler.cols || src_w == 0 || src_h == 0 { return }
+    let (x0, y0) = tiler.cell_origin(stream_id)
+    let cw = tiler.cell_w
+    let ch = tiler.cell_h
+    let x_end = x0 + cw
+    let y_end = y0 + ch
+    if cw == 0 || ch == 0 || x_end > tiler.canvas.width || y_end > tiler.canvas.height { return }
+
+    let label_buf = [0u8; 64]
+    let max_chars = if cw > 4 { (cw - 4) / 6 } else { 0u64 }
+
+    for ti in 0u64..tracks.len() {
+        let b = tracks[ti]
+        if b.x2 <= b.x1 || b.y2 <= b.y1 { continue }
+        let sx1 = clamp_coord(b.x1, src_w)
+        let sy1 = clamp_coord(b.y1, src_h)
+        let sx2 = clamp_coord(b.x2, src_w)
+        let sy2 = clamp_coord(b.y2, src_h)
+        if sx2 <= sx1 || sy2 <= sy1 { continue }
+
+        let cx1 = x0 + (sx1 * cw) / src_w
+        let cy1 = y0 + (sy1 * ch) / src_h
+        let raw_x2 = x0 + (sx2 * cw) / src_w
+        let raw_y2 = y0 + (sy2 * ch) / src_h
+        let cx2 = if raw_x2 <= cx1 {
+            if cx1 + 1 <= x_end { cx1 + 1 } else { x_end }
+        } else if raw_x2 > x_end { x_end } else { raw_x2 }
+        let cy2 = if raw_y2 <= cy1 {
+            if cy1 + 1 <= y_end { cy1 + 1 } else { y_end }
+        } else if raw_y2 > y_end { y_end } else { raw_y2 }
+        if cx2 <= cx1 || cy2 <= cy1 { continue }
+
+        // 1. Projected trajectory trail dots clamped cleanly inside cell.
+        if b.trail_len > 1 {
+            for pi in 0u64..b.trail_len {
+                let (px_i, py_i) = TrackedBox.trail_point(b, pi)
+                if px_i < 0 || py_i < 0 { continue }
+                let px_u = px_i.to_u64()
+                let py_u = py_i.to_u64()
+                if px_u >= src_w || py_u >= src_h { continue }
+                let tx = x0 + (px_u * cw) / src_w
+                let ty = y0 + (py_u * ch) / src_h
+                if tx >= x_end || ty >= y_end { continue }
+                let dx1 = if tx > x0 { tx - 1 } else { x0 }
+                let dy1 = if ty > y0 { ty - 1 } else { y0 }
+                let dx2 = if tx + 2 <= x_end { tx + 2 } else { x_end }
+                let dy2 = if ty + 2 <= y_end { ty + 2 } else { y_end }
+                gray8_fill_rect(mut tiler.canvas, dx1, dy1, dx2, dy2, 20u8)
+                tiler.canvas.data[ty * tiler.canvas.stride + tx] = 255u8
+            }
+        }
+
+        // 2. High-contrast 1px dark outer hairline + crisp 2px white box border.
+        let ox1 = if cx1 > x0 { cx1 - 1 } else { x0 }
+        let oy1 = if cy1 > y0 { cy1 - 1 } else { y0 }
+        let ox2 = if cx2 < x_end { cx2 + 1 } else { x_end }
+        let oy2 = if cy2 < y_end { cy2 + 1 } else { y_end }
+        gray8_draw_rect_outline(mut tiler.canvas, ox1, oy1, ox2, oy2, 1, 16u8)
+        gray8_draw_rect_outline(mut tiler.canvas, cx1, cy1, cx2, cy2, 2, 255u8)
+
+        // 3. Native-resolution 5x7 label pill clamped inside the cell.
+        let full_len = format_track_label(b, mut label_buf)
+        let draw_len = if full_len <= max_chars { full_len } else { max_chars }
+        if draw_len > 0 && ch >= 11 {
+            let pill_w = draw_len * 6 + 4
+            let pill_h = 11u64
+            let pill_x = if cx1 + pill_w <= x_end { cx1 } else if pill_w <= cw { x_end - pill_w } else { x0 }
+            let pill_y = if cy1 >= y0 + pill_h { cy1 - pill_h } else if cy1 + pill_h <= y_end { cy1 } else { y0 }
+            let pill_x2 = if pill_x + pill_w <= x_end { pill_x + pill_w } else { x_end }
+            let pill_y2 = if pill_y + pill_h <= y_end { pill_y + pill_h } else { y_end }
+            gray8_fill_rect(mut tiler.canvas, pill_x, pill_y, pill_x2, pill_y2, 20u8)
+            gray8_draw_text(mut tiler.canvas, pill_x + 2, pill_y + 2, label_buf[0..draw_len], 255u8)
+        }
+    }
+
+    // 4. Crisp `CAM N` badge in top-right corner of cell (never collides with top-left global HUD).
+    let tag_buf = [0u8; 64]
+    let tag_len = format_cam_tag(stream_id, mut tag_buf)
+    let tag_w = tag_len * 6 + 8
+    let tag_h = 13u64
+    if cw >= tag_w + 4 && ch >= tag_h + 4 {
+        let tag_x = x_end - tag_w - 2
+        let tag_y = y0 + 2
+        gray8_fill_rect(mut tiler.canvas, tag_x, tag_y, tag_x + tag_w, tag_y + tag_h, 20u8)
+        gray8_draw_rect_outline(mut tiler.canvas, tag_x, tag_y, tag_x + tag_w, tag_y + tag_h, 1, 200u8)
+        gray8_draw_text(mut tiler.canvas, tag_x + 4, tag_y + 3, tag_buf[0..tag_len], 255u8)
+    }
+}
+
+/// Draws the global top-left multi-camera status HUD (`VEINS N-CAM | XXX.X FPS | M OBJ`)
+/// onto `tiler.canvas` with zero heap allocations and zero ghosting across partial batches.
+pub fn StreamTiler.draw_global_hud_gray8(
+    mut tiler: StreamTiler,
+    num_streams: u64,
+    fps_tenths: u64,
+    total_objs: u64,
+) {
+    let w = tiler.canvas.width
+    let h = tiler.canvas.height
+    if w == 0 || h == 0 { return }
+    let hud_buf = [0u8; 64]
+    let hud_len = format_multi_hud_text(num_streams, fps_tenths, total_objs, mut hud_buf)
+    let hx0 = if tiler.border_px + 2 < w { tiler.border_px + 2 } else { 0u64 }
+    let hy0 = if tiler.border_px + 2 < h { tiler.border_px + 2 } else { 0u64 }
+    let avail_w = w - hx0
+    let avail_h = h - hy0
+    if avail_w < 12 || avail_h < 11 { return }
+
+    let text_w = hud_len * 6 + 12
+    // Pad width gently on wide cells so shrinking numbers never ghost across partial batches,
+    // while leaving room for the `CAM 0` badge on the top-right of cell 0.
+    let pad_target = if tiler.cell_w >= 290 { 228u64 } else { text_w }
+    let want_w = if text_w > pad_target { text_w } else { pad_target }
+    let hud_w = if want_w <= avail_w { want_w } else { avail_w }
+    let hud_h = if 15u64 <= avail_h { 15u64 } else { avail_h }
+    gray8_fill_rect(mut tiler.canvas, hx0, hy0, hx0 + hud_w, hy0 + hud_h, 18u8)
+    gray8_draw_rect_outline(mut tiler.canvas, hx0, hy0, hx0 + hud_w, hy0 + hud_h, 1, 220u8)
+    let max_chars = if hud_w > 12 { (hud_w - 12) / 6 } else { 0u64 }
+    let draw_len = if hud_len <= max_chars { hud_len } else { max_chars }
+    if draw_len > 0 && hud_h >= 11 {
+        gray8_draw_text(mut tiler.canvas, hx0 + 6, hy0 + 4, hud_buf[0..draw_len], 255u8)
+    }
+}
+
+/// Draws color per-class OSD annotations for one tiled cell onto a full-canvas
+/// `Video<RGBA>` (used when exporting a `.ppm` multi-camera snapshot).
+pub fn StreamTiler.draw_cell_osd_rgba(
+    tiler: StreamTiler,
+    mut rgba: Video<RGBA>,
+    stream_id: u32,
+    src_w: u64,
+    src_h: u64,
+    tracks: [TrackedBox],
+) {
+    let slot = stream_id.to_u64()
+    if slot >= tiler.rows * tiler.cols || src_w == 0 || src_h == 0 { return }
+    let (x0, y0) = tiler.cell_origin(stream_id)
+    let cw = tiler.cell_w
+    let ch = tiler.cell_h
+    let x_end = x0 + cw
+    let y_end = y0 + ch
+    if cw == 0 || ch == 0 || x_end > rgba.width || y_end > rgba.height { return }
+
+    let dark = Rgb { r: 16, g: 16, b: 18 }
+    let white = Rgb { r: 250, g: 250, b: 252 }
+    let border_c = Rgb { r: 180, g: 195, b: 215 }
+    let label_buf = [0u8; 64]
+    let max_chars = if cw > 4 { (cw - 4) / 6 } else { 0u64 }
+
+    for ti in 0u64..tracks.len() {
+        let b = tracks[ti]
+        if b.x2 <= b.x1 || b.y2 <= b.y1 { continue }
+        let sx1 = clamp_coord(b.x1, src_w)
+        let sy1 = clamp_coord(b.y1, src_h)
+        let sx2 = clamp_coord(b.x2, src_w)
+        let sy2 = clamp_coord(b.y2, src_h)
+        if sx2 <= sx1 || sy2 <= sy1 { continue }
+
+        let cx1 = x0 + (sx1 * cw) / src_w
+        let cy1 = y0 + (sy1 * ch) / src_h
+        let raw_x2 = x0 + (sx2 * cw) / src_w
+        let raw_y2 = y0 + (sy2 * ch) / src_h
+        let cx2 = if raw_x2 <= cx1 {
+            if cx1 + 1 <= x_end { cx1 + 1 } else { x_end }
+        } else if raw_x2 > x_end { x_end } else { raw_x2 }
+        let cy2 = if raw_y2 <= cy1 {
+            if cy1 + 1 <= y_end { cy1 + 1 } else { y_end }
+        } else if raw_y2 > y_end { y_end } else { raw_y2 }
+        if cx2 <= cx1 || cy2 <= cy1 { continue }
+
+        let color = osd_class_color(b.cls)
+        if b.trail_len > 1 {
+            for pi in 0u64..b.trail_len {
+                let (px_i, py_i) = TrackedBox.trail_point(b, pi)
+                if px_i < 0 || py_i < 0 { continue }
+                let px_u = px_i.to_u64()
+                let py_u = py_i.to_u64()
+                if px_u >= src_w || py_u >= src_h { continue }
+                let tx = x0 + (px_u * cw) / src_w
+                let ty = y0 + (py_u * ch) / src_h
+                if tx >= x_end || ty >= y_end { continue }
+                let dx1 = if tx > x0 { tx - 1 } else { x0 }
+                let dy1 = if ty > y0 { ty - 1 } else { y0 }
+                let dx2 = if tx + 2 <= x_end { tx + 2 } else { x_end }
+                let dy2 = if ty + 2 <= y_end { ty + 2 } else { y_end }
+                rgba_fill_rect(mut rgba, dx1, dy1, dx2, dy2, color)
+            }
+        }
+
+        let ox1 = if cx1 > x0 { cx1 - 1 } else { x0 }
+        let oy1 = if cy1 > y0 { cy1 - 1 } else { y0 }
+        let ox2 = if cx2 < x_end { cx2 + 1 } else { x_end }
+        let oy2 = if cy2 < y_end { cy2 + 1 } else { y_end }
+        rgba_draw_rect_outline(mut rgba, ox1, oy1, ox2, oy2, 1, dark)
+        rgba_draw_rect_outline(mut rgba, cx1, cy1, cx2, cy2, 2, color)
+
+        let full_len = format_track_label(b, mut label_buf)
+        let draw_len = if full_len <= max_chars { full_len } else { max_chars }
+        if draw_len > 0 && ch >= 11 {
+            let pill_w = draw_len * 6 + 4
+            let pill_h = 11u64
+            let pill_x = if cx1 + pill_w <= x_end { cx1 } else if pill_w <= cw { x_end - pill_w } else { x0 }
+            let pill_y = if cy1 >= y0 + pill_h { cy1 - pill_h } else if cy1 + pill_h <= y_end { cy1 } else { y0 }
+            let pill_x2 = if pill_x + pill_w <= x_end { pill_x + pill_w } else { x_end }
+            let pill_y2 = if pill_y + pill_h <= y_end { pill_y + pill_h } else { y_end }
+            rgba_fill_rect(mut rgba, pill_x, pill_y, pill_x2, pill_y2, color)
+            let luma = color.r.to_u64() * 77 + color.g.to_u64() * 150 + color.b.to_u64() * 29
+            let fg = if luma > 34000 { dark } else { white }
+            rgba_draw_text(mut rgba, pill_x + 2, pill_y + 2, label_buf[0..draw_len], fg)
+        }
+    }
+
+    let tag_buf = [0u8; 64]
+    let tag_len = format_cam_tag(stream_id, mut tag_buf)
+    let tag_w = tag_len * 6 + 8
+    let tag_h = 13u64
+    if cw >= tag_w + 4 && ch >= tag_h + 4 {
+        let tag_x = x_end - tag_w - 2
+        let tag_y = y0 + 2
+        rgba_fill_rect(mut rgba, tag_x, tag_y, tag_x + tag_w, tag_y + tag_h, dark)
+        rgba_draw_rect_outline(mut rgba, tag_x, tag_y, tag_x + tag_w, tag_y + tag_h, 1, border_c)
+        rgba_draw_text(mut rgba, tag_x + 4, tag_y + 3, tag_buf[0..tag_len], white)
+    }
+}
+
+/// Draws the global top-left multi-camera HUD onto a full-canvas `Video<RGBA>`.
+pub fn StreamTiler.draw_global_hud_rgba(
+    tiler: StreamTiler,
+    mut rgba: Video<RGBA>,
+    num_streams: u64,
+    fps_tenths: u64,
+    total_objs: u64,
+) {
+    let w = rgba.width
+    let h = rgba.height
+    if w == 0 || h == 0 { return }
+    let dark = Rgb { r: 16, g: 18, b: 22 }
+    let white = Rgb { r: 250, g: 250, b: 252 }
+    let accent = Rgb { r: 46, g: 230, b: 112 }
+    let hud_buf = [0u8; 64]
+    let hud_len = format_multi_hud_text(num_streams, fps_tenths, total_objs, mut hud_buf)
+    let hx0 = if tiler.border_px + 2 < w { tiler.border_px + 2 } else { 0u64 }
+    let hy0 = if tiler.border_px + 2 < h { tiler.border_px + 2 } else { 0u64 }
+    let avail_w = w - hx0
+    let avail_h = h - hy0
+    if avail_w < 12 || avail_h < 11 { return }
+
+    let text_w = hud_len * 6 + 12
+    let hud_w = if text_w <= avail_w { text_w } else { avail_w }
+    let hud_h = if 15u64 <= avail_h { 15u64 } else { avail_h }
+    rgba_fill_rect(mut rgba, hx0, hy0, hx0 + hud_w, hy0 + hud_h, dark)
+    rgba_draw_rect_outline(mut rgba, hx0, hy0, hx0 + hud_w, hy0 + hud_h, 1, accent)
+    let max_chars = if hud_w > 12 { (hud_w - 12) / 6 } else { 0u64 }
+    let draw_len = if hud_len <= max_chars { hud_len } else { max_chars }
+    if draw_len > 0 && hud_h >= 11 {
+        rgba_draw_text(mut rgba, hx0 + 6, hy0 + 4, hud_buf[0..draw_len], white)
+    }
+}
+
 // ============================================================================
 // Unit Tests
 // ============================================================================
@@ -329,4 +624,49 @@ test "stream tiler 2x2 layout verifies cell pixels, 2px borders, and zero steady
     assert tiler.canvas.data[24 * cw + 2] == 130u8 && tiler.canvas.data[43 * cw + 41] == 130u8
     assert tiler.canvas.data[24 * cw + 44] == 180u8 && tiler.canvas.data[43 * cw + 83] == 180u8
     assert tiler.canvas.pts_us == 4000
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tiled_osd_zero_alloc(mut tiler: StreamTiler, tracks: [TrackedBox]) {
+    tiler.draw_cell_osd_gray8(0u32, 640, 360, tracks)
+    tiler.draw_cell_osd_gray8(3u32, 640, 360, tracks)
+    tiler.draw_global_hud_gray8(4, 1245, 2)
+}
+
+test "stream tiler per-cell SIMD OSD and global HUD project boxes crisply with zero allocs" {
+    let tiler = StreamTiler.new(4, 646, 366)
+    assert tiler.rows == 2 && tiler.cols == 2 && tiler.cell_w == 320 && tiler.cell_h == 180
+    let tracks: Vec<TrackedBox> = [
+        TrackedBox {
+            track_id: 7,
+            cls: 2,
+            score_milli: 890,
+            x1: 100,
+            y1: 80,
+            x2: 300,
+            y2: 240,
+            age: 4,
+            hits: 4,
+            time_since_update: 0,
+            trail_len: 2,
+            trail_head: 2,
+            trail_x: [180, 200, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            trail_y: [150, 160, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        },
+    ]
+    tiled_osd_zero_alloc(mut tiler, tracks.view_of())
+
+    let cw = tiler.canvas_w
+    // Cell 0 origin is (2, 2); source 640x360 -> 320x180 (exact 0.5x scale).
+    // Box (100, 80)-(300, 240) projects to cell-local (50, 40)-(150, 120) -> canvas (52, 42)-(152, 122).
+    assert tiler.canvas.data[42 * cw + 52] == 255u8
+    assert tiler.canvas.data[43 * cw + 53] == 255u8
+    assert tiler.canvas.data[41 * cw + 51] == 16u8
+    // Cell 3 origin is (324, 184); same box projects to canvas (374, 224)-(474, 304).
+    assert tiler.canvas.data[224 * cw + 374] == 255u8
+    // Verify 2px divider border between cells remains intact (200).
+    assert tiler.canvas.data[182 * cw + 100] == 200u8
+    assert tiler.canvas.data[100 * cw + 322] == 200u8
+    // Verify global HUD top-left border (hx0=4, hy0=4) was painted (220).
+    assert tiler.canvas.data[4 * cw + 4] == 220u8
 }

@@ -5,6 +5,7 @@
 #include <libavformat/avformat.h>
 #include <libavutil/opt.h>
 #include <libavutil/time.h>
+#include <libswscale/swscale.h>
 
 struct RtspSink {
     AVFormatContext *oc;
@@ -12,6 +13,7 @@ struct RtspSink {
     AVStream *stream;
     AVFrame *frame;
     AVPacket *packet;
+    struct SwsContext *rgb_sws;
     int width, height;
     int enc_w, enc_h;
     int fps;
@@ -48,6 +50,7 @@ static int drain_packets(RtspSink *s) {
 
 static void free_sink(RtspSink *s) {
     if (!s) return;
+    sws_freeContext(s->rgb_sws);
     av_packet_free(&s->packet);
     av_frame_free(&s->frame);
     avcodec_free_context(&s->codec);
@@ -205,6 +208,45 @@ int32_t veins_rtsp_push(RtspSink *s, const uint8_t *data, size_t len, uint64_t w
 
     rc = avcodec_send_frame(s->codec, s->frame);
     if (rc < 0) return rtsp_report("send frame", rc);
+    return drain_packets(s);
+}
+
+int32_t veins_rtsp_sink_push_rgb24(RtspSink *s, const uint8_t *rgb, size_t len, int64_t pts_us) {
+    if (!s || !rgb) return rtsp_report("invalid rgb24 frame", AVERROR(EINVAL));
+    size_t row_bytes = (size_t)s->width * 3;
+    size_t needed = row_bytes * (size_t)s->height;
+    if (len < needed) return rtsp_report("short rgb24 frame", AVERROR(EINVAL));
+
+    s->deadline = av_gettime_relative() + 10000000;
+    int rc = av_frame_make_writable(s->frame);
+    if (rc < 0) return rtsp_report("make writable", rc);
+
+    s->rgb_sws = sws_getCachedContext(
+        s->rgb_sws, s->width, s->height, AV_PIX_FMT_RGB24,
+        s->enc_w, s->enc_h, AV_PIX_FMT_YUV420P, SWS_BILINEAR, NULL, NULL, NULL);
+    if (!s->rgb_sws) return rtsp_report("create rgb24 scaler", AVERROR(ENOMEM));
+
+    const uint8_t *src_data[4] = { rgb, NULL, NULL, NULL };
+    int src_linesize[4] = { (int)row_bytes, 0, 0, 0 };
+    int rows = sws_scale(s->rgb_sws, src_data, src_linesize, 0, s->height,
+                         s->frame->data, s->frame->linesize);
+    if (rows != s->enc_h) return rtsp_report("convert rgb24 to yuv420p", AVERROR_INVALIDDATA);
+
+    int64_t step = 90000 / s->fps;
+    int64_t pts = s->next_pts;
+    if (pts_us != AV_NOPTS_VALUE && pts_us >= 0) {
+        int64_t scaled = av_rescale_q(pts_us, AV_TIME_BASE_Q, s->codec->time_base);
+        if (s->last_pts == AV_NOPTS_VALUE || scaled > s->last_pts)
+            pts = scaled;
+        else
+            pts = s->last_pts + step;
+    }
+    s->frame->pts = pts;
+    s->last_pts = pts;
+    s->next_pts = pts + step;
+
+    rc = avcodec_send_frame(s->codec, s->frame);
+    if (rc < 0) return rtsp_report("send rgb24 frame", rc);
     return drain_packets(s);
 }
 

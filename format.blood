@@ -21,6 +21,10 @@ pub struct Gray8 {}
 @derive(Copy, Eq)
 pub struct NV12 {}
 
+/// 8-bit packed RGB (3 bytes per pixel: R, G, B).
+@derive(Copy, Eq)
+pub struct Rgb24 {}
+
 /// 8-bit packed RGBA (4 bytes per pixel).
 @derive(Copy, Eq)
 pub struct RGBA {}
@@ -47,6 +51,13 @@ impl Pix for NV12 {
         let chroma_h = (height + 1) / 2
         width * height + chroma_w * 2 * chroma_h
     }
+}
+
+impl Pix for Rgb24 {
+    fn marker() -> Rgb24 { Rgb24 {} }
+    fn name() -> str { "rgb24" }
+    fn row_stride(width: u64) -> u64 { width * 3 }
+    fn frame_bytes(width: u64, height: u64) -> u64 { width * height * 3 }
 }
 
 impl Pix for RGBA {
@@ -133,10 +144,38 @@ pub fn encode_ppm(frame: Video<RGBA>) -> Vec<u8> {
     out
 }
 
+/// Encodes an `Rgb24` frame directly as binary PPM (P6) with zero RGBA copy.
+/// The signature rejects non-Rgb24 frames at compile time.
+pub fn encode_ppm_rgb24(frame: Video<Rgb24>) -> Vec<u8> {
+    let row_bytes = frame.width * 3
+    let header = "P6\n${frame.width} ${frame.height}\n255\n"
+    let out = Vec.with_capacity_u8(header.len() + row_bytes * frame.height)
+    out.push_str(header)
+    if frame.stride == row_bytes {
+        out.push_bytes(frame.data.view_of()[0..row_bytes * frame.height])
+    } else {
+        let row = 0u64
+        for _ in 0u64..frame.height {
+            out.push_bytes(frame.data.view_of()[row..row + row_bytes])
+            row += frame.stride
+        }
+    }
+    out
+}
+
+/// Writes an `Rgb24` frame directly to a binary P6 PPM file with zero RGBA copy.
+pub fn write_ppm_rgb24(path: str, frame: Video<Rgb24>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = encode_ppm_rgb24(frame)
+    let n = bytes.len()
+    std.sys.Fs.write(path, bytes)?
+    n
+}
+
 test "pix layouts compute accurate strides and byte sizes" {
     assert Gray8.name() == "gray8" && Gray8.row_stride(322) == 322 && Gray8.frame_bytes(322, 182) == 322 * 182
     assert NV12.name() == "nv12" && NV12.row_stride(64) == 64 && NV12.frame_bytes(64, 32) == 64 * 32 * 3 / 2
     assert NV12.frame_bytes(3, 3) == 9 + 2 * 2 * 2
+    assert Rgb24.name() == "rgb24" && Rgb24.row_stride(64) == 192 && Rgb24.frame_bytes(64, 32) == 64 * 32 * 3
     assert RGBA.name() == "rgba" && RGBA.row_stride(64) == 256 && RGBA.frame_bytes(64, 32) == 64 * 32 * 4
 }
 
@@ -188,4 +227,31 @@ test "video frames move across typed channels" {
     let got = ch.recv() ?? FramePool.take(mut pool, 0, 0, 0)
     assert got.width == 8 && got.height == 4 && got.stride == 32 && got.pts_us == 42
     assert got.data.len() == 8 * 4 * 4
+}
+
+@budget(max_heap_allocs: 0)
+priv fn recycle_rgb24_zero_alloc(mut pool: FramePool<Rgb24>) -> u64 {
+    let f = FramePool.take(mut pool, 32, 16, 99)
+    let n = f.data.len()
+    FramePool.give(mut pool, move f)
+    n
+}
+
+test "rgb24 frame pool recycles with zero allocs and encodes tight/padded ppm" {
+    let pool = FramePool.new(Rgb24 {})
+    let warm = FramePool.take(mut pool, 32, 16, 0)
+    assert warm.stride == 96 && warm.data.len() == 32 * 16 * 3
+    FramePool.give(mut pool, move warm)
+    assert recycle_rgb24_zero_alloc(mut pool) == 32 * 16 * 3
+
+    let small = FramePool.take(mut pool, 2, 2, 0)
+    let pixels: [u8; 12] = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]
+    std.Vec.copy_from_slice(mut small.data, 0, pixels, 0, 12)
+    let ppm = encode_ppm_rgb24(small)
+    assert ppm.view_of() == b"P6\n2 2\n255\n\x0a\x14\x1e\x28\x32\x3c\x46\x50\x5a\x64\x6e\x78"
+
+    let padded_data: Vec<u8> = [1, 2, 3, 4, 5, 6, 99, 99, 7, 8, 9, 10, 11, 12, 99, 99]
+    let padded = Video<Rgb24> { fmt: Rgb24 {}, width: 2, height: 2, stride: 8, pts_us: 0, data: padded_data }
+    let enc = encode_ppm_rgb24(padded)
+    assert enc.view_of() == b"P6\n2 2\n255\n\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c"
 }

@@ -238,6 +238,12 @@ pub struct PipelineConfig {
     pub track: bool
     pub osd: bool
     pub reconfigs: Vec<ReconfigRule>
+    pub multi_inputs: Vec<str>
+    pub batch_size: u64
+    pub batch_timeout_us: u64
+    pub tile_enabled: bool
+    pub tile_w: u64
+    pub tile_h: u64
 }
 
 pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamError } {
@@ -347,6 +353,30 @@ pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamE
             }
         }
 
+        let multi_inputs: Vec<str> = []
+        if root.opt_field("multi_in")? is .Some(arr) {
+            if !(arr.kind()? is .Array) { fail StreamError {} }
+            while arr.next_elem()? is .Some(elem) {
+                let u = elem.as_str()?
+                if u.is_empty() { fail StreamError {} }
+                multi_inputs.push(move u)
+            }
+            if multi_inputs.is_empty() { fail StreamError {} }
+        }
+        let batch_size = root.u64_or("batch_size", 4)?
+        if batch_size == 0 || batch_size > 8 { fail StreamError {} }
+        let batch_timeout_us = root.u64_or("batch_timeout_us", 20_000)?
+        if batch_timeout_us > 5_000_000 { fail StreamError {} }
+        let tile_enabled = false
+        let tile_w = 0u64
+        let tile_h = 0u64
+        if root.opt_str("tile")? is .Some(spec) {
+            let (tw, th) = parse_tile_spec(spec)?
+            tile_enabled = true
+            tile_w = tw
+            tile_h = th
+        }
+
         PipelineConfig {
             has_input,
             input,
@@ -380,6 +410,12 @@ pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamE
             track,
             osd,
             reconfigs,
+            multi_inputs,
+            batch_size,
+            batch_timeout_us,
+            tile_enabled,
+            tile_w,
+            tile_h,
         }
     } catch {
         std.json.Bad { .. } => fail StreamError {},
@@ -475,4 +511,36 @@ test "reconfig spec parses frame and filter chain" {
     assert (try { parse_reconfig_spec("0=invert")? }).is_err()
     assert (try { parse_reconfig_spec("5=bad")? }).is_err()
     assert (try { parse_reconfig_spec("noeq")? }).is_err()
+}
+
+test "pipeline json config parses multi_in, batch_size, batch_timeout_us, and tile" {
+    let raw = """
+    {
+      "multi_in": ["cam0.mp4", "cam1.mp4", "cam2.mp4", "cam3.mp4"],
+      "batch_size": 4,
+      "batch_timeout_us": 12500,
+      "tile": "1280x720",
+      "aot": "yolov8n_vpmadd.veinsy",
+      "aot_size": 640,
+      "infer_interval": 3,
+      "track": true,
+      "osd": true,
+      "sink": "fake",
+      "count": 30
+    }
+    """
+    let cfg = parse_pipeline_config(raw)?
+    assert cfg.multi_inputs.len() == 4
+    assert cfg.multi_inputs[0] == "cam0.mp4" && cfg.multi_inputs[3] == "cam3.mp4"
+    assert cfg.batch_size == 4 && cfg.batch_timeout_us == 12500
+    assert cfg.tile_enabled && cfg.tile_w == 1280 && cfg.tile_h == 720
+    assert cfg.onnx_enabled && cfg.onnx_aot && cfg.track && cfg.osd && cfg.infer_interval == 3
+    assert cfg.sink == .Fake && cfg.count == 30
+
+    assert (try { parse_pipeline_config("{\"multi_in\": []}")? }).is_err()
+    assert (try { parse_pipeline_config("{\"multi_in\": [\"\"]}")? }).is_err()
+    assert (try { parse_pipeline_config("{\"batch_size\": 0}")? }).is_err()
+    assert (try { parse_pipeline_config("{\"batch_size\": 9}")? }).is_err()
+    assert (try { parse_pipeline_config("{\"batch_timeout_us\": 5000001}")? }).is_err()
+    assert (try { parse_pipeline_config("{\"tile\": \"bad\"}")? }).is_err()
 }

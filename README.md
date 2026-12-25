@@ -25,9 +25,9 @@ make build
 ./veins --filter invert --sink rtsp://127.0.0.1:8554/out rtsp://127.0.0.1:8554/in 300
 ./veins --onnx .deps/models/mobilenetv2-12-int8.onnx --onnx-workers 4 --onnx-threads 1 --fakesink --metrics sample.mp4 120
 ./veins --aot .deps/models/squeezenet1.1.veinsw --onnx-workers 4 --motion-threshold 5 --fakesink --metrics sample.mp4 120
-./veins --filter brighten:0 --aot .deps/models/yolov8n_turbo.veinsy --aot-size 1088 --onnx-workers 4 --onnx-threads 2 --infer-interval 3 --track --osd --fakesink sample.mp4 200
-./veins --multi-in cam1.mp4,cam2.mp4,cam3.mp4,cam4.mp4 --batch-size 4 --tile 1280x720 --aot .deps/models/yolov8n_vpmadd.veinsy --aot-size 640 --sink rtsp://127.0.0.1:8554/tiled 120
-./veins --aot .deps/models/yolov8n_vpmadd.veinsy --aot-size 640 --sgie .deps/models/mobilenetv2.veinsm --onnx-threads 4 --fakesink sample.mp4 60
+./veins --color --aot .deps/models/yolov8n_turbo_rgb.veinsy --aot-size 640 --infer-interval 3 --track --osd --sink rtsp://127.0.0.1:8554/color sample.mp4 200
+./veins --multi-in cam1.mp4,cam2.mp4,cam3.mp4,cam4.mp4 --batch-size 4 --infer-interval 3 --track --osd --tile 1280x720 --aot .deps/models/yolov8n_vpmadd.veinsy --aot-size 640 --sink rtsp://127.0.0.1:8554/tiled 120
+./veins --aot .deps/models/yolov8n_640_vpmadd.veinsm --sgie .deps/models/mobilenetv2.veinsm --onnx-threads 4 --fakesink sample.mp4 60
 ./veins --config pipeline.json
 ./veins rtsp://127.0.0.1:8554/stream 150 preview.pgm
 ./veins --decode-only rtsp://127.0.0.1:8554/stream 150
@@ -91,19 +91,22 @@ avoid credentials in command-line arguments.
   - `.veinsm` (`aot_graph.blood`, compiled from **any** standard vision ONNX
     graph via `tools/compile_onnx.py` — tested on MobileNetV2, SqueezeNet 1.1,
     and YOLOv8n): general static-liveness DAG runtime with Conv+BN folding,
-    `4×24` FP32 & `W11A12` `2×16_d2` `vpmaddwd`, Winograd `F(4x4, 3x3)`,
-    AVX2 depthwise `3×3`, pooling, resize, residual add, concat/split, and
-    Classifier / YOLO Detect heads.
+    `4×24` FP32 & `W11A12` `2×16_d2` `vpmaddwd`, direct zero-`im2col` `3×3 s=2`
+    (FP32 & `W10A12` `vpmaddwd`), Winograd `F(4x4, 3x3)`, AVX2 depthwise `3×3`,
+    separable `5×5` MaxPool, automatic factored `Resize2x+Concat+1×1` &
+    `Concat2+1×1` fusion, automatic sparse demand-driven YOLO Detect box head,
+    and Classifier / YOLO Detect heads.
   - `--sgie CLASSIFIER.veinsm` attaches a zero-alloc secondary ROI classifier
     (`PGIE → SGIE` cascade) that crops and classifies every detected box in
-    pure Blood.
+    pure Blood (single-stream and multi-stream).
   - `.veinsw` (`aot_cnn.blood`, compiled via `tools/compile_squeezenet.py`):
     SqueezeNet 1.1 with collapsed Gray8 stem, Winograd `F(2x2, 3x3)`, 6×16 AVX2
     `f32x8.fma`, and fused `Conv25+ReLU+GAP`.
   - `.veinsy` (`aot_yolo.blood` + `aot_yolo_turbo.blood` + `aot_yolo_vpmadd.blood`
-    + `aot_yolo_batch.blood`, compiled via `tools/compile_yolov8.py`): stock
-    63-Conv YOLOv8n at any stride-32 resolution via `--aot-size N` (64–2048,
-    default `640`, e.g. `1088`), supporting five auto-detected binary formats:
+    + `aot_yolo_rgb.blood` + `aot_yolo_batch.blood`, compiled via
+    `tools/compile_yolov8.py`): stock 63-Conv YOLOv8n at any stride-32
+    resolution via `--aot-size N` (64–2048, default `640`, e.g. `1088`),
+    supporting six auto-detected binary formats:
     - `--dtype turbo` (`VNY80004`, 29.9 MB, **fastest FP32**, 0.9996 IoU / 100% match):
       `4×24` AVX2 FMA GEMMs (`MC=72`), zero-`vdivps` minimax `silu_pw66`,
       balanced Winograd `F(4x4, 3x3)` with strided zero-copy `C2f`, split-helper
@@ -113,28 +116,36 @@ avoid credentials in command-line arguments.
       L2 ring-buffer stem with 16:9 pad-row shortcut, zero-`cls_out` L1-tiled
       `cv3.2` + AVX2 scan, and 100% bit-exact sparse demand-driven Detect Box
       head (`cv2.{0,1,2}` evaluated only on surviving class anchors).
-    - `--dtype vpmadd` (`VNY80005`, 16.8 MB, **256-bit `vpmaddwd`**, 0.9934 IoU / 100% match):
-      compiles all 37 heavy layers (`IC >= 64, OC >= 64`, 18 Winograd `F(4x4)` +
-      19 `1×1`) to overflow-proof `W11A12` signed 16-bit integer `vpmaddwd %ymm`
-      (`2×16_d2` dual-accumulator `wrapping_sub`, SROA `vpbroadcastd`, 7-insn
-      IEEE-754 magic-add per-row activation quantization, 44% smaller weights,
-      fastest at `640`/`320` on Haswell and unlocks 2× AVX2 FP32 compute ceiling
-      on Zen 3–5 & Intel 12th–15th Gen CPUs) over Round-2 Turbo's full fused graph.
+    - `--dtype turbo-rgb` (`VNY80006`, 29.9 MB, **native full-color RGB24**):
+      keeps the full 3-channel RGB `model.0` stem (`K=27`) for `--color`
+      pipelines (`0`-px / `0`-milli exact match vs ONNX Runtime RGB).
+    - `--dtype vpmadd` (`VNY80005`, 16.5 MB, **41-layer 256-bit `vpmaddwd`**, 0.998 IoU):
+      compiles 41/63 heavy layers (18 Winograd `F(4x4)` + 19 `1×1` in `W11A12`,
+      plus 4 direct zero-`im2col` `3×3 s=2` layers in `W10A12`) to overflow-proof
+      signed 16-bit integer `vpmaddwd %ymm` (`2×16_d2` dual-accumulator
+      `wrapping_sub`, SROA `vpbroadcastd`, 7-insn IEEE-754 magic-add quant,
+      45% smaller weights, fastest at `640`/`320` on Haswell and unlocks 2×
+      AVX2 FP32 compute ceiling on Zen 3–5 & Intel 12th–15th Gen CPUs).
     - `--dtype fp32` (`VNY80001`, 18.2 MB, Winograd `F(2x2, 3x3)`, bit-exact).
     - `--dtype f16` (`VNY80003`, 8.7 MB, hardware F16C `vcvtph2ps`, 0.9987 IoU).
     - `--dtype w8` (`VNY80002`, 4.5 MB, symmetric per-channel & per-Winograd-point
       INT8 weights, 3.9× smaller / L3-resident, 0.9728 IoU).
+  - `--color` enables the native end-to-end `Rgb24` pipeline (`FramePool<Rgb24>`,
+    3-channel `VNY80006` / RGB `.veinsm` inference, `Osd.draw_rgb24`, full-color
+    H.264 `RtspSink`, 24-bit truecolor ANSI preview, and direct P6 PPM export).
   - `--track`, `--osd`, and `--infer-interval N` (1–64): runs DeepStream-style
     Pure-Blood ByteTrack + constant-velocity Kalman tracking (`tracker.blood`)
     and zero-alloc AVX2 SIMD On-Screen Display (`osd.blood` — 2px boxes, 5×7
-    font labels, trajectory trails, FPS HUD on `Gray8` and `RGBA`), running
-    full detection every `N`th frame and Kalman prediction in `< 50 us` on
-    intermediate frames.
+    font labels, trajectory trails, FPS HUD on `Gray8`, `Rgb24`, and `RGBA`),
+    running full detection every `N`th frame and Kalman prediction in `< 50 us`
+    on intermediate frames.
   - `--in URL` (repeatable) / `--multi-in URL1,URL2,...`, `--batch-size B`
-    (1–8), `--batch-timeout-us US`, and `--tile WxH`: Pure-Blood `StreamMux`
-    (`mux.blood`), AVX2 SIMD `StreamTiler` (`tiler.blood`), and true `B`-frame
-    cross-stream batched YOLOv8n (`aot_yolo_batch.blood`) feeding `RtspSink`,
-    `PreviewSink`, `FakeSink`, or PGM/PPM output.
+    (1–8), `--batch-timeout-us US`, and `--tile WxH`: Pure-Blood lockstep
+    `StreamMux` (`mux.blood`), AVX2 SIMD `StreamTiler` with native-resolution
+    per-cell OSD & `CAM 0..N` badges (`tiler.blood`), per-camera ByteTrack +
+    `--infer-interval` (`multi_pipeline.blood`), and true `B`-frame batched
+    YOLOv8n / `.veinsm` + `--sgie` feeding `RtspSink`, `PreviewSink`, `FakeSink`,
+    or PGM/PPM output (also configurable via JSON `--config`).
   - All engines support `--onnx-workers`, `--motion-threshold`, `--infer-log PATH`
     (lock-free `pts_us`-sorted JSONL), and JSON `--config`.
 
