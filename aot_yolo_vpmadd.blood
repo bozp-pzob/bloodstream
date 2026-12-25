@@ -35,18 +35,18 @@ pub struct YoloVpmaddWeights {
     pub is_rgb: bool = false
 }
 
-/// Parses a `VNY80005` (Gray8) or `VNY80007` (Full-Color RGB24) `vpmaddwd` `.veinsy` payload.
+/// Parses a `VNY80005` (Gray8) or `VNY80007` (Full-Color RGB24) `vpmaddwd` `.bsy` payload with full bounds validation.
 pub fn YoloVpmaddWeights.from_bytes(bytes: [u8])
     -> YoloVpmaddWeights needs { std.sys.Stdio } fails { StreamError } {
     // Header: 8 magic + 4*u32 + 63*4*u32 = 1032 bytes.
     if bytes.len() < 1032 {
-        std.sys.Stdio.eprintln("aot-yolo-vpmadd: weight file truncated")
+        std.sys.Stdio.eprintln("aot-yolo-vpmadd: .bsy weight file truncated")
         fail StreamError {}
     }
     if bytes[0] != 86u8 || bytes[1] != 78u8 || bytes[2] != 89u8 || bytes[3] != 56u8
         || bytes[4] != 48u8 || bytes[5] != 48u8 || bytes[6] != 48u8
         || (bytes[7] != 53u8 && bytes[7] != 55u8) {
-        std.sys.Stdio.eprintln("aot-yolo-vpmadd: invalid magic (expected VNY80005 or VNY80007)")
+        std.sys.Stdio.eprintln("aot-yolo-vpmadd: invalid .bsy magic (expected VNY80005 or VNY80007)")
         fail StreamError {}
     }
     let is_rgb = bytes[7] == 55u8
@@ -56,7 +56,7 @@ pub fn YoloVpmaddWeights.from_bytes(bytes: [u8])
     let num_s = std.bytes.load_u32_le(bytes, 20).to_u64()
     let expected = 1032 + num_f32 * 4 + num_i16 * 2 + num_s * 4
     if layers != 63 || bytes.len() != expected {
-        std.sys.Stdio.eprintln("aot-yolo-vpmadd: unexpected layer count or payload size")
+        std.sys.Stdio.eprintln("aot-yolo-vpmadd: unexpected .bsy layer count or payload size")
         fail StreamError {}
     }
     let kinds = [0u32; 63]
@@ -65,10 +65,37 @@ pub fn YoloVpmaddWeights.from_bytes(bytes: [u8])
     let b_off = [0u64; 63]
     for i in 0u64..63 {
         let base = 24 + i * 16
-        kinds[i] = std.bytes.load_u32_le(bytes, base)
-        w_off[i] = std.bytes.load_u32_le(bytes, base + 4).to_u64()
-        s_off[i] = std.bytes.load_u32_le(bytes, base + 8).to_u64()
-        b_off[i] = std.bytes.load_u32_le(bytes, base + 12).to_u64()
+        let kd = std.bytes.load_u32_le(bytes, base)
+        let wo = std.bytes.load_u32_le(bytes, base + 4).to_u64()
+        let so = std.bytes.load_u32_le(bytes, base + 8).to_u64()
+        let bo = std.bytes.load_u32_le(bytes, base + 12).to_u64()
+        let (w_need, s_need, b_need, mode) = yolo_vpmadd_layer_need(i, is_rgb)
+        let kind_ok = if mode == 0u32 {
+            kd == 0u32
+        } else if mode == 1u32 {
+            kd == 1u32
+        } else {
+            kd == 0u32 || kd == 2u32
+        }
+        if !kind_ok || bo + b_need > num_f32 {
+            std.sys.Stdio.eprintln("aot-yolo-vpmadd: .bsy invalid layer kind or bias offset out of bounds")
+            fail StreamError {}
+        }
+        if kd == 0u32 {
+            if wo + w_need > num_f32 {
+                std.sys.Stdio.eprintln("aot-yolo-vpmadd: .bsy FP32 layer weight offset out of bounds")
+                fail StreamError {}
+            }
+        } else {
+            if wo + w_need > num_i16 || so + s_need > num_s {
+                std.sys.Stdio.eprintln("aot-yolo-vpmadd: .bsy i16 weight or scale offset out of bounds")
+                fail StreamError {}
+            }
+        }
+        kinds[i] = kd
+        w_off[i] = wo
+        s_off[i] = so
+        b_off[i] = bo
     }
     let data_f32 = Vec.with_capacity<f32>(num_f32)
     let pos = 1032u64
@@ -2529,30 +2556,67 @@ test "aot_yolo_vpmadd conv3x3_s2_direct_vpmadd_par matches scalar reference" {
     }
 }
 
+priv fn vp_push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push_byte((v & 255u32).to_u8())
+    buf.push_byte(((v >> 8u32) & 255u32).to_u8())
+    buf.push_byte(((v >> 16u32) & 255u32).to_u8())
+    buf.push_byte(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn vp_set_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 255u32).to_u8()
+    buf[off + 1] = ((v >> 8u32) & 255u32).to_u8()
+    buf[off + 2] = ((v >> 16u32) & 255u32).to_u8()
+    buf[off + 3] = ((v >> 24u32) & 255u32).to_u8()
+}
+
 priv fn build_min_vpmadd_blob(magic_last_byte: u8) -> Vec<u8> {
-    // 1032-byte header + 0 f32 + 0 i16 + 0 scales, all kinds=1 so repack_layer_16_to_24 is skipped.
-    let buf = Vec.with_capacity_u8(1032)
+    // Valid minimal shared-offset blob:
+    //   max FP32 layer = layer 57 (64*256*9 = 147456), max i16 layer = layer 60 (36*80*256 = 737280),
+    //   max neg_scales = layer 22 (36*128 = 4608).
+    let num_f32 = 147456u32
+    let num_i16 = 737280u32
+    let num_s = 4608u32
+    let total = 1032u64 + num_f32.to_u64() * 4 + num_i16.to_u64() * 2 + num_s.to_u64() * 4
+    let buf = Vec.with_capacity_u8(total)
     // "VNY8000" + magic_last_byte
     buf.push_byte(86u8); buf.push_byte(78u8); buf.push_byte(89u8); buf.push_byte(56u8)
     buf.push_byte(48u8); buf.push_byte(48u8); buf.push_byte(48u8); buf.push_byte(magic_last_byte)
-    // layers = 63, num_f32 = 0, num_i16 = 0, num_s = 0
-    buf.push_byte(63u8); buf.push_byte(0u8); buf.push_byte(0u8); buf.push_byte(0u8)
-    for _ in 0u64..12 { buf.push_byte(0u8) }
-    // 63 entries: kind=1, w_off=0, s_off=0, b_off=0
-    for _ in 0u64..63 {
-        buf.push_byte(1u8); buf.push_byte(0u8); buf.push_byte(0u8); buf.push_byte(0u8)
-        for _ in 0u64..12 { buf.push_byte(0u8) }
+    vp_push_u32_le(mut buf, 63u32)
+    vp_push_u32_le(mut buf, num_f32)
+    vp_push_u32_le(mut buf, num_i16)
+    vp_push_u32_le(mut buf, num_s)
+    // 63 entries with valid per-layer kinds and shared offset 0
+    for i in 0u64..63 {
+        let (_, _, _, mode) = yolo_vpmadd_layer_need(i, magic_last_byte == 55u8)
+        let kd = if mode == 1u32 { 1u32 } else if mode == 2u32 { 2u32 } else { 0u32 }
+        vp_push_u32_le(mut buf, kd)
+        vp_push_u32_le(mut buf, 0u32)
+        vp_push_u32_le(mut buf, 0u32)
+        vp_push_u32_le(mut buf, 0u32)
     }
+    for _ in 0u64..(total - 1032) { buf.push_byte(0u8) }
     buf
 }
 
-test "aot_yolo_vpmadd YoloVpmaddWeights.from_bytes accepts both VNY80005 and VNY80007" {
+priv fn vp_load_is_err(bytes: [u8]) -> bool {
+    let rejected = false
+    provide { std.sys.Stdio.Null } {
+        try {
+            let _ = YoloVpmaddWeights.from_bytes(bytes)?
+        } catch {
+            StreamError {} => { rejected = true }
+        }
+    }
+    rejected
+}
+
+test "aot_yolo_vpmadd YoloVpmaddWeights.from_bytes accepts both VNY80005 and VNY80007 and rejects crafted OOB inputs" {
     let b5 = build_min_vpmadd_blob(53u8)
     let b7 = build_min_vpmadd_blob(55u8)
     let b_bad = build_min_vpmadd_blob(54u8)
     let ok5 = false
     let ok7 = false
-    let rejected_bad = false
     provide { std.sys.Stdio.Null } {
         try {
             let w5 = YoloVpmaddWeights.from_bytes(b5.view_of())?
@@ -2566,11 +2630,36 @@ test "aot_yolo_vpmadd YoloVpmaddWeights.from_bytes accepts both VNY80005 and VNY
         } catch {
             StreamError {} => { ok7 = false }
         }
-        try {
-            let _ = YoloVpmaddWeights.from_bytes(b_bad.view_of())?
-        } catch {
-            StreamError {} => { rejected_bad = true }
-        }
     }
-    assert ok5 && ok7 && rejected_bad
+    assert ok5 && ok7
+    assert vp_load_is_err(b_bad.view_of())
+
+    // Truncated header
+    let trunc: [u8; 32] = [0u8; 32]
+    assert vp_load_is_err(trunc)
+
+    // Corrupted FP32 repack offset w_off[6] (must NOT panic in repack_layer_16_to_24!)
+    let oob_repack6 = build_min_vpmadd_blob(53u8)
+    vp_set_u32_le(mut oob_repack6, 24 + 6 * 16 + 4, 140000u32)
+    assert vp_load_is_err(oob_repack6.view_of())
+
+    // Corrupted i16 weight offset on layer 60
+    let oob_i16 = build_min_vpmadd_blob(53u8)
+    vp_set_u32_le(mut oob_i16, 24 + 60 * 16 + 4, 1u32)
+    assert vp_load_is_err(oob_i16.view_of())
+
+    // Corrupted neg_scales offset on layer 22 (needs 36*128 = 4608)
+    let oob_s = build_min_vpmadd_blob(53u8)
+    vp_set_u32_le(mut oob_s, 24 + 22 * 16 + 8, 1u32)
+    assert vp_load_is_err(oob_s.view_of())
+
+    // Corrupted bias offset on layer 20 (needs 256 floats)
+    let oob_b = build_min_vpmadd_blob(53u8)
+    vp_set_u32_le(mut oob_b, 24 + 20 * 16 + 12, 147400u32)
+    assert vp_load_is_err(oob_b.view_of())
+
+    // Invalid kind on layer 15 (must be 1, set to 0)
+    let bad_kind = build_min_vpmadd_blob(53u8)
+    vp_set_u32_le(mut bad_kind, 24 + 15 * 16, 0u32)
+    assert vp_load_is_err(bad_kind.view_of())
 }

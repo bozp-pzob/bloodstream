@@ -70,7 +70,7 @@ static void free_sink(RtspSink *s) {
     av_frame_free(&s->frame);
     avcodec_free_context(&s->codec);
     if (s->oc) {
-        if (!(s->oc->oformat->flags & AVFMT_NOFILE) && s->oc->pb) {
+        if (s->oc->oformat && !(s->oc->oformat->flags & AVFMT_NOFILE) && s->oc->pb) {
             avio_closep(&s->oc->pb);
         }
         avformat_free_context(s->oc);
@@ -109,7 +109,7 @@ static void assign_frame_pts(RtspSink *s, int64_t pts_us) {
 }
 
 RtspSink *bloodstream_rtsp_open(const uint8_t *url_bytes, size_t len, uint64_t width, uint64_t height, uint32_t fps) {
-    if (!len || memchr(url_bytes, 0, len) || width == 0 || height == 0 ||
+    if (!url_bytes || !len || memchr(url_bytes, 0, len) || width == 0 || height == 0 ||
         width > 8192 || height > 8192) {
         rtsp_report("arguments", AVERROR(EINVAL));
         return NULL;
@@ -167,10 +167,12 @@ RtspSink *bloodstream_rtsp_open(const uint8_t *url_bytes, size_t len, uint64_t w
     s->codec->framerate = (AVRational){s->fps, 1};
     s->codec->gop_size = s->fps;
     s->codec->max_b_frames = 0;
-    if (s->oc->oformat->flags & AVFMT_GLOBALHEADER)
+    if (s->oc->oformat && (s->oc->oformat->flags & AVFMT_GLOBALHEADER))
         s->codec->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    av_opt_set(s->codec->priv_data, "preset", "ultrafast", 0);
-    av_opt_set(s->codec->priv_data, "tune", "zerolatency", 0);
+    if (s->codec->priv_data && enc->name && strncmp(enc->name, "libx264", 7) == 0) {
+        (void)av_opt_set(s->codec->priv_data, "preset", "ultrafast", 0);
+        (void)av_opt_set(s->codec->priv_data, "tune", "zerolatency", 0);
+    }
 
     stage = "open encoder";
     rc = avcodec_open2(s->codec, enc, NULL);
@@ -196,9 +198,10 @@ RtspSink *bloodstream_rtsp_open(const uint8_t *url_bytes, size_t len, uint64_t w
 
     // Pre-fill chroma planes with neutral 128 once for Gray8 input.
     int chroma_h = s->enc_h / 2;
+    size_t chroma_w = (size_t)(s->enc_w / 2);
     for (int y = 0; y < chroma_h; ++y) {
-        memset(s->frame->data[1] + y * s->frame->linesize[1], 128, s->enc_w / 2);
-        memset(s->frame->data[2] + y * s->frame->linesize[2], 128, s->enc_w / 2);
+        memset(s->frame->data[1] + (ptrdiff_t)y * s->frame->linesize[1], 128, chroma_w);
+        memset(s->frame->data[2] + (ptrdiff_t)y * s->frame->linesize[2], 128, chroma_w);
     }
 
     AVDictionary *opts = NULL;
@@ -217,9 +220,9 @@ fail:
 }
 
 int32_t bloodstream_rtsp_push(RtspSink *s, const uint8_t *data, size_t len, uint64_t width, uint64_t height, uint64_t stride, int64_t pts_us) {
-    if (!s || (int)width != s->width || (int)height != s->height || stride < width)
+    if (!s || !data || (int)width != s->width || (int)height != s->height || stride < width)
         return rtsp_report("invalid frame", AVERROR(EINVAL));
-    size_t needed = (size_t)(height - 1) * stride + width;
+    size_t needed = (size_t)(height - 1) * (size_t)stride + (size_t)width;
     if (len < needed) return rtsp_report("short frame", AVERROR(EINVAL));
 
     s->deadline = av_gettime_relative() + 10000000;
@@ -228,20 +231,21 @@ int32_t bloodstream_rtsp_push(RtspSink *s, const uint8_t *data, size_t len, uint
 
     // Ensure chroma planes remain neutral if libx264 reallocated backing buffers.
     int chroma_h = s->enc_h / 2;
+    size_t chroma_w = (size_t)(s->enc_w / 2);
     for (int y = 0; y < chroma_h; ++y) {
-        memset(s->frame->data[1] + y * s->frame->linesize[1], 128, s->enc_w / 2);
-        memset(s->frame->data[2] + y * s->frame->linesize[2], 128, s->enc_w / 2);
+        memset(s->frame->data[1] + (ptrdiff_t)y * s->frame->linesize[1], 128, chroma_w);
+        memset(s->frame->data[2] + (ptrdiff_t)y * s->frame->linesize[2], 128, chroma_w);
     }
 
     for (int y = 0; y < s->height; ++y) {
-        uint8_t *dst_row = s->frame->data[0] + y * s->frame->linesize[0];
-        const uint8_t *src_row = data + (size_t)y * stride;
+        uint8_t *dst_row = s->frame->data[0] + (ptrdiff_t)y * s->frame->linesize[0];
+        const uint8_t *src_row = data + (size_t)y * (size_t)stride;
         memcpy(dst_row, src_row, (size_t)s->width);
         if (s->enc_w > s->width) dst_row[s->width] = src_row[s->width - 1];
     }
     if (s->enc_h > s->height) {
-        uint8_t *dst_row = s->frame->data[0] + s->height * s->frame->linesize[0];
-        const uint8_t *prev = s->frame->data[0] + (s->height - 1) * s->frame->linesize[0];
+        uint8_t *dst_row = s->frame->data[0] + (ptrdiff_t)s->height * s->frame->linesize[0];
+        const uint8_t *prev = s->frame->data[0] + (ptrdiff_t)(s->height - 1) * s->frame->linesize[0];
         memcpy(dst_row, prev, (size_t)s->enc_w);
     }
 
@@ -288,7 +292,11 @@ int32_t bloodstream_rtsp_close(RtspSink *s) {
         if (avcodec_send_frame(s->codec, NULL) == 0) {
             if (drain_packets(s) < 0) rc = -1;
         }
-        if (av_write_trailer(s->oc) < 0) rc = -1;
+        int tr = av_write_trailer(s->oc);
+        if (tr < 0) {
+            rtsp_report("write trailer", tr);
+            rc = -1;
+        }
     }
     free_sink(s);
     return rc;
@@ -350,9 +358,11 @@ Mp4Sink *bloodstream_mp4_open(const uint8_t *path_bytes, size_t len, uint64_t wi
     s->codec->framerate = (AVRational){s->fps, 1};
     s->codec->gop_size = s->fps;
     s->codec->max_b_frames = 0;
-    if (s->oc->oformat->flags & AVFMT_GLOBALHEADER)
+    if (s->oc->oformat && (s->oc->oformat->flags & AVFMT_GLOBALHEADER))
         s->codec->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    av_opt_set(s->codec->priv_data, "preset", "ultrafast", 0);
+    if (s->codec->priv_data && enc->name && strncmp(enc->name, "libx264", 7) == 0) {
+        (void)av_opt_set(s->codec->priv_data, "preset", "ultrafast", 0);
+    }
 
     stage = "open encoder";
     rc = avcodec_open2(s->codec, enc, NULL);
@@ -380,12 +390,13 @@ Mp4Sink *bloodstream_mp4_open(const uint8_t *path_bytes, size_t len, uint64_t wi
 
     // Pre-fill chroma planes with neutral 128 once for Gray8 input.
     int chroma_h = s->enc_h / 2;
+    size_t chroma_w = (size_t)(s->enc_w / 2);
     for (int y = 0; y < chroma_h; ++y) {
-        memset(s->frame->data[1] + y * s->frame->linesize[1], 128, s->enc_w / 2);
-        memset(s->frame->data[2] + y * s->frame->linesize[2], 128, s->enc_w / 2);
+        memset(s->frame->data[1] + (ptrdiff_t)y * s->frame->linesize[1], 128, chroma_w);
+        memset(s->frame->data[2] + (ptrdiff_t)y * s->frame->linesize[2], 128, chroma_w);
     }
 
-    if (!(s->oc->oformat->flags & AVFMT_NOFILE)) {
+    if (s->oc->oformat && !(s->oc->oformat->flags & AVFMT_NOFILE)) {
         stage = "open file";
         rc = avio_open(&s->oc->pb, path, AVIO_FLAG_WRITE);
         if (rc < 0) goto fail;
@@ -418,20 +429,21 @@ int32_t bloodstream_mp4_push_gray8(Mp4Sink *s, const uint8_t *gray, size_t len, 
     if (rc < 0) return mp4_report("make writable", rc);
 
     int chroma_h = s->enc_h / 2;
+    size_t chroma_w = (size_t)(s->enc_w / 2);
     for (int y = 0; y < chroma_h; ++y) {
-        memset(s->frame->data[1] + y * s->frame->linesize[1], 128, s->enc_w / 2);
-        memset(s->frame->data[2] + y * s->frame->linesize[2], 128, s->enc_w / 2);
+        memset(s->frame->data[1] + (ptrdiff_t)y * s->frame->linesize[1], 128, chroma_w);
+        memset(s->frame->data[2] + (ptrdiff_t)y * s->frame->linesize[2], 128, chroma_w);
     }
 
     for (int y = 0; y < s->height; ++y) {
-        uint8_t *dst_row = s->frame->data[0] + y * s->frame->linesize[0];
+        uint8_t *dst_row = s->frame->data[0] + (ptrdiff_t)y * s->frame->linesize[0];
         const uint8_t *src_row = gray + (size_t)y * (size_t)s->width;
         memcpy(dst_row, src_row, (size_t)s->width);
         if (s->enc_w > s->width) dst_row[s->width] = src_row[s->width - 1];
     }
     if (s->enc_h > s->height) {
-        uint8_t *dst_row = s->frame->data[0] + s->height * s->frame->linesize[0];
-        const uint8_t *prev = s->frame->data[0] + (s->height - 1) * s->frame->linesize[0];
+        uint8_t *dst_row = s->frame->data[0] + (ptrdiff_t)s->height * s->frame->linesize[0];
+        const uint8_t *prev = s->frame->data[0] + (ptrdiff_t)(s->height - 1) * s->frame->linesize[0];
         memcpy(dst_row, prev, (size_t)s->enc_w);
     }
 
@@ -477,10 +489,18 @@ int32_t bloodstream_mp4_close(Mp4Sink *s) {
         if (avcodec_send_frame(s->codec, NULL) == 0) {
             if (drain_packets(s) < 0) rc = -1;
         }
-        if (av_write_trailer(s->oc) < 0) rc = -1;
+        int tr = av_write_trailer(s->oc);
+        if (tr < 0) {
+            mp4_report("write trailer", tr);
+            rc = -1;
+        }
     }
-    if (s->oc && !(s->oc->oformat->flags & AVFMT_NOFILE) && s->oc->pb) {
-        if (avio_closep(&s->oc->pb) < 0) rc = -1;
+    if (s->oc && s->oc->oformat && !(s->oc->oformat->flags & AVFMT_NOFILE) && s->oc->pb) {
+        int cr = avio_closep(&s->oc->pb);
+        if (cr < 0) {
+            mp4_report("close file", cr);
+            rc = -1;
+        }
     }
     free_sink(s);
     return rc;

@@ -1,3 +1,6 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "cuda_filter.h"
 #include <signal.h>
 #include <stdatomic.h>
@@ -20,6 +23,7 @@ void bloodstream_install_signals(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = handle_stop_signal;
+    sa.sa_flags = SA_RESTART;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
@@ -109,7 +113,7 @@ static int enable_cuda(AVCodecContext *ctx, const AVCodec *codec) {
 }
 
 Decoder *bloodstream_open(const uint8_t *source, size_t len, uint32_t cuda) {
-    if (!len || memchr(source, 0, len)) {
+    if (!source || !len || memchr(source, 0, len)) {
         report("input", AVERROR(EINVAL));
         return NULL;
     }
@@ -143,7 +147,8 @@ Decoder *bloodstream_open(const uint8_t *source, size_t len, uint32_t cuda) {
     if (rc < 0) goto fail;
 
     // We consume timestamps directly and do not need a frame rate estimate.
-    int live = !strcmp(d->input->iformat->name, "rtsp");
+    int live = d->input->iformat && d->input->iformat->name &&
+               !strcmp(d->input->iformat->name, "rtsp");
     if (live) d->input->fps_probe_size = 0;
     stage = "probe streams";
     rc = avformat_find_stream_info(d->input, NULL);
@@ -203,8 +208,8 @@ fail:
     return NULL;
 }
 
-uint64_t bloodstream_width(Decoder *d) { return d->width; }
-uint64_t bloodstream_height(Decoder *d) { return d->height; }
+uint64_t bloodstream_width(Decoder *d) { return (uint64_t)d->width; }
+uint64_t bloodstream_height(Decoder *d) { return (uint64_t)d->height; }
 
 void bloodstream_cancel(Decoder *d) { atomic_store(&d->cancelled, 1); }
 
@@ -240,7 +245,7 @@ static AVFrame *gray_plane(Decoder *d, AVFrame *f) {
         d->gray->height = d->height;
         if (av_frame_get_buffer(d->gray, 32) < 0) return NULL;
     }
-    d->scale = sws_getCachedContext(d->scale, f->width, f->height, f->format,
+    d->scale = sws_getCachedContext(d->scale, f->width, f->height, (enum AVPixelFormat)f->format,
         f->width, f->height, AV_PIX_FMT_GRAY8, SWS_BILINEAR, NULL, NULL, NULL);
     if (!d->scale) return NULL;
     int rows = sws_scale(d->scale, (const uint8_t *const *)f->data, f->linesize,
@@ -261,12 +266,13 @@ typedef void (*Filter)(const uint8_t *, size_t, uint64_t, uint64_t, uint64_t, ui
 
 // The callback borrows the plane only while this slot belongs to the consumer.
 int32_t bloodstream_render(Decoder *d, uint32_t slot, Filter filter, uint64_t param, uint8_t *dst, size_t length) {
-    if (slot >= 3 || length != (size_t)d->width * d->height)
+    if (slot >= 3 || !dst || length != (size_t)d->width * (size_t)d->height)
         return report("invalid render target", AVERROR(EINVAL));
     AVFrame *source = d->frames[slot];
     // Transfer only frames actually requested by the consumer. A discarded
     // slot or a decode-only run never needs a host copy.
     if (source->format == AV_PIX_FMT_CUDA) {
+        if (!source->hw_frames_ctx) return report("download CUDA frame", AVERROR_INVALIDDATA);
         if (!d->download) d->download = av_frame_alloc();
         if (!d->download) return report("allocate download frame", AVERROR(ENOMEM));
         if (d->download->format != ((AVHWFramesContext *)source->hw_frames_ctx->data)->sw_format)
@@ -279,12 +285,13 @@ int32_t bloodstream_render(Decoder *d, uint32_t slot, Filter filter, uint64_t pa
     if (!f) return report("convert frame", AVERROR_INVALIDDATA);
     ptrdiff_t stride = f->linesize[0];
     if (stride < 0) {
+        size_t w = (size_t)f->width;
         for (int y = 0; y < f->height; ++y)
-            filter(f->data[0] + y * stride, f->width, f->width, 1, f->width, param,
-                   dst + (size_t)y * f->width, f->width);
+            filter(f->data[0] + (ptrdiff_t)y * stride, w, (uint64_t)w, 1, (uint64_t)w, param,
+                   dst + (size_t)y * w, w);
     } else {
-        size_t span = (size_t)(f->height - 1) * stride + f->width;
-        filter(f->data[0], span, f->width, f->height, stride, param, dst, length);
+        size_t span = (size_t)(f->height - 1) * (size_t)stride + (size_t)f->width;
+        filter(f->data[0], span, (uint64_t)f->width, (uint64_t)f->height, (uint64_t)stride, param, dst, length);
     }
     return 0;
 }
@@ -293,10 +300,11 @@ int32_t bloodstream_render(Decoder *d, uint32_t slot, Filter filter, uint64_t pa
 // via a cached SwsContext (zero per-frame mallocs).
 int32_t bloodstream_render_rgb24(Decoder *d, uint32_t slot, uint8_t *dst, size_t length) {
     size_t row_bytes = (size_t)d->width * 3;
-    if (slot >= 3 || length != row_bytes * (size_t)d->height)
+    if (slot >= 3 || !dst || length != row_bytes * (size_t)d->height)
         return report("invalid rgb24 render target", AVERROR(EINVAL));
     AVFrame *source = d->frames[slot];
     if (source->format == AV_PIX_FMT_CUDA) {
+        if (!source->hw_frames_ctx) return report("download CUDA frame", AVERROR_INVALIDDATA);
         if (!d->download) d->download = av_frame_alloc();
         if (!d->download) return report("allocate download frame", AVERROR(ENOMEM));
         if (d->download->format != ((AVHWFramesContext *)source->hw_frames_ctx->data)->sw_format)
@@ -311,12 +319,12 @@ int32_t bloodstream_render_rgb24(Decoder *d, uint32_t slot, uint8_t *dst, size_t
             memcpy(dst, source->data[0], length);
         } else {
             for (int y = 0; y < d->height; ++y)
-                memcpy(dst + (size_t)y * row_bytes, source->data[0] + y * stride, row_bytes);
+                memcpy(dst + (size_t)y * row_bytes, source->data[0] + (ptrdiff_t)y * stride, row_bytes);
         }
         return 0;
     }
     d->rgb_scale = sws_getCachedContext(
-        d->rgb_scale, source->width, source->height, source->format,
+        d->rgb_scale, source->width, source->height, (enum AVPixelFormat)source->format,
         d->width, d->height, AV_PIX_FMT_RGB24, SWS_BILINEAR, NULL, NULL, NULL);
     if (!d->rgb_scale) return report("create rgb24 scaler", AVERROR(ENOMEM));
 
@@ -342,7 +350,7 @@ int32_t bloodstream_render_rgb24(Decoder *d, uint32_t slot, uint8_t *dst, size_t
                          0, source->height, d->rgb->data, d->rgb->linesize);
     if (rows != d->height) return report("convert rgb24 frame", AVERROR_INVALIDDATA);
     for (int y = 0; y < d->height; ++y)
-        memcpy(dst + (size_t)y * row_bytes, d->rgb->data[0] + (size_t)y * d->rgb->linesize[0], row_bytes);
+        memcpy(dst + (size_t)y * row_bytes, d->rgb->data[0] + (size_t)y * (size_t)d->rgb->linesize[0], row_bytes);
     return 0;
 }
 
@@ -353,6 +361,8 @@ int32_t bloodstream_next(Decoder *d, uint32_t slot) {
     AVFrame *frame = d->frames[slot];
     d->deadline = av_gettime_relative() + 10000000;
     for (;;) {
+        if (atomic_load(&d->cancelled)) return -1;
+        if (atomic_load_explicit(&g_sig_interrupted, memory_order_relaxed)) return 0;
         int rc = avcodec_receive_frame(d->codec, frame);
         if (rc == 0) {
             if (d->codec->hw_device_ctx && frame->format != AV_PIX_FMT_CUDA)
@@ -362,7 +372,11 @@ int32_t bloodstream_next(Decoder *d, uint32_t slot) {
             return 1;
         }
         if (rc == AVERROR_EOF) return 0;
-        if (rc != AVERROR(EAGAIN)) return report("receive frame", rc);
+        if (rc != AVERROR(EAGAIN)) {
+            if (atomic_load(&d->cancelled)) return -1;
+            if (atomic_load_explicit(&g_sig_interrupted, memory_order_relaxed)) return 0;
+            return report("receive frame", rc);
+        }
 
         // The decoder requested input. At demux EOF send a null packet once
         // so reordered frames are returned by subsequent receive calls.
@@ -398,6 +412,10 @@ int32_t bloodstream_next(Decoder *d, uint32_t slot) {
             }
             av_packet_unref(d->packet);
         }
-        if (rc < 0) return report("send packet", rc);
+        if (rc < 0) {
+            if (atomic_load(&d->cancelled)) return -1;
+            if (atomic_load_explicit(&g_sig_interrupted, memory_order_relaxed)) return 0;
+            return report("send packet", rc);
+        }
     }
 }

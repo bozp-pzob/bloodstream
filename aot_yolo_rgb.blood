@@ -22,30 +22,37 @@ pub struct YoloRgbWeights {
     pub b_off: [u64; 63]
 }
 
-/// Parses a `VNY80006` Full-Color Turbo RGB `.veinsy` payload from already-read bytes.
+/// Parses a `VNY80006` Full-Color Turbo RGB `.bsy` payload from already-read bytes with full bounds validation.
 pub fn YoloRgbWeights.from_bytes(bytes: [u8])
     -> YoloRgbWeights needs { std.sys.Stdio } fails { StreamError } {
     if bytes.len() < 520 {
-        std.sys.Stdio.eprintln("aot-yolo-rgb: weight file truncated")
+        std.sys.Stdio.eprintln("aot-yolo-rgb: .bsy weight file truncated")
         fail StreamError {}
     }
     if bytes[0] != 86u8 || bytes[1] != 78u8 || bytes[2] != 89u8 || bytes[3] != 56u8
         || bytes[4] != 48u8 || bytes[5] != 48u8 || bytes[6] != 48u8 || bytes[7] != 54u8 {
-        std.sys.Stdio.eprintln("aot-yolo-rgb: invalid magic (expected VNY80006)")
+        std.sys.Stdio.eprintln("aot-yolo-rgb: invalid .bsy magic (expected VNY80006)")
         fail StreamError {}
     }
     let layers = std.bytes.load_u32_le(bytes, 8).to_u64()
     let num_floats = std.bytes.load_u32_le(bytes, 12).to_u64()
     if layers != 63 || bytes.len() != 520 + num_floats * 4 {
-        std.sys.Stdio.eprintln("aot-yolo-rgb: unexpected layer count or payload size")
+        std.sys.Stdio.eprintln("aot-yolo-rgb: unexpected .bsy layer count or payload size")
         fail StreamError {}
     }
     let w_off = [0u64; 63]
     let b_off = [0u64; 63]
     for i in 0u64..63 {
         let base = 16 + i * 8
-        w_off[i] = std.bytes.load_u32_le(bytes, base).to_u64()
-        b_off[i] = std.bytes.load_u32_le(bytes, base + 4).to_u64()
+        let wo = std.bytes.load_u32_le(bytes, base).to_u64()
+        let bo = std.bytes.load_u32_le(bytes, base + 4).to_u64()
+        let (w_need, b_need) = yolo_turbo_layer_need(i, true)
+        if wo + w_need > num_floats || bo + b_need > num_floats {
+            std.sys.Stdio.eprintln("aot-yolo-rgb: .bsy layer offset out of bounds")
+            fail StreamError {}
+        }
+        w_off[i] = wo
+        b_off[i] = bo
     }
     let data = Vec.with_capacity<f32>(num_floats)
     let pos = 520u64
@@ -1592,4 +1599,68 @@ test "aot_yolo_rgb preprocess_rgb24_nhwc preserves distinct R,G,B channels with 
     assert dst[0] == tables.r[255]
     assert dst[1] == tables.g[0]
     assert dst[2] == tables.b[128]
+}
+
+priv fn rgb_push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push_byte((v & 255u32).to_u8())
+    buf.push_byte(((v >> 8u32) & 255u32).to_u8())
+    buf.push_byte(((v >> 16u32) & 255u32).to_u8())
+    buf.push_byte(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn rgb_set_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 255u32).to_u8()
+    buf[off + 1] = ((v >> 8u32) & 255u32).to_u8()
+    buf[off + 2] = ((v >> 16u32) & 255u32).to_u8()
+    buf[off + 3] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+priv fn build_rgb_blob(magic_last: u8, num_floats: u32) -> Vec<u8> {
+    let buf = Vec.with_capacity_u8(520u64 + num_floats.to_u64() * 4)
+    buf.push_byte(86u8); buf.push_byte(78u8); buf.push_byte(89u8); buf.push_byte(56u8)
+    buf.push_byte(48u8); buf.push_byte(48u8); buf.push_byte(48u8); buf.push_byte(magic_last)
+    rgb_push_u32_le(mut buf, 63u32)
+    rgb_push_u32_le(mut buf, num_floats)
+    for _ in 0u64..126 { rgb_push_u32_le(mut buf, 0u32) }
+    for _ in 0u64..(num_floats.to_u64() * 4) { buf.push_byte(0u8) }
+    buf
+}
+
+priv fn rgb_load_is_err(bytes: [u8]) -> bool {
+    let rejected = false
+    provide { std.sys.Stdio.Null } {
+        try {
+            let _ = YoloRgbWeights.from_bytes(bytes)?
+        } catch {
+            StreamError {} => { rejected = true }
+        }
+    }
+    rejected
+}
+
+test "aot_yolo_rgb YoloRgbWeights.from_bytes rejects malformed, truncated, bad-magic, and OOB offsets" {
+    let trunc: [u8; 16] = [0u8; 16]
+    assert rgb_load_is_err(trunc)
+
+    let ok = build_rgb_blob(54u8, 737280u32)
+    assert !rgb_load_is_err(ok.view_of())
+
+    // Bad magic ('4' instead of '6')
+    let bad_m = build_rgb_blob(52u8, 737280u32)
+    assert rgb_load_is_err(bad_m.view_of())
+
+    // OOB RGB stem offset w_off[0] (needs 432 floats)
+    let oob_stem = build_rgb_blob(54u8, 737280u32)
+    rgb_set_u32_le(mut oob_stem, 16, 737000u32)
+    assert rgb_load_is_err(oob_stem.view_of())
+
+    // Corrupted repack offset w_off[35] (needs 64*9*64 = 36864 floats)
+    let oob_repack35 = build_rgb_blob(54u8, 737280u32)
+    rgb_set_u32_le(mut oob_repack35, 16 + 35 * 8, 720000u32)
+    assert rgb_load_is_err(oob_repack35.view_of())
+
+    // Corrupted repack offset w_off[40] (needs 128*9*128 = 147456 floats)
+    let oob_repack40 = build_rgb_blob(54u8, 737280u32)
+    rgb_set_u32_le(mut oob_repack40, 16 + 40 * 8, 600000u32)
+    assert rgb_load_is_err(oob_repack40.view_of())
 }

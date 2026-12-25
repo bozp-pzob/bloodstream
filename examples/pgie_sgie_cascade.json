@@ -1,6 +1,7 @@
 {
   "input": "sample.mp4",
   "count": 120,
+  "filter": "brighten:0",
   "aot": "models/yolov8n_640_vpmadd.bsm",
   "sgie": "models/mobilenetv2_qdq_vpmadd.bsm",
   "onnx_threads": 4,

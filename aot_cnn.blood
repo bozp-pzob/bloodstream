@@ -51,40 +51,61 @@ pub fn SqueezeNetScratch.new() -> SqueezeNetScratch {
     SqueezeNetScratch { img_gray, buf_a, buf_b, im2col, wino_v, wino_m, logits }
 }
 
-/// Loads a compiled `.veinsw` file (`VNSQ0002` header + 26 layer offset pairs + f32 payload).
-pub fn SqueezeNetWeights.load(path: str)
-    -> SqueezeNetWeights needs { std.sys.Fs, std.sys.Stdio } fails { StreamError } {
-    let raw = try {
-        std.sys.Fs.read(path)?
-    } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("aot: failed to read weight file")
-            fail StreamError {}
-        }
-    }
-    let bytes = raw.view_of()
+/// Returns `(w_need, b_need)` in floats for SqueezeNet 1.1 layer `idx` (`0..26`).
+priv fn squeezenet_layer_need(idx: u64) -> (u64, u64) {
+    let w_needs: [u64; 26] = [
+        576, 1024, 1024, 16384,
+        2048, 1024, 16384, 4096,
+        4096, 65536, 8192, 4096,
+        65536, 12288, 9216, 147456,
+        18432, 9216, 147456, 24576,
+        16384, 262144, 32768, 16384,
+        262144, 516096,
+    ]
+    let b_needs: [u64; 26] = [
+        64, 16, 64, 64,
+        16, 64, 64, 32,
+        128, 128, 32, 128,
+        128, 48, 192, 192,
+        48, 192, 192, 64,
+        256, 256, 64, 256,
+        256, 1008,
+    ]
+    (w_needs[idx], b_needs[idx])
+}
+
+/// Parses a compiled `.bsw` (`VNSQ0002`) payload from bytes with full bounds validation.
+pub fn SqueezeNetWeights.from_bytes(bytes: [u8])
+    -> SqueezeNetWeights needs { std.sys.Stdio } fails { StreamError } {
     // Header: 8-byte magic + u32 layers + u32 num_floats + 26 * (u32 w_off, u32 b_off) = 224 bytes.
     if bytes.len() < 224 {
-        std.sys.Stdio.eprintln("aot: weight file truncated")
+        std.sys.Stdio.eprintln("aot-cnn: .bsw weight file truncated")
         fail StreamError {}
     }
     if bytes[0] != 86u8 || bytes[1] != 78u8 || bytes[2] != 83u8 || bytes[3] != 81u8
         || bytes[4] != 48u8 || bytes[5] != 48u8 || bytes[6] != 48u8 || bytes[7] != 50u8 {
-        std.sys.Stdio.eprintln("aot: invalid weight magic (expected VNSQ0002)")
+        std.sys.Stdio.eprintln("aot-cnn: invalid .bsw magic (expected VNSQ0002)")
         fail StreamError {}
     }
     let layers = std.bytes.load_u32_le(bytes, 8).to_u64()
     let num_floats = std.bytes.load_u32_le(bytes, 12).to_u64()
     if layers != 26 || bytes.len() != 224 + num_floats * 4 {
-        std.sys.Stdio.eprintln("aot: unexpected layer count or payload size")
+        std.sys.Stdio.eprintln("aot-cnn: unexpected .bsw layer count or payload size")
         fail StreamError {}
     }
     let w_off = [0u64; 26]
     let b_off = [0u64; 26]
     for i in 0u64..26 {
         let base = 16 + i * 8
-        w_off[i] = std.bytes.load_u32_le(bytes, base).to_u64()
-        b_off[i] = std.bytes.load_u32_le(bytes, base + 4).to_u64()
+        let wo = std.bytes.load_u32_le(bytes, base).to_u64()
+        let bo = std.bytes.load_u32_le(bytes, base + 4).to_u64()
+        let (w_need, b_need) = squeezenet_layer_need(i)
+        if wo + w_need > num_floats || bo + b_need > num_floats {
+            std.sys.Stdio.eprintln("aot-cnn: .bsw layer offset out of bounds")
+            fail StreamError {}
+        }
+        w_off[i] = wo
+        b_off[i] = bo
     }
     let data = Vec.with_capacity<f32>(num_floats)
     let pos = 224u64
@@ -93,6 +114,20 @@ pub fn SqueezeNetWeights.load(path: str)
         pos += 4
     }
     SqueezeNetWeights { data, w_off, b_off }
+}
+
+/// Loads a compiled `.bsw` file (`VNSQ0002` header + 26 layer offset pairs + f32 payload).
+pub fn SqueezeNetWeights.load(path: str)
+    -> SqueezeNetWeights needs { std.sys.Fs, std.sys.Stdio } fails { StreamError } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("aot-cnn: failed to read .bsw weight file")
+            fail StreamError {}
+        }
+    }
+    SqueezeNetWeights.from_bytes(raw.view_of())?
 }
 
 /// Resizes and scales a `Video<Gray8>` frame directly into `[224, 224]` `[0, 1]`
@@ -1097,4 +1132,82 @@ test "aot winograd F(2x2, 3x3) computes exact 3x3 identity conv with zero allocs
         let diff = out[i] - inp[i]
         assert diff > -0.001f32 && diff < 0.001f32
     }
+}
+
+priv fn cnn_push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push_byte((v & 255u32).to_u8())
+    buf.push_byte(((v >> 8u32) & 255u32).to_u8())
+    buf.push_byte(((v >> 16u32) & 255u32).to_u8())
+    buf.push_byte(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn cnn_set_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 255u32).to_u8()
+    buf[off + 1] = ((v >> 8u32) & 255u32).to_u8()
+    buf[off + 2] = ((v >> 16u32) & 255u32).to_u8()
+    buf[off + 3] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+priv fn build_valid_squeezenet_blob(num_floats: u32) -> Vec<u8> {
+    let total = 224u64 + num_floats.to_u64() * 4
+    let buf = Vec.with_capacity_u8(total)
+    // "VNSQ0002"
+    buf.push_byte(86u8); buf.push_byte(78u8); buf.push_byte(83u8); buf.push_byte(81u8)
+    buf.push_byte(48u8); buf.push_byte(48u8); buf.push_byte(48u8); buf.push_byte(50u8)
+    cnn_push_u32_le(mut buf, 26u32)
+    cnn_push_u32_le(mut buf, num_floats)
+    for _ in 0u64..26 {
+        cnn_push_u32_le(mut buf, 0u32)
+        cnn_push_u32_le(mut buf, 0u32)
+    }
+    for _ in 0u64..(num_floats.to_u64() * 4) {
+        buf.push_byte(0u8)
+    }
+    buf
+}
+
+priv fn cnn_load_is_err(bytes: [u8]) -> bool {
+    let rejected = false
+    provide { std.sys.Stdio.Null } {
+        try {
+            let _ = SqueezeNetWeights.from_bytes(bytes)?
+        } catch {
+            StreamError {} => { rejected = true }
+        }
+    }
+    rejected
+}
+
+test "aot_cnn SqueezeNetWeights.from_bytes rejects malformed, truncated, bad-magic, and OOB-offset inputs" {
+    // 1. Truncated header
+    let trunc: [u8; 12] = [86u8, 78u8, 83u8, 81u8, 48u8, 48u8, 48u8, 50u8, 26u8, 0u8, 0u8, 0u8]
+    assert cnn_load_is_err(trunc)
+
+    // 2. Valid minimal shared-offset blob (max layer need is conv25: 516096 floats)
+    let valid = build_valid_squeezenet_blob(516096u32)
+    assert !cnn_load_is_err(valid.view_of())
+
+    // 3. Bad magic
+    let bad_magic = build_valid_squeezenet_blob(516096u32)
+    bad_magic[7] = 51u8
+    assert cnn_load_is_err(bad_magic.view_of())
+
+    // 4. Payload size mismatch (1 extra byte)
+    let bad_len = build_valid_squeezenet_blob(516096u32)
+    bad_len.push_byte(0u8)
+    assert cnn_load_is_err(bad_len.view_of())
+
+    // 5. Under-sized payload (cannot fit conv25 weights)
+    let too_small = build_valid_squeezenet_blob(1024u32)
+    assert cnn_load_is_err(too_small.view_of())
+
+    // 6. OOB w_off on layer 25
+    let oob_w = build_valid_squeezenet_blob(516096u32)
+    cnn_set_u32_le(mut oob_w, 16 + 25 * 8, 1u32)
+    assert cnn_load_is_err(oob_w.view_of())
+
+    // 7. OOB b_off on layer 25 (needs 1008 floats)
+    let oob_b = build_valid_squeezenet_blob(516096u32)
+    cnn_set_u32_le(mut oob_b, 16 + 25 * 8 + 4, 516000u32)
+    assert cnn_load_is_err(oob_b.view_of())
 }

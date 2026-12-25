@@ -45,6 +45,8 @@ WORKDIR /app
 COPY --from=builder /src/bloodstream /usr/local/bin/bloodstream
 COPY tools/ /app/tools/
 COPY examples/ /app/examples/
+COPY scripts/demo.sh /app/scripts/demo.sh
+COPY LICENSE THIRD_PARTY_NOTICES.md /app/
 
 ENTRYPOINT ["bloodstream"]
 CMD ["--help"]

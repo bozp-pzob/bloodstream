@@ -22,8 +22,12 @@ rtsp: build
 bench: build
 	python3 tests/pipeline.py bench
 
+ifneq ($(wildcard .deps/lib/gstreamer-1.0),)
 multi: export GST_PLUGIN_PATH := $(CURDIR)/.deps/lib/gstreamer-1.0$(if $(GST_PLUGIN_PATH),:$(GST_PLUGIN_PATH))
+endif
+ifneq ($(wildcard .deps/lib/girepository-1.0),)
 multi: export GI_TYPELIB_PATH := $(CURDIR)/.deps/lib/girepository-1.0$(if $(GI_TYPELIB_PATH),:$(GI_TYPELIB_PATH))
+endif
 multi: build
 	python3 tests/pipeline.py multi
 

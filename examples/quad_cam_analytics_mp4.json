@@ -1,12 +1,11 @@
 {
-  "inputs": [
+  "multi_in": [
     "cam0.mp4",
     "cam1.mp4",
     "cam2.mp4",
     "cam3.mp4"
   ],
   "count": 120,
-  "color": true,
   "batch_size": 4,
   "batch_timeout_us": 50000,
   "tile": "1280x720",
@@ -16,7 +15,7 @@
   "infer_interval": 3,
   "track": true,
   "osd": true,
-  "reconnect": 5,
+  "retries": 5,
   "zones": [
     "lot=360,160,740,420"
   ],

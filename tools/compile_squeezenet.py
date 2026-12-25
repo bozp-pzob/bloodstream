@@ -11,8 +11,8 @@ Format VNSQ0002 applies two algebraically exact compile-time transformations:
   3. All 1x1 convolutions (including Conv25 padded 1000 -> 1008) are packed into
      [OC_pad/16, IC, 16] for contiguous 64-byte AVX2 6x16 f32x8.fma streaming.
 """
+import argparse
 import struct
-import sys
 from pathlib import Path
 
 MAGIC = b"VNSQ0002"
@@ -196,8 +196,14 @@ def pack_conv3x3_winograd(w: list[float], oc: int, ic: int) -> list[float]:
 
 
 def main() -> None:
-    src = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".deps/models/squeezenet1.1-7.onnx")
-    dst = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(".deps/models/squeezenet1.1.bsw")
+    ap = argparse.ArgumentParser(
+        description="Compile SqueezeNet 1.1 ONNX into pure-Blood Winograd+AVX2 binary (.bsw)"
+    )
+    ap.add_argument("src", nargs="?", default=".deps/models/squeezenet1.1-7.onnx", help="Input SqueezeNet 1.1 .onnx path")
+    ap.add_argument("dst", nargs="?", default=".deps/models/squeezenet1.1.bsw", help="Output .bsw path")
+    args = ap.parse_args()
+    src = Path(args.src)
+    dst = Path(args.dst)
     tensors = load_onnx_initializers(src)
 
     all_floats: list[float] = []

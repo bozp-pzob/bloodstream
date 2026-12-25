@@ -44,16 +44,108 @@ pub struct YoloV8Weights {
     pub b_off: [u64; 63]
 }
 
-/// Parses a compiled `.veinsy` file (`VNY80001` FP32, `VNY80002` W8, or `VNY80003` F16) from bytes.
+/// Returns `(oc, ic, k, stride)` for stock YOLOv8n layer `idx` (`0..63`).
+pub fn yolo_layer_spec(idx: u64) -> (u64, u64, u64, u64) {
+    let ocs: [u64; 63] = [
+        16, 32, 32, 16, 16, 32, 64, 64, 32, 32, 32, 32, 64,
+        128, 128, 64, 64, 64, 64, 128, 256, 256, 128, 128, 256, 128, 256,
+        128, 64, 64, 128, 64, 32, 32, 64,
+        64, 128, 64, 64, 128, 128, 256, 128, 128, 256,
+        64, 64, 64, 80, 80, 80,
+        64, 64, 64, 80, 80, 80,
+        64, 64, 64, 80, 80, 80,
+    ]
+    let ics: [u64; 63] = [
+        3, 16, 32, 16, 16, 48, 32, 64, 32, 32, 32, 32, 128,
+        64, 128, 64, 64, 64, 64, 256, 128, 256, 128, 128, 384, 256, 512,
+        384, 64, 64, 192, 192, 32, 32, 96,
+        64, 192, 64, 64, 192, 128, 384, 128, 128, 384,
+        64, 64, 64, 64, 80, 80,
+        128, 64, 64, 128, 80, 80,
+        256, 64, 64, 256, 80, 80,
+    ]
+    let ks: [u64; 63] = [
+        3, 3, 1, 3, 3, 1, 3, 1, 3, 3, 3, 3, 1,
+        3, 1, 3, 3, 3, 3, 1, 3, 1, 3, 3, 1, 1, 1,
+        1, 3, 3, 1, 1, 3, 3, 1,
+        3, 1, 3, 3, 1, 3, 1, 3, 3, 1,
+        3, 3, 1, 3, 3, 1,
+        3, 3, 1, 3, 3, 1,
+        3, 3, 1, 3, 3, 1,
+    ]
+    let strides: [u64; 63] = [
+        2, 2, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1,
+        2, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1,
+        2, 1, 1, 1, 1, 2, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1,
+    ]
+    (ocs[idx], ics[idx], ks[idx], strides[idx])
+}
+
+/// Returns true if layer `idx` is a Detect-head sparse box branch 3x3 layer (`cv2.{0,1,2}.{0,1}`).
+pub fn yolo_is_sparse_box_layer(idx: u64) -> bool {
+    idx == 45 || idx == 46 || idx == 51 || idx == 52 || idx == 57 || idx == 58
+}
+
+/// Returns `(w_need, b_need)` in floats for Turbo (`VNY80004` Gray8 / `VNY80006` RGB24) layer `idx`.
+pub fn yolo_turbo_layer_need(idx: u64, is_rgb: bool) -> (u64, u64) {
+    let (oc, ic, k, stride) = yolo_layer_spec(idx)
+    let w_need = if idx == 0 {
+        if is_rgb { 16u64 * 3 * 9 } else { 16u64 * 9 }
+    } else if yolo_is_sparse_box_layer(idx) {
+        oc * ic * 9
+    } else if k == 3 && stride == 1 {
+        36 * oc * ic
+    } else {
+        oc * ic * k * k
+    }
+    (w_need, oc)
+}
+
+/// Returns `(w_need, s_need, b_need, kind_mode)` for `vpmaddwd` (`VNY80005` / `VNY80007`) layer `idx`.
+/// `kind_mode`: `0` = must be FP32 (`kind == 0`), `1` = must be W11 (`kind == 1`), `2` = FP32 or W10 s=2 (`kind == 0 || kind == 2`).
+pub fn yolo_vpmadd_layer_need(idx: u64, is_rgb: bool) -> (u64, u64, u64, u32) {
+    let (oc, ic, k, stride) = yolo_layer_spec(idx)
+    let (w_need, b_need) = yolo_turbo_layer_need(idx, is_rgb)
+    let s_need = if k == 3 && stride == 1 && !yolo_is_sparse_box_layer(idx) { 36 * oc } else { oc }
+    let is_vp_wino = idx == 15 || idx == 16 || idx == 17 || idx == 18 || idx == 22 || idx == 23
+        || idx == 28 || idx == 29 || idx == 37 || idx == 38 || idx == 42 || idx == 43
+        || idx == 48 || idx == 49 || idx == 54 || idx == 55 || idx == 60 || idx == 61
+    let is_vp_1x1 = idx == 7 || idx == 12 || idx == 14 || idx == 19 || idx == 21 || idx == 24
+        || idx == 25 || idx == 26 || idx == 27 || idx == 30 || idx == 31 || idx == 34
+        || idx == 36 || idx == 39 || idx == 41 || idx == 44 || idx == 50 || idx == 56 || idx == 62
+    let is_vp_s2 = idx == 13 || idx == 20 || idx == 35 || idx == 40
+    let mode = if is_vp_wino || is_vp_1x1 { 1u32 } else if is_vp_s2 { 2u32 } else { 0u32 }
+    (w_need, s_need, b_need, mode)
+}
+
+/// Returns `(w_need, s_need, b_need)` for classic YOLOv8n (`VNY80001/2/3`) layer `idx`.
+priv fn yolo_v123_layer_need(idx: u64) -> (u64, u64, u64) {
+    let (oc, ic, k, stride) = yolo_layer_spec(idx)
+    let w_need = if idx == 0 {
+        16u64 * 9
+    } else if k == 3 && stride == 1 {
+        16 * oc * ic
+    } else {
+        oc * ic * k * k
+    }
+    let s_need = if k == 3 && stride == 1 { 16 * oc } else { oc }
+    (w_need, s_need, oc)
+}
+
+/// Parses a compiled `.bsy` file (`VNY80001` FP32, `VNY80002` W8, or `VNY80003` F16) from bytes.
 pub fn YoloV8Weights.from_bytes(bytes: [u8])
     -> YoloV8Weights needs { std.sys.Stdio } fails { StreamError } {
     if bytes.len() < 520 {
-        std.sys.Stdio.eprintln("aot-yolo: weight file truncated")
+        std.sys.Stdio.eprintln("aot-yolo: .bsy weight file truncated")
         fail StreamError {}
     }
     if bytes[0] != 86u8 || bytes[1] != 78u8 || bytes[2] != 89u8 || bytes[3] != 56u8
         || bytes[4] != 48u8 || bytes[5] != 48u8 || bytes[6] != 48u8 {
-        std.sys.Stdio.eprintln("aot-yolo: invalid weight magic (expected VNY80001/2/3)")
+        std.sys.Stdio.eprintln("aot-yolo: invalid .bsy magic (expected VNY80001/2/3)")
         fail StreamError {}
     }
     let ver = bytes[7]
@@ -62,7 +154,7 @@ pub fn YoloV8Weights.from_bytes(bytes: [u8])
         let layers = std.bytes.load_u32_le(bytes, 8).to_u64()
         let num_floats = std.bytes.load_u32_le(bytes, 12).to_u64()
         if layers != 63 || bytes.len() != 520 + num_floats * 4 {
-            std.sys.Stdio.eprintln("aot-yolo: unexpected VNY80001 layer count or payload size")
+            std.sys.Stdio.eprintln("aot-yolo: unexpected VNY80001 .bsy layer count or payload size")
             fail StreamError {}
         }
         let w_off = [0u64; 63]
@@ -70,8 +162,15 @@ pub fn YoloV8Weights.from_bytes(bytes: [u8])
         let b_off = [0u64; 63]
         for i in 0u64..63 {
             let base = 16 + i * 8
-            w_off[i] = std.bytes.load_u32_le(bytes, base).to_u64()
-            b_off[i] = std.bytes.load_u32_le(bytes, base + 4).to_u64()
+            let wo = std.bytes.load_u32_le(bytes, base).to_u64()
+            let bo = std.bytes.load_u32_le(bytes, base + 4).to_u64()
+            let (w_need, _, b_need) = yolo_v123_layer_need(i)
+            if wo + w_need > num_floats || bo + b_need > num_floats {
+                std.sys.Stdio.eprintln("aot-yolo: VNY80001 .bsy layer offset out of bounds")
+                fail StreamError {}
+            }
+            w_off[i] = wo
+            b_off[i] = bo
         }
         let data_f32 = Vec.with_capacity<f32>(num_floats)
         let pos = 520u64
@@ -95,7 +194,7 @@ pub fn YoloV8Weights.from_bytes(bytes: [u8])
         // VNY80002: W8 symmetric i8 weights + f32 scales + f32 biases.
         // Header: 8 magic + 4*u32 + 63*3*u32 = 780 bytes.
         if bytes.len() < 780 {
-            std.sys.Stdio.eprintln("aot-yolo: VNY80002 header truncated")
+            std.sys.Stdio.eprintln("aot-yolo: VNY80002 .bsy header truncated")
             fail StreamError {}
         }
         let layers = std.bytes.load_u32_le(bytes, 8).to_u64()
@@ -103,7 +202,7 @@ pub fn YoloV8Weights.from_bytes(bytes: [u8])
         let num_s = std.bytes.load_u32_le(bytes, 16).to_u64()
         let num_b = std.bytes.load_u32_le(bytes, 20).to_u64()
         if layers != 63 || bytes.len() != 780 + num_q + num_s * 4 + num_b * 4 {
-            std.sys.Stdio.eprintln("aot-yolo: unexpected VNY80002 layer count or payload size")
+            std.sys.Stdio.eprintln("aot-yolo: unexpected VNY80002 .bsy layer count or payload size")
             fail StreamError {}
         }
         let w_off = [0u64; 63]
@@ -111,9 +210,17 @@ pub fn YoloV8Weights.from_bytes(bytes: [u8])
         let b_off = [0u64; 63]
         for i in 0u64..63 {
             let base = 24 + i * 12
-            w_off[i] = std.bytes.load_u32_le(bytes, base).to_u64()
-            s_off[i] = std.bytes.load_u32_le(bytes, base + 4).to_u64()
-            b_off[i] = std.bytes.load_u32_le(bytes, base + 8).to_u64()
+            let wo = std.bytes.load_u32_le(bytes, base).to_u64()
+            let so = std.bytes.load_u32_le(bytes, base + 4).to_u64()
+            let bo = std.bytes.load_u32_le(bytes, base + 8).to_u64()
+            let (w_need, s_need, b_need) = yolo_v123_layer_need(i)
+            if wo + w_need > num_q || so + s_need > num_s || bo + b_need > num_b {
+                std.sys.Stdio.eprintln("aot-yolo: VNY80002 .bsy layer offset out of bounds")
+                fail StreamError {}
+            }
+            w_off[i] = wo
+            s_off[i] = so
+            b_off[i] = bo
         }
         let data_i8 = Vec.with_capacity<i8>(num_q)
         let pos = 780u64
@@ -149,14 +256,14 @@ pub fn YoloV8Weights.from_bytes(bytes: [u8])
         // VNY80003: F16 weights + FP32 biases.
         // Header: 8 magic + 3*u32 + 63*2*u32 = 524 bytes.
         if bytes.len() < 524 {
-            std.sys.Stdio.eprintln("aot-yolo: VNY80003 header truncated")
+            std.sys.Stdio.eprintln("aot-yolo: VNY80003 .bsy header truncated")
             fail StreamError {}
         }
         let layers = std.bytes.load_u32_le(bytes, 8).to_u64()
         let num_w = std.bytes.load_u32_le(bytes, 12).to_u64()
         let num_b = std.bytes.load_u32_le(bytes, 16).to_u64()
         if layers != 63 || bytes.len() != 524 + num_w * 2 + num_b * 4 {
-            std.sys.Stdio.eprintln("aot-yolo: unexpected VNY80003 layer count or payload size")
+            std.sys.Stdio.eprintln("aot-yolo: unexpected VNY80003 .bsy layer count or payload size")
             fail StreamError {}
         }
         let w_off = [0u64; 63]
@@ -164,8 +271,15 @@ pub fn YoloV8Weights.from_bytes(bytes: [u8])
         let b_off = [0u64; 63]
         for i in 0u64..63 {
             let base = 20 + i * 8
-            w_off[i] = std.bytes.load_u32_le(bytes, base).to_u64()
-            b_off[i] = std.bytes.load_u32_le(bytes, base + 4).to_u64()
+            let wo = std.bytes.load_u32_le(bytes, base).to_u64()
+            let bo = std.bytes.load_u32_le(bytes, base + 4).to_u64()
+            let (w_need, _, b_need) = yolo_v123_layer_need(i)
+            if wo + w_need > num_w || bo + b_need > num_b {
+                std.sys.Stdio.eprintln("aot-yolo: VNY80003 .bsy layer offset out of bounds")
+                fail StreamError {}
+            }
+            w_off[i] = wo
+            b_off[i] = bo
         }
         let data_f16 = Vec.with_capacity<f16>(num_w)
         let pos = 524u64
@@ -190,7 +304,7 @@ pub fn YoloV8Weights.from_bytes(bytes: [u8])
             b_off,
         }
     }
-    std.sys.Stdio.eprintln("aot-yolo: invalid weight magic version (expected VNY80001/2/3)")
+    std.sys.Stdio.eprintln("aot-yolo: invalid .bsy magic version (expected VNY80001/2/3)")
     fail StreamError {}
 }
 
@@ -2417,4 +2531,117 @@ test "aot_yolo W8 and F16 GEMM microkernels match FP32 reference" {
         assert d_f16 > -0.001f32 && d_f16 < 0.001f32
         assert d_w8 > -0.001f32 && d_w8 < 0.001f32
     }
+}
+
+priv fn yolo_push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push_byte((v & 255u32).to_u8())
+    buf.push_byte(((v >> 8u32) & 255u32).to_u8())
+    buf.push_byte(((v >> 16u32) & 255u32).to_u8())
+    buf.push_byte(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn yolo_set_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 255u32).to_u8()
+    buf[off + 1] = ((v >> 8u32) & 255u32).to_u8()
+    buf[off + 2] = ((v >> 16u32) & 255u32).to_u8()
+    buf[off + 3] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+priv fn yolo_v123_is_err(bytes: [u8]) -> bool {
+    let rejected = false
+    provide { std.sys.Stdio.Null } {
+        try {
+            let _ = YoloV8Weights.from_bytes(bytes)?
+        } catch {
+            StreamError {} => { rejected = true }
+        }
+    }
+    rejected
+}
+
+priv fn build_yolo_v1_blob(num_floats: u32) -> Vec<u8> {
+    let buf = Vec.with_capacity_u8(520u64 + num_floats.to_u64() * 4)
+    buf.push_byte(86u8); buf.push_byte(78u8); buf.push_byte(89u8); buf.push_byte(56u8)
+    buf.push_byte(48u8); buf.push_byte(48u8); buf.push_byte(48u8); buf.push_byte(49u8)
+    yolo_push_u32_le(mut buf, 63u32)
+    yolo_push_u32_le(mut buf, num_floats)
+    for _ in 0u64..126 { yolo_push_u32_le(mut buf, 0u32) }
+    for _ in 0u64..(num_floats.to_u64() * 4) { buf.push_byte(0u8) }
+    buf
+}
+
+priv fn build_yolo_v2_blob(num_q: u32, num_s: u32, num_b: u32) -> Vec<u8> {
+    let total = 780u64 + num_q.to_u64() + num_s.to_u64() * 4 + num_b.to_u64() * 4
+    let buf = Vec.with_capacity_u8(total)
+    buf.push_byte(86u8); buf.push_byte(78u8); buf.push_byte(89u8); buf.push_byte(56u8)
+    buf.push_byte(48u8); buf.push_byte(48u8); buf.push_byte(48u8); buf.push_byte(50u8)
+    yolo_push_u32_le(mut buf, 63u32)
+    yolo_push_u32_le(mut buf, num_q)
+    yolo_push_u32_le(mut buf, num_s)
+    yolo_push_u32_le(mut buf, num_b)
+    for _ in 0u64..189 { yolo_push_u32_le(mut buf, 0u32) }
+    for _ in 0u64..(total - 780) { buf.push_byte(0u8) }
+    buf
+}
+
+priv fn build_yolo_v3_blob(num_w: u32, num_b: u32) -> Vec<u8> {
+    let total = 524u64 + num_w.to_u64() * 2 + num_b.to_u64() * 4
+    let buf = Vec.with_capacity_u8(total)
+    buf.push_byte(86u8); buf.push_byte(78u8); buf.push_byte(89u8); buf.push_byte(56u8)
+    buf.push_byte(48u8); buf.push_byte(48u8); buf.push_byte(48u8); buf.push_byte(51u8)
+    yolo_push_u32_le(mut buf, 63u32)
+    yolo_push_u32_le(mut buf, num_w)
+    yolo_push_u32_le(mut buf, num_b)
+    for _ in 0u64..126 { yolo_push_u32_le(mut buf, 0u32) }
+    for _ in 0u64..(total - 524) { buf.push_byte(0u8) }
+    buf
+}
+
+test "aot_yolo YoloV8Weights.from_bytes rejects malformed, truncated, bad-magic, and OOB-offset inputs" {
+    // 1. Truncated & bad magic/version
+    let trunc: [u8; 16] = [0u8; 16]
+    assert yolo_v123_is_err(trunc)
+
+    // Max layer weight count in V1/2/3 is layer 60 (16*80*256=327680), max scale is 16*128=2048, max bias is 256.
+    let v1_ok = build_yolo_v1_blob(327680u32)
+    assert !yolo_v123_is_err(v1_ok.view_of())
+
+    // Bad magic on V1
+    let bad_m = build_yolo_v1_blob(327680u32)
+    bad_m[0] = 65u8
+    assert yolo_v123_is_err(bad_m.view_of())
+
+    // Bad version byte ('4' instead of '1'/'2'/'3')
+    let bad_ver = build_yolo_v1_blob(327680u32)
+    bad_ver[7] = 52u8
+    assert yolo_v123_is_err(bad_ver.view_of())
+
+    // V1 OOB w_off on layer 60
+    let v1_oob_w = build_yolo_v1_blob(327680u32)
+    yolo_set_u32_le(mut v1_oob_w, 16 + 60 * 8, 1u32)
+    assert yolo_v123_is_err(v1_oob_w.view_of())
+
+    // V1 OOB b_off on layer 20 (oc=256)
+    let v1_oob_b = build_yolo_v1_blob(327680u32)
+    yolo_set_u32_le(mut v1_oob_b, 16 + 20 * 8 + 4, 327500u32)
+    assert yolo_v123_is_err(v1_oob_b.view_of())
+
+    // V2 valid & OOB s_off/w_off/b_off
+    let v2_ok = build_yolo_v2_blob(327680u32, 2048u32, 256u32)
+    assert !yolo_v123_is_err(v2_ok.view_of())
+
+    let v2_oob_s = build_yolo_v2_blob(327680u32, 2048u32, 256u32)
+    yolo_set_u32_le(mut v2_oob_s, 24 + 22 * 12 + 4, 1u32)
+    assert yolo_v123_is_err(v2_oob_s.view_of())
+
+    // V3 valid & OOB w_off & payload mismatch
+    let v3_ok = build_yolo_v3_blob(327680u32, 256u32)
+    assert !yolo_v123_is_err(v3_ok.view_of())
+
+    let v3_oob_w = build_yolo_v3_blob(327680u32, 256u32)
+    yolo_set_u32_le(mut v3_oob_w, 20 + 60 * 8, 1u32)
+    assert yolo_v123_is_err(v3_oob_w.view_of())
+
+    let v3_trunc = build_yolo_v3_blob(100u32, 256u32)
+    assert yolo_v123_is_err(v3_trunc.view_of())
 }

@@ -1,7 +1,6 @@
 {
   "input": "sample.mp4",
   "count": 300,
-  "color": true,
   "aot": "models/yolov8n_vpmadd_rgb.bsy",
   "aot_size": 640,
   "onnx_threads": 4,

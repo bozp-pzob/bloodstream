@@ -29,30 +29,37 @@ pub struct YoloTurboWeights {
     pub b_off: [u64; 63]
 }
 
-/// Parses a `VNY80004` Turbo `.veinsy` payload from already-read bytes.
+/// Parses a `VNY80004` Turbo `.bsy` payload from already-read bytes with full bounds validation.
 pub fn YoloTurboWeights.from_bytes(bytes: [u8])
     -> YoloTurboWeights needs { std.sys.Stdio } fails { StreamError } {
     if bytes.len() < 520 {
-        std.sys.Stdio.eprintln("aot-yolo-turbo: weight file truncated")
+        std.sys.Stdio.eprintln("aot-yolo-turbo: .bsy weight file truncated")
         fail StreamError {}
     }
     if bytes[0] != 86u8 || bytes[1] != 78u8 || bytes[2] != 89u8 || bytes[3] != 56u8
         || bytes[4] != 48u8 || bytes[5] != 48u8 || bytes[6] != 48u8 || bytes[7] != 52u8 {
-        std.sys.Stdio.eprintln("aot-yolo-turbo: invalid magic (expected VNY80004)")
+        std.sys.Stdio.eprintln("aot-yolo-turbo: invalid .bsy magic (expected VNY80004)")
         fail StreamError {}
     }
     let layers = std.bytes.load_u32_le(bytes, 8).to_u64()
     let num_floats = std.bytes.load_u32_le(bytes, 12).to_u64()
     if layers != 63 || bytes.len() != 520 + num_floats * 4 {
-        std.sys.Stdio.eprintln("aot-yolo-turbo: unexpected layer count or payload size")
+        std.sys.Stdio.eprintln("aot-yolo-turbo: unexpected .bsy layer count or payload size")
         fail StreamError {}
     }
     let w_off = [0u64; 63]
     let b_off = [0u64; 63]
     for i in 0u64..63 {
         let base = 16 + i * 8
-        w_off[i] = std.bytes.load_u32_le(bytes, base).to_u64()
-        b_off[i] = std.bytes.load_u32_le(bytes, base + 4).to_u64()
+        let wo = std.bytes.load_u32_le(bytes, base).to_u64()
+        let bo = std.bytes.load_u32_le(bytes, base + 4).to_u64()
+        let (w_need, b_need) = yolo_turbo_layer_need(i, false)
+        if wo + w_need > num_floats || bo + b_need > num_floats {
+            std.sys.Stdio.eprintln("aot-yolo-turbo: .bsy layer offset out of bounds")
+            fail StreamError {}
+        }
+        w_off[i] = wo
+        b_off[i] = bo
     }
     let data = Vec.with_capacity<f32>(num_floats)
     let pos = 520u64
@@ -72,6 +79,7 @@ pub fn YoloTurboWeights.from_bytes(bytes: [u8])
 
 pub fn repack_layer_16_to_24(mut data: [f32], w_base: u64, oc: u64, k_dim: u64) {
     let n = oc * k_dim
+    assert w_base + n <= data.len()
     let tmp = alloc_zeros_f32(n)
     let blocks24 = oc / 24
     let rem = oc - blocks24 * 24
@@ -3626,4 +3634,75 @@ test "aot_yolo_turbo conv3x3_wino4x4_4x24 steady state is zero-alloc" {
         run_wino4_budget_checked(inp.view_of(), w24.view_of(), mut out.slice_mut(0, out.len()), ts_pool)
     }
     assert out.len() == 10 * 10 * 16
+}
+
+priv fn turbo_push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push_byte((v & 255u32).to_u8())
+    buf.push_byte(((v >> 8u32) & 255u32).to_u8())
+    buf.push_byte(((v >> 16u32) & 255u32).to_u8())
+    buf.push_byte(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn turbo_set_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 255u32).to_u8()
+    buf[off + 1] = ((v >> 8u32) & 255u32).to_u8()
+    buf[off + 2] = ((v >> 16u32) & 255u32).to_u8()
+    buf[off + 3] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+priv fn build_turbo_blob(magic_last: u8, num_floats: u32) -> Vec<u8> {
+    let buf = Vec.with_capacity_u8(520u64 + num_floats.to_u64() * 4)
+    buf.push_byte(86u8); buf.push_byte(78u8); buf.push_byte(89u8); buf.push_byte(56u8)
+    buf.push_byte(48u8); buf.push_byte(48u8); buf.push_byte(48u8); buf.push_byte(magic_last)
+    turbo_push_u32_le(mut buf, 63u32)
+    turbo_push_u32_le(mut buf, num_floats)
+    for _ in 0u64..126 { turbo_push_u32_le(mut buf, 0u32) }
+    for _ in 0u64..(num_floats.to_u64() * 4) { buf.push_byte(0u8) }
+    buf
+}
+
+priv fn turbo_load_is_err(bytes: [u8]) -> bool {
+    let rejected = false
+    provide { std.sys.Stdio.Null } {
+        try {
+            let _ = YoloTurboWeights.from_bytes(bytes)?
+        } catch {
+            StreamError {} => { rejected = true }
+        }
+    }
+    rejected
+}
+
+test "aot_yolo_turbo YoloTurboWeights.from_bytes rejects malformed, truncated, bad-magic, and OOB repack offsets" {
+    // 1. Truncated
+    let trunc: [u8; 32] = [0u8; 32]
+    assert turbo_load_is_err(trunc)
+
+    // Max layer size in VNY80004 is 36 * 80 * 256 = 737280 floats (layer 60).
+    let ok = build_turbo_blob(52u8, 737280u32)
+    assert !turbo_load_is_err(ok.view_of())
+
+    // 2. Bad magic
+    let bad_m = build_turbo_blob(53u8, 737280u32)
+    assert turbo_load_is_err(bad_m.view_of())
+
+    // 3. Payload size mismatch
+    let bad_sz = build_turbo_blob(52u8, 737280u32)
+    bad_sz.push_byte(0u8)
+    assert turbo_load_is_err(bad_sz.view_of())
+
+    // 4. Corrupted repack offset w_off[6] (must NOT panic in repack_layer_16_to_24!)
+    let oob_repack6 = build_turbo_blob(52u8, 737280u32)
+    turbo_set_u32_le(mut oob_repack6, 16 + 6 * 8, 730000u32)
+    assert turbo_load_is_err(oob_repack6.view_of())
+
+    // 5. Corrupted repack offset w_off[20] (needs 256*9*128 = 294912 floats)
+    let oob_repack20 = build_turbo_blob(52u8, 737280u32)
+    turbo_set_u32_le(mut oob_repack20, 16 + 20 * 8, 500000u32)
+    assert turbo_load_is_err(oob_repack20.view_of())
+
+    // 6. OOB b_off on layer 20 (needs 256 floats)
+    let oob_b = build_turbo_blob(52u8, 737280u32)
+    turbo_set_u32_le(mut oob_b, 16 + 20 * 8 + 4, 737200u32)
+    assert turbo_load_is_err(oob_b.view_of())
 }

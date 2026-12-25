@@ -1,9 +1,18 @@
 #include "cuda_filter.h"
 
-#if __has_include(<cuda.h>) && !defined(BLOODSTREAM_NO_CUDA_FILTER)
+#if !defined(BLOODSTREAM_NO_CUDA_FILTER)
+#if defined(__has_include)
+#if __has_include(<cuda.h>)
+#define BLOODSTREAM_HAS_CUDA_FILTER 1
+#endif
+#endif
+#endif
+
+#if defined(BLOODSTREAM_HAS_CUDA_FILTER)
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_cuda.h>
 
@@ -51,7 +60,7 @@ static int check(CudaFilter *f, CUresult result, const char *op) {
     if (result == CUDA_SUCCESS) return 0;
     const char *reason = NULL;
     f->cuGetErrorString(result, &reason);
-    fprintf(stderr, "CUDA %s: %s (%d)\n", op, reason ? reason : "unknown error", result);
+    fprintf(stderr, "CUDA %s: %s (%d)\n", op, reason ? reason : "unknown error", (int)result);
     return -1;
 }
 
@@ -62,7 +71,11 @@ static CudaFilter *create(AVCUDADeviceContext *hw, size_t size) {
     if (!f) return NULL;
     f->driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!f->driver) goto fail;
-#define LOAD(name) if (!(f->name = dlsym(f->driver, STR(name)))) goto fail;
+#define LOAD(name) do { \
+    void *sym_ = dlsym(f->driver, STR(name)); \
+    if (!sym_) goto fail; \
+    memcpy(&f->name, &sym_, sizeof f->name); \
+} while (0);
     DRIVER_OPS(LOAD)
 #undef LOAD
     f->context = hw->cuda_ctx;
@@ -70,7 +83,10 @@ static CudaFilter *create(AVCUDADeviceContext *hw, size_t size) {
     f->size = size;
     return f;
 fail:
-    fprintf(stderr, "CUDA driver load: %s\n", dlerror());
+    {
+        const char *err = dlerror();
+        fprintf(stderr, "CUDA driver load: %s\n", err ? err : "unknown error");
+    }
     if (f->driver) dlclose(f->driver);
     free(f);
     return NULL;
@@ -104,7 +120,7 @@ static int launch(CudaFilter *f, const AVFrame *src) {
             return -1;
     }
     CUdeviceptr input = (CUdeviceptr)(uintptr_t)src->data[0];
-    unsigned pitch = src->linesize[0], w = src->width, h = src->height;
+    unsigned pitch = (unsigned)src->linesize[0], w = (unsigned)src->width, h = (unsigned)src->height;
     void *args[] = {&input, &f->output, &pitch, &w, &h};
     if (check(f, f->cuLaunchKernel(f->kernel, (w + 31) / 32, (h + 7) / 8, 1,
                                     32, 8, 1, 0, f->stream, args, NULL), "launch invert"))
@@ -114,8 +130,8 @@ static int launch(CudaFilter *f, const AVFrame *src) {
 }
 
 int cuda_filter_run(CudaFilter **state, const AVFrame *src) {
-    if (src->format != AV_PIX_FMT_CUDA || !src->hw_frames_ctx ||
-        src->linesize[0] < src->width) return 0;
+    if (!state || !src || src->format != AV_PIX_FMT_CUDA || !src->hw_frames_ctx ||
+        src->width <= 0 || src->height <= 0 || src->linesize[0] < src->width) return 0;
     AVHWFramesContext *frames = (AVHWFramesContext *)src->hw_frames_ctx->data;
     switch (frames->sw_format) {
     case AV_PIX_FMT_NV12:
@@ -128,7 +144,7 @@ int cuda_filter_run(CudaFilter **state, const AVFrame *src) {
         return 0;
     }
     AVCUDADeviceContext *hw = frames->device_ctx->hwctx;
-    size_t size = (size_t)src->width * src->height;
+    size_t size = (size_t)src->width * (size_t)src->height;
     if (!*state) *state = create(hw, size);
     CudaFilter *f = *state;
     if (!f || f->context != hw->cuda_ctx || f->size != size || push(f)) return -1;
@@ -138,7 +154,7 @@ int cuda_filter_run(CudaFilter **state, const AVFrame *src) {
 }
 
 int cuda_filter_snapshot(CudaFilter *f, uint8_t *dst, size_t size) {
-    if (!f || size != f->size || push(f)) return -1;
+    if (!f || !dst || size != f->size || push(f)) return -1;
     int rc = check(f, f->cuMemcpyDtoH(dst, f->output, size), "copy snapshot");
     return pop(f) ? -1 : rc;
 }

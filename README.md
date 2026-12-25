@@ -88,6 +88,7 @@ mkdir -p .deps/include .deps/lib
 make build
 ./bloodstream --version
 ./bloodstream --help
+./scripts/demo.sh                # One-command full-color H.264 MP4 demo
 ```
 
 ### Run via Docker
@@ -127,11 +128,13 @@ python3 tools/compile_onnx.py --dtype vpmadd mobilenetv2-12-qdq.onnx mobilenetv2
   --sink rtsp://127.0.0.1:8554/annotated rtsp://127.0.0.1:8554/camera 300
 
 # Two-stage PGIE (detector) -> SGIE (ROI classifier) cascade with JSONL telemetry
-./bloodstream --aot yolov8n_int8.bsm --sgie mobilenetv2_qdq.bsm \
+./bloodstream --filter brighten:0 --aot yolov8n_int8.bsm --sgie mobilenetv2_qdq.bsm \
   --onnx-threads 4 --infer-log detections.jsonl --fakesink --metrics sample.mp4 120
 
-# Run any saved JSON pipeline definition (see examples/)
-./bloodstream --config examples/quad_cam_analytics_mp4.json
+# Run any saved JSON pipeline definition (see examples/; add --color for native Rgb24 models)
+./bloodstream --color --config examples/quad_cam_analytics_mp4.json
+./bloodstream --color --config examples/single_color_yolo.json
+./bloodstream --config examples/pgie_sgie_cascade.json
 ```
 
 ---
@@ -153,13 +156,14 @@ Run `./bloodstream --help` for the full flag list.
 ## Testing & Benchmarks
 
 ```sh
-make test        # blood build --release + blood lint (0 findings) + 85 release unit tests + file pipeline suite
+make test        # blood build --release + blood lint (0 findings) + 90 release unit tests + file pipeline suite
 make onnx        # ONNX Runtime parity, AOT engines, PGIE->SGIE cascade, multi-cam tiler & QDQ checks
 make rtsp        # Live RTSP/TCP ingest against MediaMTX
 make rtspsink    # Live RTSP-in -> SIMD -> H.264 RTSP-out relay
 make reconnect   # Publisher drop & exponential-backoff recovery test
 make bench       # Paired throughput benchmark vs FFmpeg
 make multi       # 4-client CPU/frame comparison vs FFmpeg & GStreamer
+./scripts/release.sh --version v0.1.0 --out-dir dist   # Verified release tarball + SHA256SUMS.txt
 ```
 
 ---

@@ -19,4 +19,4 @@ Initial public release of **Bloodstream** — a Pure-Blood DeepStream-class CPU 
   - Zero-alloc `nvdsanalytics`-style polygon/rect `--zone` occupancy/dwell and directional `--line` tripwire counters with OSD overlays and JSONL enrichment.
 - **Sinks & Release Hardening**:
   - Native H.264 `yuv420p` `.mp4` (`+faststart`) recorder (`--sink file:out.mp4`), H.264 RTSP publisher (`--sink rtsp://...`), 24-bit truecolor ANSI terminal preview (`--preview`), and `--fakesink`.
-  - `--help` / `--version`, startup `x86-64-v3` (AVX2/FMA/F16C) CPUID guard, graceful `SIGINT`/`SIGTERM` MP4 trailer finalization, strict `.bsm` header validation, FFmpeg 4/5/6/7 C API compatibility, `Dockerfile`, and GitHub Actions CI.
+  - `--help` / `--version`, startup `x86-64-v3` (AVX2/FMA/F16C) CPUID guard, graceful `SIGINT`/`SIGTERM` MP4 trailer finalization, strict `.bsm`/`.bsy` header validation, FFmpeg 4/5/6/7 C API compatibility, `scripts/demo.sh`, `scripts/release.sh` (tarball + `SHA256SUMS.txt`), validated `examples/*.json` pipelines, `Dockerfile`, and GitHub Actions CI.

@@ -1,7 +1,15 @@
 #include "onnx_infer.h"
 #include <stdio.h>
 
-#if __has_include(<onnxruntime_c_api.h>) && !defined(BLOODSTREAM_NO_ONNX)
+#if !defined(BLOODSTREAM_NO_ONNX)
+#if defined(__has_include)
+#if __has_include(<onnxruntime_c_api.h>)
+#define BLOODSTREAM_HAS_ONNX 1
+#endif
+#endif
+#endif
+
+#if defined(BLOODSTREAM_HAS_ONNX)
 #include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,7 +66,7 @@ void bloodstream_onnx_close(OnnxSession *s) {
 }
 
 OnnxSession *bloodstream_onnx_open(const uint8_t *path_bytes, size_t len, uint32_t threads) {
-    if (!len || memchr(path_bytes, 0, len)) {
+    if (!path_bytes || !len || memchr(path_bytes, 0, len)) {
         fprintf(stderr, "onnx open: invalid model path\n");
         return NULL;
     }
@@ -68,18 +76,22 @@ OnnxSession *bloodstream_onnx_open(const uint8_t *path_bytes, size_t len, uint32
     s->lib = dlopen("libonnxruntime.so", RTLD_NOW | RTLD_LOCAL);
     if (!s->lib) s->lib = dlopen("libonnxruntime.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!s->lib) {
-        fprintf(stderr, "onnx load libonnxruntime: %s\n", dlerror());
+        const char *err = dlerror();
+        fprintf(stderr, "onnx load libonnxruntime: %s\n", err ? err : "unknown error");
         free(s);
         return NULL;
     }
 
     typedef const OrtApiBase *(*GetApiBaseFn)(void);
-    GetApiBaseFn get_base = (GetApiBaseFn)dlsym(s->lib, "OrtGetApiBase");
-    if (!get_base) {
-        fprintf(stderr, "onnx load OrtGetApiBase: %s\n", dlerror());
+    GetApiBaseFn get_base = NULL;
+    void *sym = dlsym(s->lib, "OrtGetApiBase");
+    if (!sym) {
+        const char *err = dlerror();
+        fprintf(stderr, "onnx load OrtGetApiBase: %s\n", err ? err : "unknown error");
         bloodstream_onnx_close(s);
         return NULL;
     }
+    memcpy(&get_base, &sym, sizeof get_base);
     s->api = get_base()->GetApi(ORT_API_VERSION);
     if (!s->api) {
         fprintf(stderr, "onnx: incompatible ORT API version %d\n", ORT_API_VERSION);
@@ -204,7 +216,7 @@ uint64_t bloodstream_onnx_width(OnnxSession *s) { return s ? s->width : 0; }
 uint64_t bloodstream_onnx_out_len(OnnxSession *s) { return s ? s->out_len : 0; }
 
 int64_t bloodstream_onnx_run(OnnxSession *s, const float *input, size_t input_len, float *output, size_t output_cap) {
-    if (!s || input_len != s->input_elems) return -1;
+    if (!s || !input || (!output && output_cap > 0) || input_len != s->input_elems) return -1;
     const OrtApi *api = s->api;
     OrtValue *in_val = NULL;
     if (ort_check(api, api->CreateTensorWithDataAsOrtValue(

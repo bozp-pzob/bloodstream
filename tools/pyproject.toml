@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bloodstream-tools"
+version = "0.1.0"
+description = "Zero-PyTorch, zero-ONNX-Runtime offline AOT model compilers for Bloodstream (.bsm/.bsy/.bsw)"
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.22"]
+
+[project.scripts]
+bloodstream-compile-onnx = "compile_onnx:main"
+bloodstream-compile-yolov8 = "compile_yolov8:main"
+bloodstream-compile-squeezenet = "compile_squeezenet:main"
+
+[tool.setuptools]
+py-modules = ["compile_onnx", "compile_yolov8", "compile_squeezenet", "retarget_yolov8"]

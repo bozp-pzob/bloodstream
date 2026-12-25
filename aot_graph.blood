@@ -324,16 +324,141 @@ priv fn put_slot_buf(sc: GraphScratch, idx: u64, move v: Vec<f32>) {
     let _ = sc.slot_ch[idx].try_send(move v)
 }
 
-/// Parses a `VNMG0001` `.veinsm` model binary from bytes.
+priv fn is_finite_f64_g(x: f64) -> bool {
+    (x - x) == 0.0
+}
+
+priv fn is_finite_nonzero_f64_g(x: f64) -> bool {
+    (x - x) == 0.0 && x != 0.0
+}
+
+/// Validates a single decoded `GraphOp` against slot counts and weight buffer bounds.
+priv fn validate_graph_op(
+    op: GraphOp,
+    num_slots: u64,
+    num_f32: u64,
+    num_i16: u64,
+    num_scales: u64,
+) -> bool {
+    if op.opcode == 0 || op.opcode > 30 {
+        return false
+    }
+    if op.opcode == OP_YOLO_SPARSE_DETECT_SCALE {
+        let a0 = op.act & 255
+        let a1 = (op.act >> 8) & 255
+        let a2 = (op.act >> 16) & 255
+        if a0 > 6 || a1 > 6 || a2 > 6 || (op.act >> 24) != 0 {
+            return false
+        }
+    } else if op.act > 6 {
+        return false
+    }
+    if op.in_slot >= num_slots || op.out_slot >= num_slots {
+        return false
+    }
+
+    let has_res = (op.flags & (GRAPH_FLAG_POST_ACT_RES | GRAPH_FLAG_PRE_ACT_RES)) != 0
+    if op.opcode == OP_CONV1X1_4X24 || op.opcode == OP_GEMM {
+        if has_res && op.in2_slot >= num_slots { return false }
+        if op.in_c > 65536 || op.oc_pad > 65536 || op.out_c > 65536 { return false }
+        if op.w_off + op.oc_pad * op.in_c > num_f32 || op.b_off + op.oc_pad > num_f32 { return false }
+    } else if op.opcode == OP_CONV1X1_VPMADD {
+        if has_res && op.in2_slot >= num_slots { return false }
+        if op.in_c > 65536 || op.out_c > 65536 { return false }
+        if op.w_off + op.out_c * op.in_c > num_i16 || op.s_off + op.out_c > num_scales || op.b_off + op.out_c > num_f32 {
+            return false
+        }
+    } else if op.opcode == OP_CONV3X3_WINO4_4X24 {
+        if has_res && op.in2_slot >= num_slots { return false }
+        if op.in_c > 65536 || op.out_c > 65536 { return false }
+        if op.w_off + 36 * op.out_c * op.in_c > num_f32 || op.b_off + op.out_c > num_f32 { return false }
+    } else if op.opcode == OP_CONV3X3_WINO4_VPMADD {
+        if has_res && op.in2_slot >= num_slots { return false }
+        if op.in_c > 65536 || op.out_c > 65536 { return false }
+        if op.w_off + 36 * op.out_c * op.in_c > num_i16 || op.s_off + 36 * op.out_c > num_scales || op.b_off + op.out_c > num_f32 {
+            return false
+        }
+    } else if op.opcode == OP_CONV_DW3X3 {
+        if op.in_c > 65536 { return false }
+        if op.w_off + 9 * op.in_c > num_f32 || op.b_off + op.in_c > num_f32 { return false }
+    } else if op.opcode == OP_CONV_IM2COL_4X24 {
+        if has_res && op.in2_slot >= num_slots { return false }
+        if op.kh > 32 || op.kw > 32 || op.in_c > 65536 || op.oc_pad > 65536 { return false }
+        if op.w_off + op.oc_pad * op.kh * op.kw * op.in_c > num_f32 || op.b_off + op.oc_pad > num_f32 { return false }
+    } else if op.opcode == OP_ADD {
+        if op.in2_slot >= num_slots { return false }
+    } else if op.opcode == OP_CONCAT {
+        let n_in = op.extra
+        if n_in < 2 || n_in > 4 { return false }
+        if op.in2_slot >= num_slots { return false }
+        if n_in >= 3 && op.in3_slot >= num_slots { return false }
+        if n_in == 4 && op.in4_slot >= num_slots { return false }
+    } else if op.opcode == OP_YOLO_DETECT_SCALE {
+        if op.in2_slot >= num_slots { return false }
+    } else if op.opcode == OP_CONV_DW_GENERAL {
+        if op.kh > 32 || op.kw > 32 || op.in_c > 65536 { return false }
+        if op.w_off + op.kh * op.kw * op.in_c > num_f32 || op.b_off + op.in_c > num_f32 { return false }
+    } else if op.opcode == OP_CONV3X3_S2_DIRECT_4X24 {
+        if op.in_c > 65536 || op.out_c > 65536 { return false }
+        if op.w_off + op.out_c * 9 * op.in_c > num_f32 || op.b_off + op.out_c > num_f32 { return false }
+    } else if op.opcode == OP_CONV3X3_S2_DIRECT_VPMADD {
+        if op.in_c > 65536 || op.out_c > 65536 { return false }
+        if op.w_off + op.out_c * 9 * op.in_c > num_i16 || op.s_off + op.out_c > num_scales || op.b_off + op.out_c > num_f32 {
+            return false
+        }
+    } else if op.opcode == OP_FUSED_UP2X_CONCAT_1X1_4X24 || op.opcode == OP_FUSED_CONCAT2_1X1_4X24 {
+        if op.in2_slot >= num_slots { return false }
+        if op.in_c > 65536 || op.extra > 65536 || op.out_c > 65536 { return false }
+        if op.w_off + op.out_c * (op.in_c + op.extra) > num_f32 || op.b_off + op.out_c > num_f32 { return false }
+    } else if op.opcode == OP_FUSED_UP2X_CONCAT_1X1_VPMADD || op.opcode == OP_FUSED_CONCAT2_1X1_VPMADD {
+        if op.in2_slot >= num_slots { return false }
+        if op.in_c > 65536 || op.extra > 65536 || op.out_c > 65536 { return false }
+        if op.w_off + op.out_c * (op.in_c + op.extra) > num_i16 || op.s_off + op.out_c > num_scales || op.b_off + op.out_c > num_f32 {
+            return false
+        }
+    } else if op.opcode == OP_YOLO_SPARSE_DETECT_SCALE {
+        if op.in2_slot >= num_slots { return false }
+        if op.in_c > 65536 || op.out_h > 65536 || op.out_w > 65536 || op.out_c > 65536 { return false }
+        let tot = op.out_h * 9 * op.in_c + op.out_h + op.out_w * 9 * op.out_h + op.out_w + op.out_c * op.out_w + op.out_c
+        if op.w_off + tot > num_f32 { return false }
+    } else if op.opcode == OP_BATCHED_MATMUL {
+        if op.in2_slot >= num_slots { return false }
+        if (op.flags & BMM_FLAG_HAS_SCALE) != 0 && op.s_off >= num_f32 { return false }
+        if (op.flags & BMM_FLAG_HAS_BIAS) != 0 && op.b_off + op.out_c > num_f32 { return false }
+    } else if op.opcode == OP_LAYERNORM {
+        if op.s_off >= num_f32 { return false }
+        if (op.flags & 1) == 0 && op.w_off + op.in_c > num_f32 { return false }
+        if (op.flags & 2) == 0 && op.b_off + op.in_c > num_f32 { return false }
+    } else if op.opcode == OP_ELEMWISE {
+        if op.extra > ELEM_CLAMP { return false }
+        let bcast = op.flags & 7
+        if op.extra == ELEM_CLAMP {
+            if op.w_off + 2 > num_f32 { return false }
+        } else if bcast == ELEM_BCAST_FULL || bcast == ELEM_BCAST_CHANNEL_SLOT || bcast == ELEM_BCAST_ROW_SLOT {
+            if op.in2_slot >= num_slots { return false }
+        } else if bcast == ELEM_BCAST_SCALAR {
+            if op.w_off + 1 > num_f32 { return false }
+        } else if bcast == ELEM_BCAST_CHANNEL {
+            if op.w_off + op.out_c > num_f32 { return false }
+        } else {
+            return false
+        }
+    } else if op.opcode == OP_PAD {
+        if (op.flags & 1) != 0 && op.s_off >= num_f32 { return false }
+    }
+    true
+}
+
+/// Parses a `VNMG0001` `.bsm` model binary from bytes with full header, op, slot, and offset validation.
 pub fn GraphModel.from_bytes(bytes: [u8]) -> GraphModel needs { std.sys.Stdio } fails { StreamError } {
     if bytes.len() < 88 {
-        std.sys.Stdio.eprintln("aot-graph: .veinsm file truncated")
+        std.sys.Stdio.eprintln("aot-graph: .bsm model file truncated")
         fail StreamError {}
     }
     // Magic: "VNMG0001"
     if bytes[0] != 86u8 || bytes[1] != 78u8 || bytes[2] != 77u8 || bytes[3] != 71u8
         || bytes[4] != 48u8 || bytes[5] != 48u8 || bytes[6] != 48u8 || bytes[7] != 49u8 {
-        std.sys.Stdio.eprintln("aot-graph: invalid magic (expected VNMG0001)")
+        std.sys.Stdio.eprintln("aot-graph: invalid .bsm magic (expected VNMG0001)")
         fail StreamError {}
     }
     let in_h = std.bytes.load_u32_le(bytes, 8).to_u64()
@@ -360,10 +485,16 @@ pub fn GraphModel.from_bytes(bytes: [u8]) -> GraphModel needs { std.sys.Stdio } 
 
     let expected = 88 + num_slots * 4 + num_ops * 88 + num_f32 * 4 + num_i16 * 2 + num_scales * 4
     if num_slots == 0 || num_slots > 256 || num_ops > 8192 || out_slot >= num_slots
+        || head_kind > 2 || pre_mode > 2
         || in_h == 0 || in_h > 4096 || in_w == 0 || in_w > 4096 || (in_c != 1 && in_c != 3)
         || max_im2col > 67_108_864 || max_wino > 67_108_864
         || bytes.len() != expected {
-        std.sys.Stdio.eprintln("aot-graph: invalid or malformed .bsm/.veinsm header or payload size")
+        std.sys.Stdio.eprintln("aot-graph: invalid or malformed .bsm header or payload size")
+        fail StreamError {}
+    }
+    if !is_finite_f64_g(m_r) || !is_finite_f64_g(m_g) || !is_finite_f64_g(m_b)
+        || !is_finite_nonzero_f64_g(s_r) || !is_finite_nonzero_f64_g(s_g) || !is_finite_nonzero_f64_g(s_b) {
+        std.sys.Stdio.eprintln("aot-graph: invalid non-finite or zero normalization scale in .bsm header")
         fail StreamError {}
     }
 
@@ -384,16 +515,20 @@ pub fn GraphModel.from_bytes(bytes: [u8]) -> GraphModel needs { std.sys.Stdio } 
     for _ in 0u64..num_slots {
         let se = std.bytes.load_u32_le(bytes, pos).to_u64()
         if se > 268_435_456 {
-            std.sys.Stdio.eprintln("aot-graph: slot allocation exceeds safety limit")
+            std.sys.Stdio.eprintln("aot-graph: .bsm slot allocation exceeds safety limit")
             fail StreamError {}
         }
         slot_elems.push(se)
         pos += 4
     }
+    if out_len > slot_elems[out_slot] {
+        std.sys.Stdio.eprintln("aot-graph: .bsm out_len exceeds output slot capacity")
+        fail StreamError {}
+    }
 
     let ops = Vec.with_capacity<GraphOp>(num_ops)
     for _ in 0u64..num_ops {
-        ops.push(GraphOp {
+        let op = GraphOp {
             opcode: std.bytes.load_u32_le(bytes, pos).to_u64(),
             act: std.bytes.load_u32_le(bytes, pos + 4).to_u64(),
             flags: std.bytes.load_u32_le(bytes, pos + 8).to_u64(),
@@ -416,7 +551,12 @@ pub fn GraphModel.from_bytes(bytes: [u8]) -> GraphModel needs { std.sys.Stdio } 
             b_off: std.bytes.load_u32_le(bytes, pos + 76).to_u64(),
             s_off: std.bytes.load_u32_le(bytes, pos + 80).to_u64(),
             extra: std.bytes.load_u32_le(bytes, pos + 84).to_u64(),
-        })
+        }
+        if !validate_graph_op(op, num_slots, num_f32, num_i16, num_scales) {
+            std.sys.Stdio.eprintln("aot-graph: invalid .bsm op definition or out-of-bounds slot/offset")
+            fail StreamError {}
+        }
+        ops.push(op)
         pos += 88
     }
 
@@ -446,13 +586,13 @@ pub fn GraphModel.from_bytes(bytes: [u8]) -> GraphModel needs { std.sys.Stdio } 
     }
 }
 
-/// Loads a `.veinsm` (`VNMG0001`) model from disk.
+/// Loads a `.bsm` (`VNMG0001`) model from disk.
 pub fn GraphModel.load(path: str) -> GraphModel needs { std.sys.Fs, std.sys.Stdio } fails { StreamError } {
     let raw = try {
         std.sys.Fs.read(path)?
     } catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("aot-graph: failed to read .veinsm model file")
+            std.sys.Stdio.eprintln("aot-graph: failed to read .bsm model file")
             fail StreamError {}
         }
     }
@@ -7433,4 +7573,169 @@ test "aot_graph Multi-Head Self-Attention + LayerNorm + GELU FFN Transformer blo
         }
     }
     put_slot_buf(sc, 6, move out_buf)
+}
+
+priv fn graph_push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push_byte((v & 255u32).to_u8())
+    buf.push_byte(((v >> 8u32) & 255u32).to_u8())
+    buf.push_byte(((v >> 16u32) & 255u32).to_u8())
+    buf.push_byte(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn graph_set_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 255u32).to_u8()
+    buf[off + 1] = ((v >> 8u32) & 255u32).to_u8()
+    buf[off + 2] = ((v >> 16u32) & 255u32).to_u8()
+    buf[off + 3] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+priv fn build_single_op_bsm(
+    num_slots: u32,
+    op_words: [u32; 22],
+    num_f32: u32,
+    num_i16: u32,
+    num_scales: u32,
+) -> Vec<u8> {
+    let total = 88u64 + num_slots.to_u64() * 4 + 88 + num_f32.to_u64() * 4 + num_i16.to_u64() * 2 + num_scales.to_u64() * 4
+    let buf = Vec.with_capacity_u8(total)
+    // Magic "VNMG0001"
+    buf.push_byte(86u8); buf.push_byte(78u8); buf.push_byte(77u8); buf.push_byte(71u8)
+    buf.push_byte(48u8); buf.push_byte(48u8); buf.push_byte(48u8); buf.push_byte(49u8)
+    graph_push_u32_le(mut buf, 16u32)       // in_h
+    graph_push_u32_le(mut buf, 16u32)       // in_w
+    graph_push_u32_le(mut buf, 3u32)        // in_c
+    graph_push_u32_le(mut buf, 0u32)        // head_kind
+    graph_push_u32_le(mut buf, 0u32)        // pre_mode
+    graph_push_u32_le(mut buf, num_slots)   // num_slots
+    graph_push_u32_le(mut buf, 1u32)        // num_ops
+    graph_push_u32_le(mut buf, 0u32)        // out_slot
+    graph_push_u32_le(mut buf, 8u32)        // out_len
+    graph_push_u32_le(mut buf, num_f32)     // num_f32
+    graph_push_u32_le(mut buf, num_i16)     // num_i16
+    graph_push_u32_le(mut buf, num_scales)  // num_scales
+    graph_push_u32_le(mut buf, 64u32)       // max_im2col
+    graph_push_u32_le(mut buf, 64u32)       // max_wino
+    // m_r, m_g, m_b = 0.0; s_r, s_g, s_b = 1.0 (0x3F800000)
+    graph_push_u32_le(mut buf, 0u32)
+    graph_push_u32_le(mut buf, 0u32)
+    graph_push_u32_le(mut buf, 0u32)
+    graph_push_u32_le(mut buf, 1065353216u32)
+    graph_push_u32_le(mut buf, 1065353216u32)
+    graph_push_u32_le(mut buf, 1065353216u32)
+    for _ in 0u64..num_slots.to_u64() {
+        graph_push_u32_le(mut buf, 256u32)
+    }
+    for i in 0u64..22 {
+        graph_push_u32_le(mut buf, op_words[i])
+    }
+    let payload_bytes = num_f32.to_u64() * 4 + num_i16.to_u64() * 2 + num_scales.to_u64() * 4
+    for _ in 0u64..payload_bytes {
+        buf.push_byte(0u8)
+    }
+    buf
+}
+
+priv fn graph_load_is_err(bytes: [u8]) -> bool {
+    let rejected = false
+    provide { std.sys.Stdio.Null } {
+        try {
+            let _ = GraphModel.from_bytes(bytes)?
+        } catch {
+            StreamError {} => { rejected = true }
+        }
+    }
+    rejected
+}
+
+test "aot_graph GraphModel.from_bytes rejects malformed, bad-scale, invalid-op, OOB-slot, and OOB-offset binaries" {
+    // 1. Truncated header
+    let trunc: [u8; 16] = [0u8; 16]
+    assert graph_load_is_err(trunc)
+
+    // Base valid OP_CONV1X1_4X24: in_c=8, out_c=8, oc_pad=8, w_off=0 (64 floats), b_off=64 (8 floats) -> 72 f32
+    let conv_op: [u32; 22] = [
+        1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32, 1u32,
+        4u32, 4u32, 8u32, 4u32, 4u32, 8u32, 8u32, 1u32, 1u32, 0u32,
+        0u32, 64u32, 0u32, 0u32,
+    ]
+    let valid = build_single_op_bsm(2u32, conv_op, 72u32, 0u32, 0u32)
+    assert !graph_load_is_err(valid.view_of())
+
+    // 2. Bad magic
+    let bad_m = build_single_op_bsm(2u32, conv_op, 72u32, 0u32, 0u32)
+    bad_m[7] = 50u8
+    assert graph_load_is_err(bad_m.view_of())
+
+    // 3. Payload size mismatch
+    let bad_sz = build_single_op_bsm(2u32, conv_op, 72u32, 0u32, 0u32)
+    bad_sz.push_byte(0u8)
+    assert graph_load_is_err(bad_sz.view_of())
+
+    // 4. Zero s_r, NaN s_g, Inf s_b, NaN m_r
+    let zero_sr = build_single_op_bsm(2u32, conv_op, 72u32, 0u32, 0u32)
+    graph_set_u32_le(mut zero_sr, 76, 0u32)
+    assert graph_load_is_err(zero_sr.view_of())
+
+    let nan_sg = build_single_op_bsm(2u32, conv_op, 72u32, 0u32, 0u32)
+    graph_set_u32_le(mut nan_sg, 80, 2143289344u32) // 0x7FC00000 NaN
+    assert graph_load_is_err(nan_sg.view_of())
+
+    let inf_sb = build_single_op_bsm(2u32, conv_op, 72u32, 0u32, 0u32)
+    graph_set_u32_le(mut inf_sb, 84, 2139095040u32) // 0x7F800000 +Inf
+    assert graph_load_is_err(inf_sb.view_of())
+
+    let nan_mr = build_single_op_bsm(2u32, conv_op, 72u32, 0u32, 0u32)
+    graph_set_u32_le(mut nan_mr, 64, 2143289344u32)
+    assert graph_load_is_err(nan_mr.view_of())
+
+    // 5. Invalid opcode (0 and 31) and invalid act (7)
+    let bad_op0 = conv_op; bad_op0[0] = 0u32
+    assert graph_load_is_err(build_single_op_bsm(2u32, bad_op0, 72u32, 0u32, 0u32).view_of())
+
+    let bad_op31 = conv_op; bad_op31[0] = 31u32
+    assert graph_load_is_err(build_single_op_bsm(2u32, bad_op31, 72u32, 0u32, 0u32).view_of())
+
+    let bad_act = conv_op; bad_act[1] = 7u32
+    assert graph_load_is_err(build_single_op_bsm(2u32, bad_act, 72u32, 0u32, 0u32).view_of())
+
+    // 6. OOB slots: in_slot, out_slot, in2_slot (Add / Concat / FusedUp2x / BatchedMatMul / Elemwise / SparseDetect / ResConv), in3_slot, in4_slot
+    let oob_in = conv_op; oob_in[3] = 2u32
+    assert graph_load_is_err(build_single_op_bsm(2u32, oob_in, 72u32, 0u32, 0u32).view_of())
+
+    let oob_out = conv_op; oob_out[7] = 2u32
+    assert graph_load_is_err(build_single_op_bsm(2u32, oob_out, 72u32, 0u32, 0u32).view_of())
+
+    let oob_res = conv_op; oob_res[2] = 1u32; oob_res[4] = 2u32
+    assert graph_load_is_err(build_single_op_bsm(2u32, oob_res, 72u32, 0u32, 0u32).view_of())
+
+    let add_oob: [u32; 22] = [7u32, 0u32, 0u32, 0u32, 2u32, 0u32, 0u32, 1u32, 4u32, 4u32, 8u32, 4u32, 4u32, 8u32, 8u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    assert graph_load_is_err(build_single_op_bsm(2u32, add_oob, 0u32, 0u32, 0u32).view_of())
+
+    let cat3_oob: [u32; 22] = [8u32, 0u32, 0u32, 0u32, 1u32, 2u32, 0u32, 1u32, 4u32, 4u32, 8u32, 4u32, 4u32, 24u32, 8u32, 8u32, 0u32, 0u32, 0u32, 0u32, 0u32, 3u32]
+    assert graph_load_is_err(build_single_op_bsm(2u32, cat3_oob, 0u32, 0u32, 0u32).view_of())
+
+    let cat4_oob: [u32; 22] = [8u32, 0u32, 0u32, 0u32, 1u32, 0u32, 2u32, 1u32, 4u32, 4u32, 8u32, 4u32, 4u32, 32u32, 8u32, 8u32, 8u32, 0u32, 0u32, 0u32, 0u32, 4u32]
+    assert graph_load_is_err(build_single_op_bsm(2u32, cat4_oob, 0u32, 0u32, 0u32).view_of())
+
+    let bmm_oob: [u32; 22] = [26u32, 0u32, 0u32, 0u32, 2u32, 0u32, 0u32, 1u32, 1u32, 4u32, 8u32, 1u32, 4u32, 8u32, 8u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    assert graph_load_is_err(build_single_op_bsm(2u32, bmm_oob, 0u32, 0u32, 0u32).view_of())
+
+    let elem_bin_oob: [u32; 22] = [29u32, 0u32, 0u32, 0u32, 2u32, 0u32, 0u32, 1u32, 4u32, 4u32, 8u32, 4u32, 4u32, 8u32, 8u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    assert graph_load_is_err(build_single_op_bsm(2u32, elem_bin_oob, 0u32, 0u32, 0u32).view_of())
+
+    let sparse_oob: [u32; 22] = [23u32, 771u32, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32, 4u32, 4u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 0u32, 0u32, 0u32, 0u32, 16u32]
+    assert graph_load_is_err(build_single_op_bsm(2u32, sparse_oob, 2000u32, 0u32, 0u32).view_of())
+
+    // 7. OOB weight / bias / scale offsets
+    let oob_w = conv_op; oob_w[18] = 16u32
+    assert graph_load_is_err(build_single_op_bsm(2u32, oob_w, 72u32, 0u32, 0u32).view_of())
+
+    let oob_b = conv_op; oob_b[19] = 68u32
+    assert graph_load_is_err(build_single_op_bsm(2u32, oob_b, 72u32, 0u32, 0u32).view_of())
+
+    let vp_oob_s: [u32; 22] = [2u32, 0u32, 4u32, 0u32, 0u32, 0u32, 0u32, 1u32, 4u32, 4u32, 16u32, 4u32, 4u32, 16u32, 16u32, 1u32, 1u32, 0u32, 0u32, 0u32, 1u32, 0u32]
+    assert graph_load_is_err(build_single_op_bsm(2u32, vp_oob_s, 16u32, 256u32, 16u32).view_of())
+
+    let ln_oob_eps: [u32; 22] = [28u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 4u32, 8u32, 1u32, 4u32, 8u32, 8u32, 0u32, 0u32, 0u32, 0u32, 8u32, 16u32, 0u32]
+    assert graph_load_is_err(build_single_op_bsm(2u32, ln_oob_eps, 16u32, 0u32, 0u32).view_of())
 }

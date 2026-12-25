@@ -1,4 +1,5 @@
 """Deterministic file checks and optional loopback and throughput runs."""
+import json
 import os
 import re
 import resource
@@ -212,6 +213,88 @@ def file_test(tmp):
         "-show_entries", "stream=codec_name,width,height", "-of", "compact", str(quad_mp4)
     ], text=True, timeout=15)
     assert "codec_name=h264" in q_probe and "width=640|height=360" in q_probe, q_probe
+
+    # Corrupted .bsm and .bsy model files (bad magic + truncated payload) must exit 1 without trapping.
+    bad_models = [
+        ("bad_magic.bsm", b"BADMAGIC" + bytes(128), []),
+        ("trunc.bsm", b"VNMG0001" + bytes(16), []),
+        ("bad_magic.bsy", b"BADMAGIC" + bytes(128), []),
+        ("trunc_v5.bsy", b"VNY80005" + bytes(16), []),
+        ("trunc_v7.bsy", b"VNY80007" + bytes(16), ["--color"]),
+    ]
+    for fname, payload, extra_flags in bad_models:
+        bad_path = tmp / fname
+        bad_path.write_bytes(payload)
+        res = sp.run(
+            ["./bloodstream", *extra_flags, "--aot", str(bad_path), "--fakesink", str(clip), "2"],
+            capture_output=True, timeout=10,
+        )
+        assert res.returncode == 1 and b"trap" not in res.stderr, (fname, res)
+
+    # Validate examples/*.json schema strictly matches schedule.blood parse_pipeline_config keys.
+    allowed_config_keys = {
+        "input", "count", "output", "decode_only", "cuda", "host_filter", "latest",
+        "av_sync", "metrics", "retries", "filter", "tee", "sink", "onnx", "aot", "sgie",
+        "onnx_threads", "onnx_workers", "aot_size", "motion_threshold", "infer_interval",
+        "track", "osd", "infer_log", "reconfig", "multi_in", "batch_size",
+        "batch_timeout_us", "tile", "zones", "lines",
+    }
+    for ex_name in ("single_color_yolo.json", "quad_cam_analytics_mp4.json", "pgie_sgie_cascade.json"):
+        ex_path = Path("examples") / ex_name
+        assert ex_path.exists(), ex_path
+        ex_obj = json.loads(ex_path.read_text())
+        assert isinstance(ex_obj, dict) and ex_obj, ex_name
+        unknown = set(ex_obj.keys()) - allowed_config_keys
+        assert not unknown, f"{ex_name} has unparsed schedule.blood keys: {unknown}"
+
+    # --color --config end-to-end validation matching examples/quad_cam_analytics_mp4.json schema.
+    cfg_color_mp4 = tmp / "cfg_quad_color.mp4"
+    cfg_quad_path = tmp / "quad_example_schema.json"
+    cfg_quad_path.write_text(json.dumps({
+        "multi_in": [str(clip), str(clip)],
+        "count": 8,
+        "batch_size": 2,
+        "batch_timeout_us": 50000,
+        "tile": "640x360",
+        "retries": 2,
+        "sink": f"file:{cfg_color_mp4}",
+        "metrics": True,
+    }))
+    cfg_q_log = sp.check_output(
+        ["./bloodstream", "--color", "--config", str(cfg_quad_path)],
+        text=True, timeout=30,
+    )
+    assert "streams=2" in cfg_q_log and "fmt=rgb24" in cfg_q_log and "sink=mp4" in cfg_q_log, cfg_q_log
+    assert "stage=sink count=8 " in cfg_q_log and cfg_color_mp4.exists(), cfg_q_log
+    cfg_q_probe = sp.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=codec_name,pix_fmt,width,height", "-of", "compact", str(cfg_color_mp4),
+    ], text=True, timeout=15)
+    assert "codec_name=h264" in cfg_q_probe and "pix_fmt=yuv420p" in cfg_q_probe, cfg_q_probe
+    assert "width=640|height=360" in cfg_q_probe, cfg_q_probe
+
+    # Invalid --config JSON payloads must fail cleanly without trapping.
+    for idx, bad_json in enumerate((
+        "{not valid json",
+        '{"multi_in": []}',
+        '{"count": 0}',
+        '{"tile": "bad"}',
+        '{"retries": 101}',
+    )):
+        bad_cfg = tmp / f"bad_cfg_{idx}.json"
+        bad_cfg.write_text(bad_json)
+        res = sp.run(["./bloodstream", "--config", str(bad_cfg)], capture_output=True, timeout=5)
+        assert res.returncode == 1 and b"trap" not in res.stderr, (bad_json, res)
+
+    # scripts/demo.sh smoke check produces a valid playable H.264 MP4.
+    demo_mp4 = tmp / "demo_smoke.mp4"
+    demo_out = sp.check_output(["bash", "scripts/demo.sh", str(clip), str(demo_mp4)], text=True, timeout=30)
+    assert "bloodstream 0.1.0" in demo_out and demo_mp4.exists(), demo_out
+    demo_probe = sp.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=codec_name,pix_fmt", "-of", "compact", str(demo_mp4),
+    ], text=True, timeout=15)
+    assert "codec_name=h264" in demo_probe and "pix_fmt=yuv420p" in demo_probe, demo_probe
 
 
 @contextmanager
@@ -457,7 +540,7 @@ def multi(tmp):
     readers, frames = 4, 120
     with live_source(tmp) as url, ThreadPoolExecutor(readers) as pool:
         commands = {
-            "veins": ["./bloodstream", "--decode-only", url, str(frames)],
+            "bloodstream": ["./bloodstream", "--decode-only", url, str(frames)],
             "ffmpeg": FFMPEG + ["-rtsp_transport", "tcp", "-thread_type", "slice",
                                 "-i", url, "-frames:v", str(frames), "-vsync", "0",
                                 "-progress", "pipe:1", "-f", "null", "-"],
@@ -492,7 +575,7 @@ def bench(tmp):
     clip = tmp / "bench.mp4"
     sp.run(FFMPEG + SOURCE + ENCODER + ["-frames:v", "300", clip], check=True)
     commands = {
-        "veins": ["./bloodstream", clip, "300"],
+        "bloodstream": ["./bloodstream", clip, "300"],
         "ffmpeg": FFMPEG + ["-i", clip, "-vf", "extractplanes=y,negate",
                             "-frames:v", "300", "-progress", "pipe:1", "-f", "null", "-"],
     }
@@ -598,7 +681,7 @@ def onnx(tmp):
         log_lines = (tmp / "aot.jsonl").read_text().splitlines()
         assert len(log_lines) == 60 and '"top1":' in log_lines[-1] and '"pts_us":1966667' in log_lines[-1]
 
-    # Pure-Blood AOT YOLOv8n (.veinsy) runs stock YOLOv8n with zero libonnxruntime.so
+    # Pure-Blood AOT YOLOv8n (.bsy/.veinsy) runs stock YOLOv8n with zero libonnxruntime.so
     # and matches ONNX Runtime detections at 640x640.
     y_onnx = Path(".deps/models/yolov8n_640.onnx")
     y_aot = Path(".deps/models/yolov8n.veinsy")
@@ -642,12 +725,12 @@ def onnx(tmp):
         trows = [json.loads(l) for l in osd_log.read_text().splitlines()]
         assert len(trows) == 30 and all("tracks" in r for r in trows)
 
-    # General Pure-Blood ONNX -> .veinsm (VNMG0001) compiler + runtime parity on
+    # General Pure-Blood ONNX -> .bsm (VNMG0001) compiler + runtime parity on
     # MobileNetV2 and SqueezeNet 1.1 + PGIE (YOLOv8n) -> SGIE (MobileNetV2) cascade.
     mn_onnx = Path(".deps/models/mobilenetv2-12.onnx")
     if mn_onnx.exists() and sq_onnx.exists():
-        mn_vm = tmp / "mobilenetv2.veinsm"
-        sq_vm = tmp / "squeezenet1.1.veinsm"
+        mn_vm = tmp / "mobilenetv2.bsm"
+        sq_vm = tmp / "squeezenet1.1.bsm"
         sp.run([sys.executable, "tools/compile_onnx.py", str(mn_onnx), str(mn_vm)], check=True)
         sp.run([sys.executable, "tools/compile_onnx.py", str(sq_onnx), str(sq_vm)], check=True)
 

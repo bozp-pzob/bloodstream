@@ -1,5 +1,6 @@
 .deps/
 .blood/
+dist/
 /bloodstream
 /veins
 __pycache__/
