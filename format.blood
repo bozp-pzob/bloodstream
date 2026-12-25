@@ -1,4 +1,4 @@
-namespace veins
+namespace bloodstream
 
 /// Sentinel for frames whose presentation timestamp is unknown (AV_NOPTS_VALUE).
 pub const PTS_UNKNOWN: i64 = -9223372036854775807i64 - 1

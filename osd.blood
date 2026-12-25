@@ -1,4 +1,4 @@
-namespace veins
+namespace bloodstream
 
 /// RGB color triplet used by the Pure-Blood SIMD On-Screen Display (`osd.blood`).
 @derive(Copy, Eq)
@@ -249,7 +249,7 @@ priv fn format_track_label(b: TrackedBox, mut buf: [u8; 64]) -> u64 {
 
 priv fn format_hud_text(fps_tenths: u64, obj_count: u64, mut buf: [u8; 64]) -> u64 {
     let len = 0u64
-    buf_push_str(mut buf, mut len, "VEINS | ")
+    buf_push_str(mut buf, mut len, "BLOODSTREAM | ")
     if fps_tenths > 0 {
         buf_push_u64(mut buf, mut len, fps_tenths / 10)
         buf_push_byte(mut buf, mut len, 46u8) // '.'
@@ -469,7 +469,7 @@ pub fn Osd.draw_gray8(mut frame: Video<Gray8>, tracks: [TrackedBox], fps_tenths:
         gray8_draw_text(mut frame, pill_x + 2, pill_y + 2, label_buf[0..label_len], 255u8)
     }
 
-    // 4. Top-left translucent dark HUD bar: "VEINS | 42.3 FPS | 5 OBJ"
+    // 4. Top-left translucent dark HUD bar: "BLOODSTREAM | 42.3 FPS | 5 OBJ"
     let hud_buf = [0u8; 64]
     let hud_len = format_hud_text(fps_tenths, valid_objs, mut hud_buf)
     let hud_w = hud_len * 6 + 12
@@ -793,7 +793,7 @@ pub fn Osd.draw_rgb24(mut frame: Video<Rgb24>, tracks: [TrackedBox], fps_tenths:
         rgb24_draw_text(mut frame, pill_x + 2, pill_y + 2, label_buf[0..label_len], fg)
     }
 
-    // 4. Top-left translucent dark HUD bar: "VEINS | 79.2 FPS | 1 OBJ"
+    // 4. Top-left translucent dark HUD bar: "BLOODSTREAM | 79.2 FPS | 1 OBJ"
     let hud_buf = [0u8; 64]
     let hud_len = format_hud_text(fps_tenths, valid_objs, mut hud_buf)
     let hud_w = hud_len * 6 + 12

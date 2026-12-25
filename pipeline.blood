@@ -1,4 +1,4 @@
-namespace veins
+namespace bloodstream
 
 @derive(Copy)
 pub struct StreamError {}

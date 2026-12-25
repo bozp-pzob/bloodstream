@@ -1,4 +1,4 @@
-namespace veins
+namespace bloodstream
 
 // Pure-Blood Full-Color Multi-Camera DeepStream Pipeline (`--color --multi-in`).
 //
@@ -549,7 +549,7 @@ pub fn StreamTilerRgb24.draw_cell_osd_rgb24(
 }
 
 /// Draws the global top-left full-color multi-camera status HUD
-/// (`VEINS N-CAM | XXX.X FPS | M OBJ`) onto `tiler.canvas` with zero heap allocs.
+/// (`BLOODSTREAM N-CAM | XXX.X FPS | M OBJ`) onto `tiler.canvas` with zero heap allocs.
 pub fn StreamTilerRgb24.draw_global_hud_rgb24(
     mut tiler: StreamTilerRgb24,
     num_streams: u64,
@@ -1389,8 +1389,8 @@ priv fn run_multi_color_pipeline(
         std.sys.Stdio.eprintln("--sgie requires a primary --aot detector model")
         fail StreamError {}
     }
-    if onnx_enabled && (!onnx_aot || (!onnx_model.ends_with(".veinsy") && !onnx_model.ends_with(".veinsm"))) {
-        std.sys.Stdio.eprintln("multi-stream --color inference requires a pure-Blood .veinsy or .veinsm model (--aot)")
+    if onnx_enabled && (!onnx_aot || (!is_yolo_aot_path(onnx_model) && !is_graph_aot_path(onnx_model))) {
+        std.sys.Stdio.eprintln("multi-stream --color inference requires a pure-Blood .bsy or .bsm model (--aot)")
         fail StreamError {}
     }
     let sink_fake = sink is .Fake
@@ -1408,10 +1408,10 @@ priv fn run_multi_color_pipeline(
     let tb_weights = dummy_turbo_weights()
     let graph_model = mp_empty_graph_model()
     if onnx_enabled {
-        if onnx_model.ends_with(".veinsm") {
+        if is_graph_aot_path(onnx_model) {
             let gm = GraphModel.load(onnx_model)?
             if gm.head_kind != MP_GRAPH_HEAD_DETECT {
-                std.sys.Stdio.eprintln("multi-stream --color .veinsm requires a detection model")
+                std.sys.Stdio.eprintln("multi-stream --color .bsm requires a detection model")
                 fail StreamError {}
             }
             graph_model = gm
@@ -1421,7 +1421,7 @@ priv fn run_multi_color_pipeline(
                 std.sys.Fs.read(onnx_model)?
             } catch {
                 std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("multi-stream --color: failed to read .veinsy weight file")
+                    std.sys.Stdio.eprintln("multi-stream --color: failed to read .bsy weight file")
                     fail StreamError {}
                 }
             }
@@ -1676,8 +1676,8 @@ priv fn run_multi_gray8_mp4_pipeline(
         std.sys.Stdio.eprintln("--sgie requires a primary --aot detector model")
         fail StreamError {}
     }
-    if onnx_enabled && (!onnx_aot || (!onnx_model.ends_with(".veinsy") && !onnx_model.ends_with(".veinsm"))) {
-        std.sys.Stdio.eprintln("multi-stream inference requires a pure-Blood .veinsy or .veinsm model (--aot)")
+    if onnx_enabled && (!onnx_aot || (!is_yolo_aot_path(onnx_model) && !is_graph_aot_path(onnx_model))) {
+        std.sys.Stdio.eprintln("multi-stream inference requires a pure-Blood .bsy or .bsm model (--aot)")
         fail StreamError {}
     }
 
@@ -1686,10 +1686,10 @@ priv fn run_multi_gray8_mp4_pipeline(
     let tb_weights = dummy_turbo_weights()
     let graph_model = mp_empty_graph_model()
     if onnx_enabled {
-        if onnx_model.ends_with(".veinsm") {
+        if is_graph_aot_path(onnx_model) {
             let gm = GraphModel.load(onnx_model)?
             if gm.head_kind != MP_GRAPH_HEAD_DETECT {
-                std.sys.Stdio.eprintln("multi-stream .veinsm requires a detection model")
+                std.sys.Stdio.eprintln("multi-stream .bsm requires a detection model")
                 fail StreamError {}
             }
             graph_model = gm
@@ -1699,7 +1699,7 @@ priv fn run_multi_gray8_mp4_pipeline(
                 std.sys.Fs.read(onnx_model)?
             } catch {
                 std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("multi-stream: failed to read .veinsy weight file")
+                    std.sys.Stdio.eprintln("multi-stream: failed to read .bsy weight file")
                     fail StreamError {}
                 }
             }

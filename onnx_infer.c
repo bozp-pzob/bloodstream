@@ -1,8 +1,8 @@
 #include "onnx_infer.h"
-
-#if __has_include(<onnxruntime_c_api.h>) && !defined(VEINS_NO_ONNX)
-#include <dlfcn.h>
 #include <stdio.h>
+
+#if __has_include(<onnxruntime_c_api.h>) && !defined(BLOODSTREAM_NO_ONNX)
+#include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
 #include <onnxruntime_c_api.h>
@@ -36,7 +36,7 @@ static int ort_check(const OrtApi *api, OrtStatus *st, const char *stage) {
     return -1;
 }
 
-void veins_onnx_close(OnnxSession *s) {
+void bloodstream_onnx_close(OnnxSession *s) {
     if (!s) return;
     const OrtApi *api = s->api;
     if (api) {
@@ -57,7 +57,7 @@ void veins_onnx_close(OnnxSession *s) {
     free(s);
 }
 
-OnnxSession *veins_onnx_open(const uint8_t *path_bytes, size_t len, uint32_t threads) {
+OnnxSession *bloodstream_onnx_open(const uint8_t *path_bytes, size_t len, uint32_t threads) {
     if (!len || memchr(path_bytes, 0, len)) {
         fprintf(stderr, "onnx open: invalid model path\n");
         return NULL;
@@ -77,28 +77,28 @@ OnnxSession *veins_onnx_open(const uint8_t *path_bytes, size_t len, uint32_t thr
     GetApiBaseFn get_base = (GetApiBaseFn)dlsym(s->lib, "OrtGetApiBase");
     if (!get_base) {
         fprintf(stderr, "onnx load OrtGetApiBase: %s\n", dlerror());
-        veins_onnx_close(s);
+        bloodstream_onnx_close(s);
         return NULL;
     }
     s->api = get_base()->GetApi(ORT_API_VERSION);
     if (!s->api) {
         fprintf(stderr, "onnx: incompatible ORT API version %d\n", ORT_API_VERSION);
-        veins_onnx_close(s);
+        bloodstream_onnx_close(s);
         return NULL;
     }
     const OrtApi *api = s->api;
 
-    if (ort_check(api, api->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "veins", &s->env), "create env") ||
+    if (ort_check(api, api->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "bloodstream", &s->env), "create env") ||
         ort_check(api, api->CreateSessionOptions(&s->opts), "create options") ||
         ort_check(api, api->SetSessionGraphOptimizationLevel(s->opts, ORT_ENABLE_ALL), "graph opt") ||
         ort_check(api, api->SetSessionExecutionMode(s->opts, ORT_SEQUENTIAL), "exec mode")) {
-        veins_onnx_close(s);
+        bloodstream_onnx_close(s);
         return NULL;
     }
     if (threads > 0) {
         if (ort_check(api, api->SetIntraOpNumThreads(s->opts, (int)threads), "intra threads") ||
             ort_check(api, api->SetInterOpNumThreads(s->opts, 1), "inter threads")) {
-            veins_onnx_close(s);
+            bloodstream_onnx_close(s);
             return NULL;
         }
         if (threads == 1) {
@@ -109,7 +109,7 @@ OnnxSession *veins_onnx_open(const uint8_t *path_bytes, size_t len, uint32_t thr
 
     char *path = malloc(len + 1);
     if (!path) {
-        veins_onnx_close(s);
+        bloodstream_onnx_close(s);
         return NULL;
     }
     memcpy(path, path_bytes, len);
@@ -117,7 +117,7 @@ OnnxSession *veins_onnx_open(const uint8_t *path_bytes, size_t len, uint32_t thr
     int open_rc = ort_check(api, api->CreateSession(s->env, path, s->opts, &s->session), "open model");
     free(path);
     if (open_rc) {
-        veins_onnx_close(s);
+        bloodstream_onnx_close(s);
         return NULL;
     }
 
@@ -125,14 +125,14 @@ OnnxSession *veins_onnx_open(const uint8_t *path_bytes, size_t len, uint32_t thr
         ort_check(api, api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &s->mem), "mem info") ||
         ort_check(api, api->SessionGetInputName(s->session, 0, s->alloc, &s->input_name), "input name") ||
         ort_check(api, api->SessionGetOutputName(s->session, 0, s->alloc, &s->output_name), "output name")) {
-        veins_onnx_close(s);
+        bloodstream_onnx_close(s);
         return NULL;
     }
 
     // Introspect input NCHW shape [N, C, H, W] (accepts 4D vision tensors).
     OrtTypeInfo *in_info = NULL;
     if (ort_check(api, api->SessionGetInputTypeInfo(s->session, 0, &in_info), "input type")) {
-        veins_onnx_close(s);
+        bloodstream_onnx_close(s);
         return NULL;
     }
     const OrtTensorTypeAndShapeInfo *in_tensor = NULL;
@@ -164,14 +164,14 @@ OnnxSession *veins_onnx_open(const uint8_t *path_bytes, size_t len, uint32_t thr
     api->ReleaseTypeInfo(in_info);
     if (!shape_ok) {
         fprintf(stderr, "onnx: unsupported input shape (expected 4D NCHW with N=1 and C in {1,3})\n");
-        veins_onnx_close(s);
+        bloodstream_onnx_close(s);
         return NULL;
     }
 
     // Introspect output element count.
     OrtTypeInfo *out_info = NULL;
     if (ort_check(api, api->SessionGetOutputTypeInfo(s->session, 0, &out_info), "output type")) {
-        veins_onnx_close(s);
+        bloodstream_onnx_close(s);
         return NULL;
     }
     const OrtTensorTypeAndShapeInfo *out_tensor = NULL;
@@ -198,12 +198,12 @@ OnnxSession *veins_onnx_open(const uint8_t *path_bytes, size_t len, uint32_t thr
     return s;
 }
 
-uint64_t veins_onnx_channels(OnnxSession *s) { return s ? s->channels : 0; }
-uint64_t veins_onnx_height(OnnxSession *s) { return s ? s->height : 0; }
-uint64_t veins_onnx_width(OnnxSession *s) { return s ? s->width : 0; }
-uint64_t veins_onnx_out_len(OnnxSession *s) { return s ? s->out_len : 0; }
+uint64_t bloodstream_onnx_channels(OnnxSession *s) { return s ? s->channels : 0; }
+uint64_t bloodstream_onnx_height(OnnxSession *s) { return s ? s->height : 0; }
+uint64_t bloodstream_onnx_width(OnnxSession *s) { return s ? s->width : 0; }
+uint64_t bloodstream_onnx_out_len(OnnxSession *s) { return s ? s->out_len : 0; }
 
-int64_t veins_onnx_run(OnnxSession *s, const float *input, size_t input_len, float *output, size_t output_cap) {
+int64_t bloodstream_onnx_run(OnnxSession *s, const float *input, size_t input_len, float *output, size_t output_cap) {
     if (!s || input_len != s->input_elems) return -1;
     const OrtApi *api = s->api;
     OrtValue *in_val = NULL;
@@ -252,18 +252,18 @@ int64_t veins_onnx_run(OnnxSession *s, const float *input, size_t input_len, flo
     return (int64_t)copy_n;
 }
 #else
-OnnxSession *veins_onnx_open(const uint8_t *path, size_t len, uint32_t threads) {
+OnnxSession *bloodstream_onnx_open(const uint8_t *path, size_t len, uint32_t threads) {
     (void)path; (void)len; (void)threads;
     fprintf(stderr, "onnx: built without onnxruntime_c_api.h\n");
     return NULL;
 }
-uint64_t veins_onnx_channels(OnnxSession *s) { (void)s; return 0; }
-uint64_t veins_onnx_height(OnnxSession *s) { (void)s; return 0; }
-uint64_t veins_onnx_width(OnnxSession *s) { (void)s; return 0; }
-uint64_t veins_onnx_out_len(OnnxSession *s) { (void)s; return 0; }
-int64_t veins_onnx_run(OnnxSession *s, const float *input, size_t input_len, float *output, size_t output_cap) {
+uint64_t bloodstream_onnx_channels(OnnxSession *s) { (void)s; return 0; }
+uint64_t bloodstream_onnx_height(OnnxSession *s) { (void)s; return 0; }
+uint64_t bloodstream_onnx_width(OnnxSession *s) { (void)s; return 0; }
+uint64_t bloodstream_onnx_out_len(OnnxSession *s) { (void)s; return 0; }
+int64_t bloodstream_onnx_run(OnnxSession *s, const float *input, size_t input_len, float *output, size_t output_cap) {
     (void)s; (void)input; (void)input_len; (void)output; (void)output_cap;
     return -1;
 }
-void veins_onnx_close(OnnxSession *s) { (void)s; }
+void bloodstream_onnx_close(OnnxSession *s) { (void)s; }
 #endif

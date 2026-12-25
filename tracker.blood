@@ -1,4 +1,4 @@
-namespace veins
+namespace bloodstream
 
 /// Fixed ring-buffer length for per-track trajectory trail points.
 pub const TRACK_TRAIL_CAP: u64 = 16

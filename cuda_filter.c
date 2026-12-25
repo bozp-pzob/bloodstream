@@ -1,6 +1,6 @@
 #include "cuda_filter.h"
 
-#if __has_include(<cuda.h>) && !defined(VEINS_NO_CUDA_FILTER)
+#if __has_include(<cuda.h>) && !defined(BLOODSTREAM_NO_CUDA_FILTER)
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>

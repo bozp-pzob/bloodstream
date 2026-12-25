@@ -1,4 +1,4 @@
-namespace veins
+namespace bloodstream
 
 // Pure-Blood AVX2 SIMD Multi-Stream Tiler (`StreamTiler`, `nvmultistreamtiler` equivalent).
 //
@@ -268,7 +268,7 @@ priv fn format_cam_tag(stream_id: u32, mut buf: [u8; 64]) -> u64 {
 
 priv fn format_multi_hud_text(num_streams: u64, fps_tenths: u64, total_objs: u64, mut buf: [u8; 64]) -> u64 {
     let len = 0u64
-    buf_push_str(mut buf, mut len, "VEINS ")
+    buf_push_str(mut buf, mut len, "BLOODSTREAM ")
     buf_push_u64(mut buf, mut len, num_streams)
     buf_push_str(mut buf, mut len, "-CAM | ")
     if fps_tenths > 0 {
@@ -384,7 +384,7 @@ pub fn StreamTiler.draw_cell_osd_gray8(
     }
 }
 
-/// Draws the global top-left multi-camera status HUD (`VEINS N-CAM | XXX.X FPS | M OBJ`)
+/// Draws the global top-left multi-camera status HUD (`BLOODSTREAM N-CAM | XXX.X FPS | M OBJ`)
 /// onto `tiler.canvas` with zero heap allocations and zero ghosting across partial batches.
 pub fn StreamTiler.draw_global_hud_gray8(
     mut tiler: StreamTiler,

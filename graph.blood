@@ -1,4 +1,4 @@
-namespace veins
+namespace bloodstream
 
 /// Bounded, typed host-frame edge for concurrent DAG fan-out (`Tee`) and
 /// multi-stage Blood pipelines. Uses a `ready` channel for downstream delivery

@@ -1,4 +1,4 @@
-namespace veins
+namespace bloodstream
 
 // Pure-Blood AOT YOLOv8n Object Detection Engine (VNY80001 FP32 / VNY80002 W8 / VNY80003 F16).
 //

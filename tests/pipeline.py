@@ -18,7 +18,7 @@ ENCODER = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-
 
 
 def run(source, limit, output=None, *, flags=(), timeout=60):
-    cmd = ["./veins", *flags, source, str(limit)]
+    cmd = ["./bloodstream", *flags, source, str(limit)]
     if output:
         cmd.append(output)
     log = sp.check_output(cmd, text=True, timeout=timeout)
@@ -82,7 +82,7 @@ def file_test(tmp):
 
     # Live mid-stream filter reconfiguration (--reconfig) + per-stage --metrics.
     reconfig_log = sp.check_output(
-        ["./veins", "--filter", "invert", "--reconfig", "5=threshold:128", "--metrics", str(clip), "7", str(output)],
+        ["./bloodstream", "--filter", "invert", "--reconfig", "5=threshold:128", "--metrics", str(clip), "7", str(output)],
         text=True, timeout=15)
     assert "reconfigs=1" in reconfig_log, reconfig_log
     assert "stage=decode count=7 " in reconfig_log and "stage=filter count=7 " in reconfig_log, reconfig_log
@@ -97,7 +97,7 @@ def file_test(tmp):
         f'"filter":"brighten:40","tee":"invert={cfg_tee}",'
         f'"reconfig":[{{"at":4,"filter":"darken:40"}}]}}'
     )
-    cfg_log = sp.check_output(["./veins", "--config", str(cfg_path)], text=True, timeout=15)
+    cfg_log = sp.check_output(["./bloodstream", "--config", str(cfg_path)], text=True, timeout=15)
     assert "frames=7 " in cfg_log and "tee_frames=7" in cfg_log and "reconfigs=1" in cfg_log, cfg_log
     assert "stage=decode count=7 " in cfg_log and "stage=filter count=7 " in cfg_log and "stage=tee count=7 " in cfg_log, cfg_log
     dark_ref = bytes(max(0, b - 40) for b in raw_y)
@@ -111,10 +111,10 @@ def file_test(tmp):
 
     # PreviewSink (--sink preview:16x6): live ANSI truecolor half-block preview.
     preview_log = sp.check_output(
-        ["./veins", "--sink", "preview:16x6", "--metrics", str(clip), "7"],
+        ["./bloodstream", "--sink", "preview:16x6", "--metrics", str(clip), "7"],
         text=True, timeout=15)
     assert "\x1b[38;2;" in preview_log and "\u2580" in preview_log, preview_log
-    assert "veins preview frame=7 size=322x182" in preview_log, preview_log
+    assert "bloodstream preview frame=7 size=322x182" in preview_log, preview_log
     assert "sink=preview sink_frames=7 " in preview_log and "stage=sink count=7 " in preview_log, preview_log
 
     # Explicit FileSink (--sink file:PATH).
@@ -130,7 +130,7 @@ def file_test(tmp):
     assert run(rgb, 1, output)["frames"] == 1
     assert output.read_bytes() == b"P5\n64 48\n255\n" + bytes(64 * 48)
 
-    decode = sp.check_output(["./veins", "--decode-only", clip, "40"], text=True, timeout=5)
+    decode = sp.check_output(["./bloodstream", "--decode-only", clip, "40"], text=True, timeout=5)
     assert "frames=30 " in decode and "transform_ns_per_frame=0" in decode
 
     # Force a producer error while the consumer is waiting for more frames.
@@ -140,13 +140,13 @@ def file_test(tmp):
             sp.run(FFMPEG + ["-f", "lavfi", "-i", f"testsrc2=s={dims}:r=30",
                              "-c:v", "libx264", "-tune", "zerolatency",
                              "-frames:v", "15", "-f", "h264", "-"], stdout=stream, check=True)
-    failed = sp.run(["./veins", changed, "40"], capture_output=True, timeout=5)
+    failed = sp.run(["./bloodstream", changed, "40"], capture_output=True, timeout=5)
     assert failed.returncode == 1 and b"frame size changed" in failed.stderr, failed
     assert b"frames=" not in failed.stdout
 
     # Closing the consumer must wake a producer waiting for a free slot.
     with open("/dev/full", "wb") as full:
-        failed = sp.run(["./veins", clip, "40"], stdout=full, stderr=sp.PIPE, timeout=5)
+        failed = sp.run(["./bloodstream", clip, "40"], stdout=full, stderr=sp.PIPE, timeout=5)
         assert failed.returncode == 1 and b"trap" not in failed.stderr, failed
 
     for args in ([], [tmp / "missing"], [clip, "0"], [clip, "1", clip],
@@ -171,17 +171,47 @@ def file_test(tmp):
                  ["--onnx-threads", "0", clip], ["--onnx-threads", "65", clip],
                  ["--onnx-workers", "0", clip], ["--onnx-workers", "17", clip],
                  ["--motion-threshold", "0", clip], ["--motion-threshold", "1001", clip],
-                 ["--aot"], ["--aot", tmp / "missing.veinsw", clip, "1"],
-                 ["--aot", tmp / "missing.veinsm", clip, "1"],
-                 ["--sgie"], ["--sgie", tmp / "missing.veinsm", clip, "1"],
+                 ["--aot"], ["--aot", tmp / "missing.bsw", clip, "1"],
+                 ["--aot", tmp / "missing.bsm", clip, "1"],
+                 ["--sgie"], ["--sgie", tmp / "missing.bsm", clip, "1"],
                  ["--aot-size", "300", clip], ["--aot-size", "32", clip],
                  ["--infer-interval", "0", clip], ["--infer-interval", "65", clip],
                  ["--track", clip, "1"], ["--osd", clip, "1"],
                  ["--osd", "--decode-only", clip],
                  ["--infer-log"],
                  ["--onnx", tmp / "missing.onnx", "--decode-only", clip]):
-        result = sp.run(["./veins", *args], capture_output=True, timeout=5)
+        result = sp.run(["./bloodstream", *args], capture_output=True, timeout=5)
         assert result.returncode == 1 and b"trap" not in result.stderr, result
+
+    # Public CLI --help / --version flags exit cleanly with 0.
+    ver = sp.check_output(["./bloodstream", "--version"], text=True, timeout=5)
+    assert "bloodstream 0.1.0" in ver, ver
+    hlp = sp.check_output(["./bloodstream", "--help"], text=True, timeout=5)
+    assert "USAGE:" in hlp and "--multi-in" in hlp and "--zone" in hlp, hlp
+
+    # Native full-color RGB24 single-stream and multi-stream H.264 MP4 recording.
+    color_mp4 = tmp / "color_out.mp4"
+    c_log = sp.check_output([
+        "./bloodstream", "--color", "--sink", f"file:{color_mp4}", str(clip), "12"
+    ], text=True, timeout=30)
+    assert "fmt=rgb24" in c_log and "sink=mp4" in c_log and color_mp4.exists(), c_log
+    probe = sp.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=codec_name,pix_fmt,nb_frames", "-of", "compact", str(color_mp4)
+    ], text=True, timeout=15)
+    assert "codec_name=h264" in probe and "pix_fmt=yuv420p" in probe, probe
+
+    quad_mp4 = tmp / "quad_color.mp4"
+    q_log = sp.check_output([
+        "./bloodstream", "--color", "--multi-in", f"{clip},{clip}",
+        "--batch-size", "2", "--tile", "640x360", "--sink", f"file:{quad_mp4}", "8"
+    ], text=True, timeout=30)
+    assert "streams=2" in q_log and "fmt=rgb24" in q_log and "sink=mp4" in q_log and quad_mp4.exists(), q_log
+    q_probe = sp.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=codec_name,width,height", "-of", "compact", str(quad_mp4)
+    ], text=True, timeout=15)
+    assert "codec_name=h264" in q_probe and "width=640|height=360" in q_probe, q_probe
 
 
 @contextmanager
@@ -246,7 +276,7 @@ def rtspsink(tmp):
     with live_source(tmp) as src_url:
         pub_url = "rtsp://127.0.0.1:18554/published"
         pub = sp.Popen(
-            ["./veins", "--filter", "invert", "--metrics", "--sink", pub_url, src_url, "150"],
+            ["./bloodstream", "--filter", "invert", "--metrics", "--sink", pub_url, src_url, "150"],
             stdout=sp.PIPE, stderr=sp.PIPE, text=True)
         try:
             # Wait for the relay publisher to connect and emit its first frame.
@@ -281,7 +311,7 @@ def rtspsink(tmp):
 
         # Publishing to a closed port must fail cleanly without trapping.
         bad = sp.run(
-            ["./veins", "--sink", "rtsp://127.0.0.1:18559/unreachable", src_url, "5"],
+            ["./bloodstream", "--sink", "rtsp://127.0.0.1:18559/unreachable", src_url, "5"],
             capture_output=True, timeout=15)
         assert bad.returncode == 1 and b"trap" not in bad.stderr, bad
 
@@ -291,7 +321,7 @@ def reconnect(tmp):
         output = tmp / "reconnected.pgm"
         with publisher(clip, url):
             proc = stack.enter_context(sp.Popen(
-                ["./veins", "--reconnect", "6", url, "90", output],
+                ["./bloodstream", "--reconnect", "6", url, "90", output],
                 stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0))
             stack.callback(proc.kill)
             # Stop only after the first connection has delivered frames.
@@ -310,7 +340,7 @@ def reconnect(tmp):
         assert proc.returncode == 0 and log.count(b"codec=h264") >= 2
         assert re.search(rb"frames=90 decoded=90 dropped=0 retries=[1-6] ", log)
         assert output.read_bytes().startswith(b"P5\n1920 1080\n255\n")
-        failed = sp.run(["./veins", "--reconnect", "2", url + "-absent", "1"],
+        failed = sp.run(["./bloodstream", "--reconnect", "2", url + "-absent", "1"],
                         capture_output=True, timeout=10)
         assert failed.returncode == 1 and failed.stderr.count(b"reconnect=") == 2
         assert b"retry budget exhausted" in failed.stderr
@@ -333,7 +363,7 @@ def soak(tmp):
 
         def reader(i):
             output = tmp / f"cam{i}.pgm"
-            cmd = ["./veins", *flags, urls[i], str(frames), output]
+            cmd = ["./bloodstream", *flags, urls[i], str(frames), output]
             log = sp.check_output(cmd, text=True, timeout=seconds + 30)
             assert f"frames={frames} decoded={frames} dropped=0 retries=0 " in log, log
             if flags:
@@ -392,7 +422,7 @@ def cuda(tmp):
     assert gpu_fake["frames"] == 90 and gpu_fake["gpu_frames"] == 90
     assert gpu_fake["downloads"] == 0 and gpu_fake["sink_frames"] == 90
 
-    hidden = sp.run(["./veins", "--cuda", clip, "1"], capture_output=True, timeout=10,
+    hidden = sp.run(["./bloodstream", "--cuda", clip, "1"], capture_output=True, timeout=10,
                     env={**os.environ, "CUDA_VISIBLE_DEVICES": "-1"})
     assert hidden.returncode == 1 and b"CUDA" in hidden.stderr, hidden
 
@@ -407,7 +437,7 @@ def latency(tmp):
             return int(re.search(r"first_frame_us=(\d+)", log).group(1)) / 1000
 
         for trial in range(6):
-            pair = [("baseline", baseline), ("current", "./veins")]
+            pair = [("baseline", baseline), ("current", "./bloodstream")]
             if trial % 2:
                 pair.reverse()
             results = pool.map(first_frame, [binary for _, binary in pair])
@@ -427,7 +457,7 @@ def multi(tmp):
     readers, frames = 4, 120
     with live_source(tmp) as url, ThreadPoolExecutor(readers) as pool:
         commands = {
-            "veins": ["./veins", "--decode-only", url, str(frames)],
+            "veins": ["./bloodstream", "--decode-only", url, str(frames)],
             "ffmpeg": FFMPEG + ["-rtsp_transport", "tcp", "-thread_type", "slice",
                                 "-i", url, "-frames:v", str(frames), "-vsync", "0",
                                 "-progress", "pipe:1", "-f", "null", "-"],
@@ -462,15 +492,15 @@ def bench(tmp):
     clip = tmp / "bench.mp4"
     sp.run(FFMPEG + SOURCE + ENCODER + ["-frames:v", "300", clip], check=True)
     commands = {
-        "veins": ["./veins", clip, "300"],
+        "veins": ["./bloodstream", clip, "300"],
         "ffmpeg": FFMPEG + ["-i", clip, "-vf", "extractplanes=y,negate",
                             "-frames:v", "300", "-progress", "pipe:1", "-f", "null", "-"],
     }
     cuda_bench = os.environ.get("CUDA") == "1"
     if cuda_bench:
         commands = {
-            "device": ["./veins", "--cuda", clip, "300"],
-            "host": ["./veins", "--cuda", "--host-filter", clip, "300"],
+            "device": ["./bloodstream", "--cuda", clip, "300"],
+            "host": ["./bloodstream", "--cuda", "--host-filter", clip, "300"],
         }
     transforms = {name: [] for name in commands}
     samples = {name: [] for name in commands}
@@ -506,7 +536,7 @@ def onnx(tmp):
     clip = tmp / "onnx1080p.mp4"
     sp.run(FFMPEG + SOURCE + ENCODER + ["-frames:v", "60", clip], check=True)
     log1 = sp.check_output(
-        ["./veins", "--onnx", str(model), "--onnx-threads", "4", "--fakesink", "--metrics", str(clip), "60"],
+        ["./bloodstream", "--onnx", str(model), "--onnx-threads", "4", "--fakesink", "--metrics", str(clip), "60"],
         text=True, timeout=60)
     print(log1, end="")
     m1 = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", log1)}
@@ -520,13 +550,13 @@ def onnx(tmp):
         f'{{"input":"{clip}","count":60,"sink":"fake","metrics":true,'
         f'"onnx":"{model}","onnx_threads":4}}'
     )
-    log2 = sp.check_output(["./veins", "--config", str(cfg)], text=True, timeout=60)
+    log2 = sp.check_output(["./bloodstream", "--config", str(cfg)], text=True, timeout=60)
     m2 = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", log2)}
     assert m2["infer_frames"] == 60 and m2["infer_top1"] == m1["infer_top1"]
 
     # Data-parallel worker pool (--onnx-workers 4 --onnx-threads 1) processes all 60 frames.
     log3 = sp.check_output(
-        ["./veins", "--onnx", str(model), "--onnx-workers", "4", "--onnx-threads", "1",
+        ["./bloodstream", "--onnx", str(model), "--onnx-workers", "4", "--onnx-threads", "1",
          "--fakesink", "--metrics", str(clip), "60"],
         text=True, timeout=60)
     print(log3, end="")
@@ -539,7 +569,7 @@ def onnx(tmp):
     static_clip = tmp / "static.mp4"
     sp.run(FFMPEG + ["-f", "lavfi", "-i", "color=c=gray:s=640x360:r=30"] + ENCODER + ["-frames:v", "30", static_clip], check=True)
     log4 = sp.check_output(
-        ["./veins", "--onnx", str(model), "--onnx-threads", "2", "--motion-threshold", "50",
+        ["./bloodstream", "--onnx", str(model), "--onnx-threads", "2", "--motion-threshold", "50",
          "--fakesink", str(static_clip), "30"],
         text=True, timeout=60)
     print(log4, end="")
@@ -552,10 +582,10 @@ def onnx(tmp):
     sq_aot = Path(".deps/models/squeezenet1.1.veinsw")
     if sq_onnx.exists() and sq_aot.exists():
         log_ort = sp.check_output(
-            ["./veins", "--onnx", str(sq_onnx), "--onnx-threads", "4", "--fakesink", str(clip), "60"],
+            ["./bloodstream", "--onnx", str(sq_onnx), "--onnx-threads", "4", "--fakesink", str(clip), "60"],
             text=True, timeout=60)
         log_aot = sp.check_output(
-            ["./veins", "--aot", str(sq_aot), "--onnx-workers", "1", "--infer-log", str(tmp / "aot.jsonl"),
+            ["./bloodstream", "--aot", str(sq_aot), "--onnx-workers", "1", "--infer-log", str(tmp / "aot.jsonl"),
              "--fakesink", "--metrics", str(clip), "60"],
             text=True, timeout=60)
         print(log_aot, end="")
@@ -575,12 +605,12 @@ def onnx(tmp):
     sample_vid = Path(".deps/samples/person-bicycle-car-detection.mp4")
     if y_onnx.exists() and y_aot.exists() and sample_vid.exists():
         sp.check_output([
-            "./veins", "--filter", "brighten:0", "--onnx", str(y_onnx),
+            "./bloodstream", "--filter", "brighten:0", "--onnx", str(y_onnx),
             "--onnx-workers", "1", "--onnx-threads", "4",
             "--infer-log", str(tmp / "y_ort.jsonl"), "--fakesink", str(sample_vid), "26"
         ], text=True, timeout=60)
         log_ya = sp.check_output([
-            "./veins", "--filter", "brighten:0", "--aot", str(y_aot), "--aot-size", "640",
+            "./bloodstream", "--filter", "brighten:0", "--aot", str(y_aot), "--aot-size", "640",
             "--onnx-workers", "1", "--onnx-threads", "4",
             "--infer-log", str(tmp / "y_aot.jsonl"), "--fakesink", str(sample_vid), "26"
         ], text=True, timeout=60)
@@ -598,7 +628,7 @@ def onnx(tmp):
         osd_ppm = tmp / "osd_tracked.ppm"
         osd_log = tmp / "osd_tracked.jsonl"
         log_tr = sp.check_output([
-            "./veins", "--filter", "brighten:0", "--aot", str(y_turbo), "--aot-size", "640",
+            "./bloodstream", "--filter", "brighten:0", "--aot", str(y_turbo), "--aot-size", "640",
             "--onnx-workers", "2", "--onnx-threads", "2",
             "--infer-interval", "3", "--track", "--osd",
             "--infer-log", str(osd_log), str(sample_vid), "30", str(osd_ppm)
@@ -622,7 +652,7 @@ def onnx(tmp):
         sp.run([sys.executable, "tools/compile_onnx.py", str(sq_onnx), str(sq_vm)], check=True)
 
         log_mn_vm = sp.check_output(
-            ["./veins", "--aot", str(mn_vm), "--onnx-threads", "4", "--fakesink", str(clip), "60"],
+            ["./bloodstream", "--aot", str(mn_vm), "--onnx-threads", "4", "--fakesink", str(clip), "60"],
             text=True, timeout=60)
         print(log_mn_vm, end="")
         m_mn_vm = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", log_mn_vm)}
@@ -631,7 +661,7 @@ def onnx(tmp):
         assert abs(m_mn_vm["infer_score_milli"] - m1["infer_score_milli"]) <= 5, (m_mn_vm, m1)
 
         log_sq_vm = sp.check_output(
-            ["./veins", "--aot", str(sq_vm), "--onnx-threads", "4", "--fakesink", str(clip), "60"],
+            ["./bloodstream", "--aot", str(sq_vm), "--onnx-threads", "4", "--fakesink", str(clip), "60"],
             text=True, timeout=60)
         print(log_sq_vm, end="")
         m_sq_vm = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", log_sq_vm)}
@@ -643,7 +673,7 @@ def onnx(tmp):
         if y_vp.exists() and sample_vid.exists():
             casc_log = tmp / "cascade.jsonl"
             log_casc = sp.check_output([
-                "./veins", "--filter", "brighten:0", "--aot", str(y_vp), "--aot-size", "640",
+                "./bloodstream", "--filter", "brighten:0", "--aot", str(y_vp), "--aot-size", "640",
                 "--sgie", str(mn_vm), "--onnx-threads", "4",
                 "--infer-log", str(casc_log), "--fakesink", str(sample_vid), "26"
             ], text=True, timeout=60)
@@ -659,7 +689,7 @@ def onnx(tmp):
     if y_turbo.exists() and car_vid.exists() and ppl_vid.exists() and sample_vid.exists():
         tiled_pgm = tmp / "tiled_2x2.pgm"
         log_ms = sp.check_output([
-            "./veins", "--multi-in", f"{car_vid},{ppl_vid},{sample_vid},{car_vid}",
+            "./bloodstream", "--multi-in", f"{car_vid},{ppl_vid},{sample_vid},{car_vid}",
             "--batch-size", "4", "--tile", "640x360",
             "--aot", str(y_turbo), "--aot-size", "320",
             "--onnx-workers", "1", "--onnx-threads", "4",
@@ -669,6 +699,36 @@ def onnx(tmp):
         m_ms = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", log_ms)}
         assert m_ms["streams"] == 4 and m_ms["frames"] == 32 and m_ms["infer_frames"] == 32
         assert tiled_pgm.exists() and tiled_pgm.read_bytes().startswith(b"P5\n640 360\n255\n")
+
+    # Wave 5: VNY80007 (vpmadd-rgb) + color multi-cam + polygon zone/tripwire + fault-isolated reconnect + native MP4.
+    y_vrgb = Path(".deps/models/yolov8n_vpmadd_rgb.veinsy")
+    if y_vrgb.exists() and car_vid.exists() and ppl_vid.exists():
+        w5_mp4 = tmp / "wave5_color_analytics.mp4"
+        log_w5 = sp.check_output([
+            "./bloodstream", "--color",
+            "--multi-in", f"{car_vid},{tmp / 'missing_cam.mp4'},{ppl_vid}",
+            "--reconnect", "1", "--batch-size", "3", "--batch-timeout-us", "15000",
+            "--aot", str(y_vrgb), "--aot-size", "320", "--infer-interval", "3", "--onnx-threads", "4",
+            "--track", "--osd", "--zone", "road=200,150,700,420", "--line", "gate=400,100,400,420",
+            "--tile", "960x360", "--sink", f"file:{w5_mp4}", "15"
+        ], text=True, timeout=60)
+        print(log_w5, end="")
+        assert "fmt=rgb24" in log_w5 and "reconnects=1" in log_w5 and "failed_streams=1" in log_w5
+        assert "zones=road:" in log_w5 and "lines=gate:" in log_w5 and w5_mp4.exists()
+
+    # Wave 5: Quantized INT8 ONNX -> .bsm compiler & Pure-Blood runtime check.
+    y_int8 = Path(".deps/models/yolov8n_640_int8.onnx")
+    if y_int8.exists() and sample_vid.exists():
+        y_int8_bsm = tmp / "yolov8n_int8.bsm"
+        sp.run([sys.executable, "tools/compile_onnx.py", "--dtype", "vpmadd", "--input-size", "640",
+                str(y_int8), str(y_int8_bsm)], check=True)
+        log_q = sp.check_output([
+            "./bloodstream", "--aot", str(y_int8_bsm), "--onnx-threads", "4",
+            "--fakesink", str(sample_vid), "12"
+        ], text=True, timeout=60)
+        print(log_q, end="")
+        m_q = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", log_q)}
+        assert m_q["frames"] == 12 and m_q["infer_frames"] == 12
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-namespace veins
+namespace bloodstream
 
 // Pure-Blood AOT SqueezeNet 1.1 inference engine (VNSQ0002).
 //

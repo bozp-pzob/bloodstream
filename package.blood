@@ -1,9 +1,9 @@
 Package {
-    name: "veins"
+    name: "bloodstream"
     version: "0.1.0"
-    entry: "veins.main"
+    entry: "bloodstream.main"
     ffi: Ffi {
-        symbols: ["veins_*"]
+        symbols: ["bloodstream_*"]
         common: Link {
             c_sources: ["decoder.c", "cuda_filter.c", "rtsp_sink.c", "onnx_infer.c"]
             include_dirs: [".deps/include"]

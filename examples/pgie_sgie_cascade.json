@@ -1,0 +1,10 @@
+{
+  "input": "sample.mp4",
+  "count": 120,
+  "aot": "models/yolov8n_640_vpmadd.bsm",
+  "sgie": "models/mobilenetv2_qdq_vpmadd.bsm",
+  "onnx_threads": 4,
+  "infer_log": "cascade_detections.jsonl",
+  "sink": "fake",
+  "metrics": true
+}

@@ -1,0 +1,3 @@
+# Zero-PyTorch / zero-ONNX-Runtime offline AOT compiler dependencies.
+# All ONNX protobuf parsing and weight packing is pure Python + NumPy.
+numpy>=1.22

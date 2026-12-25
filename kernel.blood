@@ -1,4 +1,4 @@
-namespace veins
+namespace bloodstream
 
 /// Pairs a kernel `K` with a target pixel format `F` so each `(K, F)` pair
 /// resolves to a distinct compile-time `Supports<F>` specialization.
@@ -453,24 +453,24 @@ impl Supports<RGBA> for Spec<Darken, RGBA> {
 
 // --- Zero-copy C-ABI callback bridges for borrowed decoder luma planes ---
 
-@c_fn("veins_invert")
-pub fn veins_invert(src: [u8], width: u64, height: u64, stride: u64, param: u64, mut dst: [u8]) {
+@c_fn("bloodstream_invert")
+pub fn bloodstream_invert(src: [u8], width: u64, height: u64, stride: u64, param: u64, mut dst: [u8]) {
     let _ = param
     Spec.new(Invert {}, Gray8 {}).apply(src, width, height, stride, mut dst, width)
 }
 
-@c_fn("veins_brighten")
-pub fn veins_brighten(src: [u8], width: u64, height: u64, stride: u64, param: u64, mut dst: [u8]) {
+@c_fn("bloodstream_brighten")
+pub fn bloodstream_brighten(src: [u8], width: u64, height: u64, stride: u64, param: u64, mut dst: [u8]) {
     Spec.new(Brighten { delta: param.to_u8() }, Gray8 {}).apply(src, width, height, stride, mut dst, width)
 }
 
-@c_fn("veins_darken")
-pub fn veins_darken(src: [u8], width: u64, height: u64, stride: u64, param: u64, mut dst: [u8]) {
+@c_fn("bloodstream_darken")
+pub fn bloodstream_darken(src: [u8], width: u64, height: u64, stride: u64, param: u64, mut dst: [u8]) {
     Spec.new(Darken { delta: param.to_u8() }, Gray8 {}).apply(src, width, height, stride, mut dst, width)
 }
 
-@c_fn("veins_threshold")
-pub fn veins_threshold(src: [u8], width: u64, height: u64, stride: u64, param: u64, mut dst: [u8]) {
+@c_fn("bloodstream_threshold")
+pub fn bloodstream_threshold(src: [u8], width: u64, height: u64, stride: u64, param: u64, mut dst: [u8]) {
     Spec.new(Threshold { cutoff: param.to_u8() }, Gray8 {}).apply(src, width, height, stride, mut dst, width)
 }
 

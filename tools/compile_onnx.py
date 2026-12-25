@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""General Pure-Blood ONNX -> .veinsm (VNMG0001) Offline Graph AOT Compiler.
+"""General Pure-Blood ONNX -> .bsm (VNMG0001) Offline Graph AOT Compiler.
 
 Zero ONNX Runtime / zero onnx pip package required (pure Python stdlib + optional numpy).
 Parses arbitrary standard vision ONNX graphs (classifiers, detectors, SGIEs) and lowers
@@ -2940,9 +2940,9 @@ def compile_onnx_to_veinsm(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="General Pure-Blood ONNX -> .veinsm (VNMG0001) AOT Compiler")
+    ap = argparse.ArgumentParser(description="General Pure-Blood ONNX -> .bsm (VNMG0001) AOT Compiler")
     ap.add_argument("src", help="Input .onnx model path")
-    ap.add_argument("dst", help="Output .veinsm model path")
+    ap.add_argument("dst", help="Output .bsm model path")
     g_col = ap.add_mutually_exclusive_group()
     g_col.add_argument("--gray8", action="store_true", help="Collapse 3-ch stem to 1-ch Gray8")
     g_col.add_argument("--rgb", action="store_true", help="Keep full 3-ch RGB input")

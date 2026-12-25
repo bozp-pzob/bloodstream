@@ -1,4 +1,4 @@
-namespace veins
+namespace bloodstream
 
 @derive(Copy, Eq)
 pub enum FilterOp {
@@ -310,7 +310,7 @@ pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamE
         if root.opt_str("onnx")? is .Some(model) {
             if model.is_empty() { fail StreamError {} }
             onnx_enabled = true
-            onnx_aot = model.ends_with(".veinsw") || model.ends_with(".veinsy") || model.ends_with(".veinsm")
+            onnx_aot = is_cnn_aot_path(model) || is_yolo_aot_path(model) || is_graph_aot_path(model)
             onnx_model = model
         }
         if root.opt_str("aot")? is .Some(model) {

@@ -1,19 +1,19 @@
-namespace veins
+namespace bloodstream
 
 // C-ABI bridge for live H.264/RTSP publishing (rtsp_sink.c).
 shareable extern service RtspOut {
-    fn open(url: [u8], width: u64, height: u64, fps: u32) -> Option<std.ffi.MutPtr<u8>> = "veins_rtsp_open";
-    fn push(ctx: std.ffi.MutPtr<u8>, data: [u8], width: u64, height: u64, stride: u64, pts_us: i64) -> i32 = "veins_rtsp_push";
-    fn push_rgb24(ctx: std.ffi.MutPtr<u8>, rgb: [u8], pts_us: i64) -> i32 = "veins_rtsp_sink_push_rgb24";
-    fn close(ctx: std.ffi.MutPtr<u8>) -> i32 = "veins_rtsp_close";
+    fn open(url: [u8], width: u64, height: u64, fps: u32) -> Option<std.ffi.MutPtr<u8>> = "bloodstream_rtsp_open";
+    fn push(ctx: std.ffi.MutPtr<u8>, data: [u8], width: u64, height: u64, stride: u64, pts_us: i64) -> i32 = "bloodstream_rtsp_push";
+    fn push_rgb24(ctx: std.ffi.MutPtr<u8>, rgb: [u8], pts_us: i64) -> i32 = "bloodstream_rtsp_sink_push_rgb24";
+    fn close(ctx: std.ffi.MutPtr<u8>) -> i32 = "bloodstream_rtsp_close";
 }
 
 // C-ABI bridge for native H.264/MP4 recording (rtsp_sink.c).
 shareable extern service Mp4Out {
-    fn open(path: [u8], width: u64, height: u64, fps: u32) -> Option<std.ffi.MutPtr<u8>> = "veins_mp4_open";
-    fn push_gray8(ctx: std.ffi.MutPtr<u8>, gray: [u8], pts_us: i64) -> i32 = "veins_mp4_push_gray8";
-    fn push_rgb24(ctx: std.ffi.MutPtr<u8>, rgb: [u8], pts_us: i64) -> i32 = "veins_mp4_push_rgb24";
-    fn close(ctx: std.ffi.MutPtr<u8>) -> i32 = "veins_mp4_close";
+    fn open(path: [u8], width: u64, height: u64, fps: u32) -> Option<std.ffi.MutPtr<u8>> = "bloodstream_mp4_open";
+    fn push_gray8(ctx: std.ffi.MutPtr<u8>, gray: [u8], pts_us: i64) -> i32 = "bloodstream_mp4_push_gray8";
+    fn push_rgb24(ctx: std.ffi.MutPtr<u8>, rgb: [u8], pts_us: i64) -> i32 = "bloodstream_mp4_push_rgb24";
+    fn close(ctx: std.ffi.MutPtr<u8>) -> i32 = "bloodstream_mp4_close";
 }
 
 /// Sink selection parsed from `--sink SPEC` or JSON config `"sink": "..."`.
@@ -140,7 +140,7 @@ pub fn render_preview_into(frame: Video<Gray8>, cols: u64, rows: u64, number: u6
         }
         out.push_str("\x1b[0m\n")
     }
-    out.push_str("veins preview frame=")
+    out.push_str("bloodstream preview frame=")
     out.push_u64(number)
     out.push_str(" size=")
     out.push_u64(frame.width)
@@ -254,7 +254,7 @@ pub fn render_preview_rgb24_into(frame: Video<Rgb24>, cols: u64, rows: u64, numb
         }
         out.push_str("\x1b[0m\n")
     }
-    out.push_str("veins rgb24 preview frame=")
+    out.push_str("bloodstream rgb24 preview frame=")
     out.push_u64(number)
     out.push_str(" size=")
     out.push_u64(frame.width)
@@ -463,7 +463,7 @@ test "preview sink renders ansi truecolor half-blocks with zero steady-state all
     let text = buf.to_str()?
     assert text.contains("\x1b[38;2;200;200;200;48;2;200;200;200m\u{2580}")
     assert text.contains("\x1b[38;2;40;40;40;48;2;40;40;40m\u{2580}")
-    assert text.contains("veins preview frame=3 size=8x8 pts_us=12345")
+    assert text.contains("bloodstream preview frame=3 size=8x8 pts_us=12345")
 }
 
 @budget(max_heap_allocs: 0)
@@ -490,12 +490,12 @@ test "preview sink rgb24 renders true 24-bit color half-blocks with zero steady-
     let text = buf.to_str()?
     assert text.contains("\x1b[38;2;250;80;20;48;2;250;80;20m\u{2580}")
     assert text.contains("\x1b[38;2;10;190;240;48;2;10;190;240m\u{2580}")
-    assert text.contains("veins rgb24 preview frame=5 size=8x8 pts_us=54321")
+    assert text.contains("bloodstream rgb24 preview frame=5 size=8x8 pts_us=54321")
 }
 
 test "mp4 sink records playable gray8 and rgb24 h264 mp4 files with ftyp header" {
     provide { std.sys.Host, Mp4Out, std.tasks.PoolTasks } {
-        let gray_path = "/tmp/veins_unit_test_gray8.mp4"
+        let gray_path = "/tmp/bloodstream_unit_test_gray8.mp4"
         let (gr_ready, gr_free) = FrameEdge.open<Gray8>(2)
         defer FrameEdge.release(move gr_ready, move gr_free)
         let gr_stats = scope {
@@ -518,10 +518,11 @@ test "mp4 sink records playable gray8 and rgb24 h264 mp4 files with ftyp header"
         }
         assert gr_stats.frames == 4 && gr_stats.bytes == 4 * 64 * 48
         let gr_bytes = std.sys.Fs.read(gray_path)?
+        let _ = try { std.sys.Fs.remove(gray_path)? }
         assert gr_bytes.len() > 256
         assert gr_bytes[4] == 102u8 && gr_bytes[5] == 116u8 && gr_bytes[6] == 121u8 && gr_bytes[7] == 112u8 // "ftyp"
 
-        let rgb_path = "/tmp/veins_unit_test_rgb24.mp4"
+        let rgb_path = "/tmp/bloodstream_unit_test_rgb24.mp4"
         let (rg_ready, rg_free) = FrameEdge.open<Rgb24>(2)
         defer FrameEdge.release(move rg_ready, move rg_free)
         let rg_stats = scope {
@@ -546,6 +547,7 @@ test "mp4 sink records playable gray8 and rgb24 h264 mp4 files with ftyp header"
         }
         assert rg_stats.frames == 4 && rg_stats.bytes == 4 * 64 * 48 * 3
         let rg_bytes = std.sys.Fs.read(rgb_path)?
+        let _ = try { std.sys.Fs.remove(rgb_path)? }
         assert rg_bytes.len() > 256
         assert rg_bytes[4] == 102u8 && rg_bytes[5] == 116u8 && rg_bytes[6] == 121u8 && rg_bytes[7] == 112u8 // "ftyp"
     }

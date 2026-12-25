@@ -1,14 +1,14 @@
-namespace veins
+namespace bloodstream
 
 // C-ABI bridge for ONNX Runtime CPU/GPU execution (dlopen("libonnxruntime.so")).
 shareable extern service OnnxInfer {
-    fn open(path: [u8], threads: u32) -> Option<std.ffi.MutPtr<u8>> = "veins_onnx_open";
-    fn channels(ctx: std.ffi.MutPtr<u8>) -> u64 = "veins_onnx_channels";
-    fn height(ctx: std.ffi.MutPtr<u8>) -> u64 = "veins_onnx_height";
-    fn width(ctx: std.ffi.MutPtr<u8>) -> u64 = "veins_onnx_width";
-    fn out_len(ctx: std.ffi.MutPtr<u8>) -> u64 = "veins_onnx_out_len";
-    fn run(ctx: std.ffi.MutPtr<u8>, input: [f32], mut output: [f32]) -> i64 = "veins_onnx_run";
-    fn close(ctx: std.ffi.MutPtr<u8>) = "veins_onnx_close";
+    fn open(path: [u8], threads: u32) -> Option<std.ffi.MutPtr<u8>> = "bloodstream_onnx_open";
+    fn channels(ctx: std.ffi.MutPtr<u8>) -> u64 = "bloodstream_onnx_channels";
+    fn height(ctx: std.ffi.MutPtr<u8>) -> u64 = "bloodstream_onnx_height";
+    fn width(ctx: std.ffi.MutPtr<u8>) -> u64 = "bloodstream_onnx_width";
+    fn out_len(ctx: std.ffi.MutPtr<u8>) -> u64 = "bloodstream_onnx_out_len";
+    fn run(ctx: std.ffi.MutPtr<u8>, input: [f32], mut output: [f32]) -> i64 = "bloodstream_onnx_run";
+    fn close(ctx: std.ffi.MutPtr<u8>) = "bloodstream_onnx_close";
 }
 
 /// Summary statistics produced by an ONNX inference stage.

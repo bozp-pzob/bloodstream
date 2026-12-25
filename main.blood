@@ -1,4 +1,4 @@
-namespace veins
+namespace bloodstream
 
 // The producer owns the demuxer and codec; the consumer owns the converter and
 // FramePool<Gray8>. Linear Slot<Decoded> tokens move exclusively through a
@@ -9,28 +9,92 @@ namespace veins
 // channels, `--av-sync` aligns video PTS to the interleaved audio clock via
 // `SyncClock`, and scheduling adds `StageMetrics`, `ControlBus`, and `--config`.
 shareable extern service Decoder {
-    fn open(url: [u8], cuda: u32) -> Option<std.ffi.MutPtr<u8>> = "veins_open";
-    fn width(ctx: std.ffi.MutPtr<u8>) -> u64 = "veins_width";
-    fn height(ctx: std.ffi.MutPtr<u8>) -> u64 = "veins_height";
-    fn next(ctx: std.ffi.MutPtr<u8>, slot: u32) -> i32 = "veins_next";
-    fn pts(ctx: std.ffi.MutPtr<u8>, slot: u32) -> i64 = "veins_pts";
-    fn audio_pts(ctx: std.ffi.MutPtr<u8>) -> i64 = "veins_audio_pts";
-    @c_symbol("veins_invert")
+    fn open(url: [u8], cuda: u32) -> Option<std.ffi.MutPtr<u8>> = "bloodstream_open";
+    fn width(ctx: std.ffi.MutPtr<u8>) -> u64 = "bloodstream_width";
+    fn height(ctx: std.ffi.MutPtr<u8>) -> u64 = "bloodstream_height";
+    fn next(ctx: std.ffi.MutPtr<u8>, slot: u32) -> i32 = "bloodstream_next";
+    fn pts(ctx: std.ffi.MutPtr<u8>, slot: u32) -> i64 = "bloodstream_pts";
+    fn audio_pts(ctx: std.ffi.MutPtr<u8>) -> i64 = "bloodstream_audio_pts";
+    @c_symbol("bloodstream_invert")
     fn invert_kernel() -> std.ffi.CFn<fn([u8], u64, u64, u64, u64, mut [u8]) -> ()>
-    @c_symbol("veins_brighten")
+    @c_symbol("bloodstream_brighten")
     fn brighten_kernel() -> std.ffi.CFn<fn([u8], u64, u64, u64, u64, mut [u8]) -> ()>
-    @c_symbol("veins_darken")
+    @c_symbol("bloodstream_darken")
     fn darken_kernel() -> std.ffi.CFn<fn([u8], u64, u64, u64, u64, mut [u8]) -> ()>
-    @c_symbol("veins_threshold")
+    @c_symbol("bloodstream_threshold")
     fn threshold_kernel() -> std.ffi.CFn<fn([u8], u64, u64, u64, u64, mut [u8]) -> ()>
     fn render(ctx: std.ffi.MutPtr<u8>, slot: u32,
         filter: std.ffi.CFn<fn([u8], u64, u64, u64, u64, mut [u8]) -> ()>,
-        param: u64, mut dst: [u8]) -> i32 = "veins_render";
-    fn render_rgb24(ctx: std.ffi.MutPtr<u8>, slot: u32, mut dst: [u8]) -> i32 = "veins_render_rgb24";
-    fn device_filter(ctx: std.ffi.MutPtr<u8>, slot: u32) -> i32 = "veins_device_filter";
-    fn snapshot(ctx: std.ffi.MutPtr<u8>, mut dst: [u8]) -> i32 = "veins_snapshot";
-    fn cancel(ctx: std.ffi.MutPtr<u8>) = "veins_cancel";
-    fn close(ctx: std.ffi.MutPtr<u8>) = "veins_close";
+        param: u64, mut dst: [u8]) -> i32 = "bloodstream_render";
+    fn render_rgb24(ctx: std.ffi.MutPtr<u8>, slot: u32, mut dst: [u8]) -> i32 = "bloodstream_render_rgb24";
+    fn device_filter(ctx: std.ffi.MutPtr<u8>, slot: u32) -> i32 = "bloodstream_device_filter";
+    fn snapshot(ctx: std.ffi.MutPtr<u8>, mut dst: [u8]) -> i32 = "bloodstream_snapshot";
+    fn cancel(ctx: std.ffi.MutPtr<u8>) = "bloodstream_cancel";
+    fn close(ctx: std.ffi.MutPtr<u8>) = "bloodstream_close";
+    fn check_cpu() -> i32 = "bloodstream_check_cpu";
+    fn install_signals() = "bloodstream_install_signals";
+}
+
+priv fn is_yolo_aot_path(path: str) -> bool {
+    path.ends_with(".bsy") || path.ends_with(".veinsy")
+}
+
+priv fn is_graph_aot_path(path: str) -> bool {
+    path.ends_with(".bsm") || path.ends_with(".veinsm")
+}
+
+priv fn is_cnn_aot_path(path: str) -> bool {
+    path.ends_with(".bsw") || path.ends_with(".veinsw")
+}
+
+priv fn print_version() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("bloodstream 0.1.0 (Linux x86-64 AVX2/FMA Pure-Blood)\n")?
+}
+
+priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = "bloodstream 0.1.0 - Pure-Blood CPU Video Streaming & AI Inference Pipeline\n\n"
+    text.push("USAGE:\n")
+    text.push("  bloodstream [OPTIONS] INPUT [COUNT [OUTPUT.mp4|.pgm|.ppm]]\n")
+    text.push("  bloodstream [OPTIONS] --multi-in URL1,URL2,... [COUNT [OUTPUT.mp4|.pgm|.ppm]]\n")
+    text.push("  bloodstream --config PIPELINE.json\n\n")
+    text.push("GENERAL:\n")
+    text.push("  -h, --help                 Show this help message and exit\n")
+    text.push("  -V, --version              Show version and target ISA info and exit\n")
+    text.push("  --config FILE.json         Load full pipeline definition from JSON\n")
+    text.push("  --color                    Run native end-to-end Rgb24 color pipeline\n")
+    text.push("  --decode-only              Decode frames without filters, sinks, or AI\n")
+    text.push("  --cuda [--host-filter]     Enable NVIDIA hardware decode (optional host filter)\n")
+    text.push("  --latest                   Drop stale frames when consumer is busy\n")
+    text.push("  --av-sync                  Sync video PTS against interleaved audio clock\n")
+    text.push("  --reconnect N              Fault-isolated RTSP reconnect retries (1-100)\n")
+    text.push("  --metrics                  Print per-stage avg/p50/p99/max latency stats\n\n")
+    text.push("FILTERS & SINKS:\n")
+    text.push("  --filter SPEC              SIMD chain: invert, brighten[:N], darken[:N], threshold[:N]\n")
+    text.push("  --reconfig FRAME=SPEC      Live filter hot-swap at decoded frame FRAME\n")
+    text.push("  --tee SPEC=OUTPUT          Concurrent fan-out branch (.pgm/.ppm)\n")
+    text.push("  --sink SPEC                fake | preview[:WxH] | rtsp://URL | file:PATH (.mp4/.pgm/.ppm)\n")
+    text.push("  --fakesink / --preview     Shortcuts for --sink fake / --sink preview\n")
+    text.push("  --rtsp-sink URL            Shortcut for --sink rtsp://URL\n\n")
+    text.push("AI INFERENCE, TRACKING & ANALYTICS:\n")
+    text.push("  --aot MODEL                Pure-Blood AOT model (.bsy/.bsm/.bsw or legacy .veins*)\n")
+    text.push("  --sgie MODEL.bsm           Secondary ROI classifier cascade (PGIE -> SGIE)\n")
+    text.push("  --onnx MODEL.onnx          Optional ONNX Runtime inference backend (dlopen)\n")
+    text.push("  --aot-size N               YOLO input resolution (64-2048, multiple of 32, default 640)\n")
+    text.push("  --onnx-threads N           Intra-op CPU threads per worker (1-64)\n")
+    text.push("  --onnx-workers N           Concurrent inference workers (1-16)\n")
+    text.push("  --infer-interval N         Run detector every Nth frame; Kalman track in between (1-64)\n")
+    text.push("  --motion-threshold N       Skip static frames via AVX2 diff (1-1000 permille)\n")
+    text.push("  --infer-log PATH           Write PTS-sorted JSONL detections/tracks/analytics\n")
+    text.push("  --track                    Enable zero-alloc ByteTrack + Kalman multi-object tracking\n")
+    text.push("  --osd                      Render zero-alloc SIMD boxes, labels, trails, and HUD\n")
+    text.push("  --zone NAME=COORDS[:CLS]   Spatial occupancy/dwell zone (x1,y1,x2,y2 or x1,y1;...)\n")
+    text.push("  --line NAME=COORDS[:CLS]   Directional tripwire IN/OUT counter (x1,y1,x2,y2)\n\n")
+    text.push("MULTI-CAMERA DEEPSTREAM MODE:\n")
+    text.push("  --multi-in URL1,URL2,...   Concurrent cameras (or repeat --in URL)\n")
+    text.push("  --batch-size B             StreamMux micro-batch size (1-8, default 4)\n")
+    text.push("  --batch-timeout-us US      Max batch assembly wait in microseconds (default 20000)\n")
+    text.push("  --tile WxH                 Compose N-camera mosaic grid with per-cell OSD & HUD\n")
+    std.sys.Stdio.write_out(text)?
 }
 
 priv struct Options {
@@ -580,14 +644,14 @@ priv fn run_infer_det_backend(
     post_ready: std.sync.Channel<DetResult>,
 ) needs { OnnxInfer, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
     if aot {
-        if model.ends_with(".veinsy") {
+        if is_yolo_aot_path(model) {
             run_aot_yolo_det_pool(model, aot_size, workers, threads, det_ready, post_ready)?
-        } else if model.ends_with(".veinsm") {
+        } else if is_graph_aot_path(model) {
             run_aot_graph_det_pool(model, workers, threads, det_ready, post_ready)?
         } else {
             std.sync.Channel.close(det_ready)
             std.sync.Channel.close(post_ready)
-            std.sys.Stdio.eprintln("--track/--osd requires a detection model (.veinsy, .veinsm, or YOLOv8 .onnx)")
+            std.sys.Stdio.eprintln("--track/--osd requires a detection model (.bsy, .bsm, or YOLOv8 .onnx)")
             fail StreamError {}
         }
     } else {
@@ -830,9 +894,9 @@ priv fn run_infer_backend(
     free: std.sync.Channel<Video<Gray8>>,
 ) -> (InferStats, StageMetrics) needs { OnnxInfer, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
     if aot {
-        if model.ends_with(".veinsm") {
+        if is_graph_aot_path(model) {
             run_aot_graph_pool(model, sgie_model, infer_log, workers, threads, metrics_enabled, ready, free)?
-        } else if model.ends_with(".veinsy") {
+        } else if is_yolo_aot_path(model) {
             if !sgie_model.is_empty() {
                 run_aot_yolo_sgie_pool(model, sgie_model, infer_log, aot_size, workers, threads, metrics_enabled, ready, free)?
             } else {
@@ -1460,11 +1524,11 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio
                 fail StreamError {}
             }
             opts.onnx_enabled = true
-            opts.onnx_aot = model.ends_with(".veinsw") || model.ends_with(".veinsy") || model.ends_with(".veinsm")
+            opts.onnx_aot = is_cnn_aot_path(model) || is_yolo_aot_path(model) || is_graph_aot_path(model)
             opts.onnx_model = model
         } else if flag == "--aot" {
             if args.len() == 0 {
-                std.sys.Stdio.eprintln("--aot requires a .veinsw, .veinsy, or .veinsm model path")
+                std.sys.Stdio.eprintln("--aot requires a .bsw, .bsy, or .bsm model path")
                 fail StreamError {}
             }
             let model = args[0].clone()
@@ -1478,7 +1542,7 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio
             opts.onnx_model = model
         } else if flag == "--sgie" {
             if args.len() == 0 {
-                std.sys.Stdio.eprintln("--sgie requires a .veinsm classifier model path")
+                std.sys.Stdio.eprintln("--sgie requires a .bsm classifier model path")
                 fail StreamError {}
             }
             let model = args[0].clone()
@@ -1703,7 +1767,7 @@ priv fn run_multi_stream(mut opts: Options, args: [str])
     needs { Decoder, RtspOut, Mp4Out, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
     fails { StreamError, std.sys.IoError } {
     if args.len() > 2 {
-        std.sys.Stdio.eprintln("usage: veins [--color] --multi-in URL1,URL2,... [--batch-size B] [--batch-timeout-us US] [--tile WxH] [--aot MODEL.veinsy|.veinsm] [--sgie MODEL.veinsm] [--aot-size N] [--infer-interval N] [--track] [--osd] [--onnx-workers W] [--onnx-threads T] [--sink SPEC] [COUNT [OUTPUT.mp4|.pgm|.ppm]]")
+        std.sys.Stdio.eprintln("usage: bloodstream [--color] --multi-in URL1,URL2,... [--batch-size B] [--batch-timeout-us US] [--tile WxH] [--aot MODEL.bsy|.bsm] [--sgie MODEL.bsm] [--aot-size N] [--infer-interval N] [--track] [--osd] [--zone SPEC] [--line SPEC] [--reconnect N] [--sink SPEC] [COUNT [OUTPUT.mp4|.pgm|.ppm]]")
         fail StreamError {}
     }
     if args.len() >= 1 {
@@ -1835,13 +1899,30 @@ priv fn run_multi_stream(mut opts: Options, args: [str])
 
 priv fn run(move args: Vec<str>) needs { Decoder, RtspOut, Mp4Out, OnnxInfer, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
     fails { StreamError, std.sys.IoError } {
+    for i in 0u64..args.len() {
+        let a = args[i]
+        if a == "--" { break }
+        if a == "-h" || a == "--help" {
+            print_help()?
+            return
+        }
+        if a == "-V" || a == "--version" {
+            print_version()?
+            return
+        }
+    }
+    if Decoder.check_cpu() == 0 {
+        std.sys.Stdio.eprintln("bloodstream requires an x86-64 CPU with AVX2, FMA, and F16C (x86-64-v3, Intel Haswell 2013+ / AMD Excavator+)")
+        fail StreamError {}
+    }
+    Decoder.install_signals()
     let opts = options(mut args)?
     if opts.multi_inputs.len() > 0 {
         run_multi_stream(mut opts, args.view_of())?
         return
     }
     if args.len() > 3 {
-        std.sys.Stdio.eprintln("usage: veins [--config FILE.json] [--cuda [--host-filter]] [--filter SPEC] [--reconfig N=SPEC] [--tee SPEC=OUT] [--sink fake|preview[:WxH]|rtsp://URL|file:PATH] [--av-sync] [--metrics] [--latest] [--reconnect N] [--decode-only] [INPUT [COUNT [LAST_FRAME.pgm|.ppm]]]")
+        std.sys.Stdio.eprintln("usage: bloodstream [OPTIONS] INPUT [COUNT [OUTPUT.mp4|.pgm|.ppm]] (run --help for all options)")
         fail StreamError {}
     }
     if args.len() >= 1 {
@@ -1922,7 +2003,7 @@ priv fn run(move args: Vec<str>) needs { Decoder, RtspOut, Mp4Out, OnnxInfer, st
         fail StreamError {}
     }
     if !opts.has_input || (opts.decode_only && opts.has_output) || opts.count == 0 {
-        std.sys.Stdio.eprintln("usage: veins [--config FILE.json] [--cuda [--host-filter]] [--filter SPEC] [--reconfig N=SPEC] [--tee SPEC=OUT] [--sink fake|preview[:WxH]|rtsp://URL|file:PATH] [--av-sync] [--metrics] [--latest] [--reconnect N] [--decode-only] [INPUT [COUNT [LAST_FRAME.pgm|.ppm]]]")
+        std.sys.Stdio.eprintln("usage: bloodstream [OPTIONS] INPUT [COUNT [OUTPUT.mp4|.pgm|.ppm]] (run --help for all options)")
         fail StreamError {}
     }
     if opts.retries > 0 && !opts.input.starts_with("rtsp://") && !opts.input.starts_with("rtsps://") {
@@ -2573,14 +2654,14 @@ priv fn run_color_infer_backend(
     ready: std.sync.Channel<Video<Rgb24>>,
     free: std.sync.Channel<Video<Rgb24>>,
 ) -> (InferStats, StageMetrics) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
-    if model.ends_with(".veinsm") {
+    if is_graph_aot_path(model) {
         return run_aot_graph_rgb_pool(model, infer_log, workers, threads, metrics_enabled, ready, free)?
     }
-    if model.ends_with(".veinsy") {
+    if is_yolo_aot_path(model) {
         return run_aot_yolo_rgb_pool(model, infer_log, aot_size, workers, threads, metrics_enabled, ready, free)?
     }
     FrameEdge.close_all(ready, free)
-    std.sys.Stdio.eprintln("--color inference requires an --aot .veinsy or .veinsm model")
+    std.sys.Stdio.eprintln("--color inference requires an --aot .bsy or .bsm model")
     fail StreamError {}
 }
 
@@ -2614,12 +2695,12 @@ priv fn run_color_pipeline(move opts: Options)
         fail StreamError {}
     }
     if opts.onnx_enabled && !opts.onnx_aot {
-        std.sys.Stdio.eprintln("--color inference requires --aot (.veinsy or .veinsm)")
+        std.sys.Stdio.eprintln("--color inference requires --aot (.bsy or .bsm)")
         fail StreamError {}
     }
     let has_analytics = opts.zones.len() > 0 || opts.lines.len() > 0
-    if opts.onnx_enabled && (opts.track || opts.osd || has_analytics) && !opts.onnx_model.ends_with(".veinsy") {
-        std.sys.Stdio.eprintln("--color --track/--osd/--zone/--line requires a .veinsy YOLO model")
+    if opts.onnx_enabled && (opts.track || opts.osd || has_analytics) && !is_yolo_aot_path(opts.onnx_model) {
+        std.sys.Stdio.eprintln("--color --track/--osd/--zone/--line requires a .bsy YOLO model")
         fail StreamError {}
     }
 

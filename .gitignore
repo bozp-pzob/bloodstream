@@ -1,3 +1,15 @@
 .deps/
 .blood/
+/bloodstream
 /veins
+__pycache__/
+*.pyc
+*.bsy
+*.bsm
+*.bsw
+*.veinsy
+*.veinsm
+*.veinsw
+*.mp4
+*.pgm
+*.ppm

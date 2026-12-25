@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline AOT weight compiler for stock YOLOv8n ONNX -> Veins pure-Blood binary (.veinsy).
+"""Offline AOT weight compiler for stock YOLOv8n ONNX -> Bloodstream pure-Blood binary (.bsy).
 
 Compiles all 63 Conv layers of a stock yolov8n.onnx checkpoint (unmodified weights,
 zero retraining) into a single resolution-independent file that runs in pure Blood
@@ -472,9 +472,9 @@ def pack_vpmadd_wino4_i16(w: list[float], oc: int, ic: int, qmax: int = 1023) ->
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Compile stock YOLOv8n ONNX into pure-Blood .veinsy")
+    ap = argparse.ArgumentParser(description="Compile stock YOLOv8n ONNX into pure-Blood .bsy")
     ap.add_argument("src", nargs="?", default=".deps/models/yolov8n.onnx")
-    ap.add_argument("dst", nargs="?", default=".deps/models/yolov8n.veinsy")
+    ap.add_argument("dst", nargs="?", default=".deps/models/yolov8n.bsy")
     ap.add_argument(
         "--dtype",
         choices=["fp32", "w8", "f16", "turbo", "vpmadd", "turbo-rgb", "vpmadd-rgb"],

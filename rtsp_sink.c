@@ -108,7 +108,7 @@ static void assign_frame_pts(RtspSink *s, int64_t pts_us) {
     s->next_pts = pts + step;
 }
 
-RtspSink *veins_rtsp_open(const uint8_t *url_bytes, size_t len, uint64_t width, uint64_t height, uint32_t fps) {
+RtspSink *bloodstream_rtsp_open(const uint8_t *url_bytes, size_t len, uint64_t width, uint64_t height, uint32_t fps) {
     if (!len || memchr(url_bytes, 0, len) || width == 0 || height == 0 ||
         width > 8192 || height > 8192) {
         rtsp_report("arguments", AVERROR(EINVAL));
@@ -148,7 +148,7 @@ RtspSink *veins_rtsp_open(const uint8_t *url_bytes, size_t len, uint64_t width, 
     }
 
     stage = "new stream";
-    s->stream = avformat_new_stream(s->oc, enc);
+    s->stream = avformat_new_stream(s->oc, NULL);
     if (!s->stream) {
         rc = AVERROR(ENOMEM);
         goto fail;
@@ -216,7 +216,7 @@ fail:
     return NULL;
 }
 
-int32_t veins_rtsp_push(RtspSink *s, const uint8_t *data, size_t len, uint64_t width, uint64_t height, uint64_t stride, int64_t pts_us) {
+int32_t bloodstream_rtsp_push(RtspSink *s, const uint8_t *data, size_t len, uint64_t width, uint64_t height, uint64_t stride, int64_t pts_us) {
     if (!s || (int)width != s->width || (int)height != s->height || stride < width)
         return rtsp_report("invalid frame", AVERROR(EINVAL));
     size_t needed = (size_t)(height - 1) * stride + width;
@@ -252,7 +252,7 @@ int32_t veins_rtsp_push(RtspSink *s, const uint8_t *data, size_t len, uint64_t w
     return drain_packets(s);
 }
 
-int32_t veins_rtsp_sink_push_rgb24(RtspSink *s, const uint8_t *rgb, size_t len, int64_t pts_us) {
+int32_t bloodstream_rtsp_sink_push_rgb24(RtspSink *s, const uint8_t *rgb, size_t len, int64_t pts_us) {
     if (!s || !rgb) return rtsp_report("invalid rgb24 frame", AVERROR(EINVAL));
     size_t row_bytes = (size_t)s->width * 3;
     size_t needed = row_bytes * (size_t)s->height;
@@ -280,7 +280,7 @@ int32_t veins_rtsp_sink_push_rgb24(RtspSink *s, const uint8_t *rgb, size_t len, 
     return drain_packets(s);
 }
 
-int32_t veins_rtsp_close(RtspSink *s) {
+int32_t bloodstream_rtsp_close(RtspSink *s) {
     if (!s) return 0;
     s->deadline = av_gettime_relative() + 10000000;
     int rc = 0;
@@ -294,7 +294,7 @@ int32_t veins_rtsp_close(RtspSink *s) {
     return rc;
 }
 
-Mp4Sink *veins_mp4_open(const uint8_t *path_bytes, size_t len, uint64_t width, uint64_t height, uint32_t fps) {
+Mp4Sink *bloodstream_mp4_open(const uint8_t *path_bytes, size_t len, uint64_t width, uint64_t height, uint32_t fps) {
     if (!path_bytes || !len || memchr(path_bytes, 0, len) || width == 0 || height == 0 ||
         width > 8192 || height > 8192) {
         mp4_report("arguments", AVERROR(EINVAL));
@@ -331,7 +331,7 @@ Mp4Sink *veins_mp4_open(const uint8_t *path_bytes, size_t len, uint64_t width, u
     }
 
     stage = "new stream";
-    s->stream = avformat_new_stream(s->oc, enc);
+    s->stream = avformat_new_stream(s->oc, NULL);
     if (!s->stream) {
         rc = AVERROR(ENOMEM);
         goto fail;
@@ -409,7 +409,7 @@ fail:
     return NULL;
 }
 
-int32_t veins_mp4_push_gray8(Mp4Sink *s, const uint8_t *gray, size_t len, int64_t pts_us) {
+int32_t bloodstream_mp4_push_gray8(Mp4Sink *s, const uint8_t *gray, size_t len, int64_t pts_us) {
     if (!s || !gray) return mp4_report("invalid gray8 frame", AVERROR(EINVAL));
     size_t needed = (size_t)s->width * (size_t)s->height;
     if (len < needed) return mp4_report("short gray8 frame", AVERROR(EINVAL));
@@ -442,7 +442,7 @@ int32_t veins_mp4_push_gray8(Mp4Sink *s, const uint8_t *gray, size_t len, int64_
     return drain_packets(s);
 }
 
-int32_t veins_mp4_push_rgb24(Mp4Sink *s, const uint8_t *rgb, size_t len, int64_t pts_us) {
+int32_t bloodstream_mp4_push_rgb24(Mp4Sink *s, const uint8_t *rgb, size_t len, int64_t pts_us) {
     if (!s || !rgb) return mp4_report("invalid rgb24 frame", AVERROR(EINVAL));
     size_t row_bytes = (size_t)s->width * 3;
     size_t needed = row_bytes * (size_t)s->height;
@@ -470,7 +470,7 @@ int32_t veins_mp4_push_rgb24(Mp4Sink *s, const uint8_t *rgb, size_t len, int64_t
     return drain_packets(s);
 }
 
-int32_t veins_mp4_close(Mp4Sink *s) {
+int32_t bloodstream_mp4_close(Mp4Sink *s) {
     if (!s) return 0;
     int rc = 0;
     if (s->header_written) {

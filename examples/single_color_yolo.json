@@ -1,0 +1,19 @@
+{
+  "input": "sample.mp4",
+  "count": 300,
+  "color": true,
+  "aot": "models/yolov8n_vpmadd_rgb.bsy",
+  "aot_size": 640,
+  "onnx_threads": 4,
+  "infer_interval": 3,
+  "track": true,
+  "osd": true,
+  "zones": [
+    "lot=360,160,740,420"
+  ],
+  "lines": [
+    "gate=480,100,480,420"
+  ],
+  "sink": "file:annotated_color.mp4",
+  "metrics": true
+}

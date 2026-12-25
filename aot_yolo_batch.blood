@@ -1,4 +1,4 @@
-namespace veins
+namespace bloodstream
 
 // Pure-Blood True `B`-Frame Cross-Stream Batched YOLOv8n Engine
 // for both `VNY80004` (FP32 `4x24`) and `VNY80005` (`vpmaddwd` `2x16_d2`).

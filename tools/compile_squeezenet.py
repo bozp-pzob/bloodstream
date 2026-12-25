@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline AOT weight compiler for SqueezeNet 1.1 ONNX -> Veins Winograd+AVX2 binary (.veinsw).
+"""Offline AOT weight compiler for SqueezeNet 1.1 ONNX -> Bloodstream Winograd+AVX2 binary (.bsw).
 
 Format VNSQ0002 applies two algebraically exact compile-time transformations:
   1. Conv0 Gray8 Stem Collapse: folds ImageNet RGB mean/std normalization into a
@@ -197,7 +197,7 @@ def pack_conv3x3_winograd(w: list[float], oc: int, ic: int) -> list[float]:
 
 def main() -> None:
     src = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".deps/models/squeezenet1.1-7.onnx")
-    dst = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(".deps/models/squeezenet1.1.veinsw")
+    dst = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(".deps/models/squeezenet1.1.bsw")
     tensors = load_onnx_initializers(src)
 
     all_floats: list[float] = []

@@ -1,4 +1,4 @@
-namespace veins
+namespace bloodstream
 
 /// Pairs a source pixel format `Src` with a destination pixel format `Dst` so
 /// each format conversion resolves to a distinct compile-time `Converts` impl.

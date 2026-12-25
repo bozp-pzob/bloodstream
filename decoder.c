@@ -1,4 +1,5 @@
 #include "cuda_filter.h"
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -7,6 +8,34 @@
 #include <libavutil/time.h>
 #include <libavutil/hwcontext.h>
 #include <libswscale/swscale.h>
+
+static atomic_bool g_sig_interrupted = 0;
+
+static void handle_stop_signal(int sig) {
+    (void)sig;
+    atomic_store_explicit(&g_sig_interrupted, 1, memory_order_relaxed);
+}
+
+void bloodstream_install_signals(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = handle_stop_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+}
+
+int32_t bloodstream_check_cpu(void) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    __builtin_cpu_init();
+    if (!__builtin_cpu_supports("avx2") ||
+        !__builtin_cpu_supports("fma") ||
+        !__builtin_cpu_supports("f16c")) {
+        return 0;
+    }
+#endif
+    return 1;
+}
 
 typedef struct {
     AVFormatContext *input;
@@ -29,7 +58,9 @@ typedef struct {
 
 static int interrupted(void *opaque) {
     Decoder *d = opaque;
-    return atomic_load(&d->cancelled) || av_gettime_relative() >= d->deadline;
+    return atomic_load(&d->cancelled) ||
+           atomic_load_explicit(&g_sig_interrupted, memory_order_relaxed) ||
+           av_gettime_relative() >= d->deadline;
 }
 
 static int report(const char *stage, int error) {
@@ -39,7 +70,7 @@ static int report(const char *stage, int error) {
     return -1;
 }
 
-void veins_close(Decoder *d) {
+void bloodstream_close(Decoder *d) {
     cuda_filter_free(d->filter);
     sws_freeContext(d->scale);
     sws_freeContext(d->rgb_scale);
@@ -77,7 +108,7 @@ static int enable_cuda(AVCodecContext *ctx, const AVCodec *codec) {
     }
 }
 
-Decoder *veins_open(const uint8_t *source, size_t len, uint32_t cuda) {
+Decoder *bloodstream_open(const uint8_t *source, size_t len, uint32_t cuda) {
     if (!len || memchr(source, 0, len)) {
         report("input", AVERROR(EINVAL));
         return NULL;
@@ -168,23 +199,23 @@ Decoder *veins_open(const uint8_t *source, size_t len, uint32_t cuda) {
     return d;
 fail:
     report(stage, rc);
-    veins_close(d);
+    bloodstream_close(d);
     return NULL;
 }
 
-uint64_t veins_width(Decoder *d) { return d->width; }
-uint64_t veins_height(Decoder *d) { return d->height; }
+uint64_t bloodstream_width(Decoder *d) { return d->width; }
+uint64_t bloodstream_height(Decoder *d) { return d->height; }
 
-void veins_cancel(Decoder *d) { atomic_store(&d->cancelled, 1); }
+void bloodstream_cancel(Decoder *d) { atomic_store(&d->cancelled, 1); }
 
-int64_t veins_pts(Decoder *d, uint32_t slot) {
+int64_t bloodstream_pts(Decoder *d, uint32_t slot) {
     if (slot >= 3) return AV_NOPTS_VALUE;
     int64_t pts = d->frames[slot]->best_effort_timestamp;
     if (pts == AV_NOPTS_VALUE) return pts;
     return av_rescale_q(pts, d->time_base, AV_TIME_BASE_Q);
 }
 
-int64_t veins_audio_pts(Decoder *d) {
+int64_t bloodstream_audio_pts(Decoder *d) {
     return atomic_load_explicit(&d->audio_pts_us, memory_order_acquire);
 }
 
@@ -217,19 +248,19 @@ static AVFrame *gray_plane(Decoder *d, AVFrame *f) {
     return rows == f->height ? d->gray : NULL;
 }
 
-int32_t veins_device_filter(Decoder *d, uint32_t slot) {
+int32_t bloodstream_device_filter(Decoder *d, uint32_t slot) {
     if (slot >= 3) return -1;
     return cuda_filter_run(&d->filter, d->frames[slot]);
 }
 
-int32_t veins_snapshot(Decoder *d, uint8_t *dst, size_t size) {
+int32_t bloodstream_snapshot(Decoder *d, uint8_t *dst, size_t size) {
     return cuda_filter_snapshot(d->filter, dst, size);
 }
 
 typedef void (*Filter)(const uint8_t *, size_t, uint64_t, uint64_t, uint64_t, uint64_t, uint8_t *, size_t);
 
 // The callback borrows the plane only while this slot belongs to the consumer.
-int32_t veins_render(Decoder *d, uint32_t slot, Filter filter, uint64_t param, uint8_t *dst, size_t length) {
+int32_t bloodstream_render(Decoder *d, uint32_t slot, Filter filter, uint64_t param, uint8_t *dst, size_t length) {
     if (slot >= 3 || length != (size_t)d->width * d->height)
         return report("invalid render target", AVERROR(EINVAL));
     AVFrame *source = d->frames[slot];
@@ -260,7 +291,7 @@ int32_t veins_render(Decoder *d, uint32_t slot, Filter filter, uint64_t param, u
 
 // Convert decoded AVFrame directly to packed RGB24 into the Blood-owned buffer
 // via a cached SwsContext (zero per-frame mallocs).
-int32_t veins_render_rgb24(Decoder *d, uint32_t slot, uint8_t *dst, size_t length) {
+int32_t bloodstream_render_rgb24(Decoder *d, uint32_t slot, uint8_t *dst, size_t length) {
     size_t row_bytes = (size_t)d->width * 3;
     if (slot >= 3 || length != row_bytes * (size_t)d->height)
         return report("invalid rgb24 render target", AVERROR(EINVAL));
@@ -317,7 +348,7 @@ int32_t veins_render_rgb24(Decoder *d, uint32_t slot, uint8_t *dst, size_t lengt
 
 // Only the producer uses the demuxer, packet and codec. Slot ownership is
 // transferred via Blood channels. A slot is reused only after processing.
-int32_t veins_next(Decoder *d, uint32_t slot) {
+int32_t bloodstream_next(Decoder *d, uint32_t slot) {
     if (slot >= 3) return report("invalid slot", AVERROR(EINVAL));
     AVFrame *frame = d->frames[slot];
     d->deadline = av_gettime_relative() + 10000000;
@@ -337,6 +368,7 @@ int32_t veins_next(Decoder *d, uint32_t slot) {
         // so reordered frames are returned by subsequent receive calls.
         for (;;) {
             if (atomic_load(&d->cancelled)) return -1;
+            if (atomic_load_explicit(&g_sig_interrupted, memory_order_relaxed)) return 0;
             if (interrupted(d)) {
                 report("read timeout", AVERROR(ETIMEDOUT));
                 return -2;
@@ -348,6 +380,7 @@ int32_t veins_next(Decoder *d, uint32_t slot) {
             }
             if (rc < 0) {
                 if (atomic_load(&d->cancelled)) return -1;
+                if (atomic_load_explicit(&g_sig_interrupted, memory_order_relaxed)) return 0;
                 report("read packet", rc);
                 return -2;
             }

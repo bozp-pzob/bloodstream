@@ -1,355 +1,169 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<p align="center">
+  <img src="assets/icon.svg" width="72" height="72" alt="Bloodstream">
+</p>
 
-# veins
+<h1 align="center">Bloodstream</h1>
 
-Veins reads RTSP over TCP or a local video, inverts grayscale pixels with
-Blood SIMD, and optionally saves the last processed frame as a binary PGM.
-Two Blood tasks overlap decoding and filtering with a bounded pool of frame slots.
+<p align="center">
+  <strong>DeepStream-class multi-camera video streaming, AI inference, tracking, and spatial analytics on CPU — written in Pure <a href="https://github.com/anomalyco/blood">Blood</a>.</strong>
+</p>
 
-## Build and run
+<p align="center">
+  Zero GC &bull; Zero <code>libonnxruntime</code> for AOT &bull; Zero C inference wrappers &bull; AVX2 <code>vpmaddwd</code> / FMA &bull; Native H.264 MP4 &amp; RTSP
+</p>
 
-Tested on Linux x86-64 with Blood 0.0.19, Clang 18 and FFmpeg 4.4.2.
-Install [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
-and Clang 18 on PATH. On Debian or Ubuntu the remaining packages are
-`make ffmpeg libavcodec-dev libavformat-dev libavutil-dev libswscale-dev`.
-Tests use Python 3 and an FFmpeg build with libx264.
+---
 
-```sh
-make build
-./veins sample.mp4 30 last.pgm
-./veins --filter brighten:40,invert sample.mp4 30 chain.ppm
-./veins --filter brighten:40 --tee invert=branch.ppm sample.mp4 30 primary.pgm
-./veins --filter invert --reconfig 15=threshold:128 --metrics sample.mp4 30 switched.pgm
-./veins --fakesink sample.mp4 300
-./veins --preview sample.mp4 60
-./veins --filter invert --sink rtsp://127.0.0.1:8554/out rtsp://127.0.0.1:8554/in 300
-./veins --onnx .deps/models/mobilenetv2-12-int8.onnx --onnx-workers 4 --onnx-threads 1 --fakesink --metrics sample.mp4 120
-./veins --aot .deps/models/squeezenet1.1.veinsw --onnx-workers 4 --motion-threshold 5 --fakesink --metrics sample.mp4 120
-./veins --color --aot .deps/models/yolov8n_vpmadd_rgb.veinsy --aot-size 640 --infer-interval 3 --track --osd --zone lot=360,160,740,420 --line gate=480,100,480,420 --sink file:out.mp4 sample.mp4 200
-./veins --color --multi-in cam1.mp4,cam2.mp4,cam3.mp4,cam4.mp4 --batch-size 4 --infer-interval 3 --track --osd --zone lot=360,160,740,420 --line gate=480,100,480,420 --tile 1280x720 --aot .deps/models/yolov8n_vpmadd_rgb.veinsy --aot-size 640 --sink file:quad_color.mp4 120
-./veins --aot .deps/models/yolov8n_640_int8_vpmadd.veinsm --sgie .deps/models/mobilenetv2_qdq_vpmadd.veinsm --onnx-threads 4 --fakesink sample.mp4 60
-./veins --config pipeline.json
-./veins rtsp://127.0.0.1:8554/stream 150 preview.pgm
-./veins --decode-only rtsp://127.0.0.1:8554/stream 150
-./veins --latest --reconnect 6 rtsp://127.0.0.1:8554/stream 900 live.pgm
-./veins --cuda sample.mp4 90 gpu.pgm
+Bloodstream is a general-purpose, real-time video processing and AI inference pipeline designed to deliver NVIDIA DeepStream-class workflows on commodity x86-64 CPUs:
+
+- **100% Pure-Blood AOT Inference Engines** — Offline-compile stock ONNX models (YOLOv8, MobileNetV2, SqueezeNet, QDQ/INT8 quantized networks, Vision Transformer / attention blocks) into standalone `.bsy` / `.bsm` binaries and execute them in Pure Blood AVX2 FMA + 256-bit `vpmaddwd` with **no ONNX Runtime, no PyTorch, and no C inference code**.
+- **Full-Color Multi-Camera DeepStream Orchestration** — Concurrent RTSP/file decoding, lockstep `StreamMux` micro-batching with per-camera fault-isolated reconnect, true `B`-frame batched inference, optional `PGIE → SGIE` ROI classification cascades, per-stream ByteTrack + Kalman tracking (`--infer-interval N`), AVX2 `StreamTiler` grid composition, and native-resolution zero-alloc SIMD OSD.
+- **Pure-Blood Spatial Analytics (`nvdsanalytics`-style)** — Zero-allocation polygon/rectangle occupancy & dwell zones (`--zone`) and oriented debounced IN/OUT virtual tripwires (`--line`) with live OSD overlays and PTS-sorted JSONL telemetry.
+- **Direct Production Sinks** — Record playable H.264 `yuv420p` `.mp4` (`+faststart`) directly without spawning FFmpeg CLI, republish live H.264 over RTSP/TCP, inspect live 24-bit truecolor terminal previews, or benchmark cleanly with `--fakesink`.
+
+> **Architecture boundary:** Thin C FFI is strictly limited to FFmpeg (`libavformat`/`libavcodec`/`libswscale`) demux/decode/H.264 muxing and optional `dlopen` hooks (`--cuda`, `--onnx`). All pixel transforms, neural network kernels, tracking, OSD, tiling, muxing, and spatial analytics are 100% Pure Blood.
+
+---
+
+## Architecture
+
+```
+ Camera 0..N (RTSP / MP4) ──► Concurrent Decoders (FFmpeg FFI, fault-isolated --reconnect)
+                                       │
+                                       ▼  (Linear Video<Gray8 | Rgb24> via FramePool<F>)
+                              StreamMux (lockstep unique-stream micro-batching)
+                                       │
+                                       ▼
+                        Batched PGIE (Pure-Blood AOT: .bsy / .bsm)
+                       ├── --infer-interval N (full infer every Nth frame)
+                       ├── --sgie MODEL.bsm (zero-alloc ROI crop classifier)
+                       └── Per-Stream ByteTrack + Kalman prediction (<50 µs skipped frames)
+                                       │
+                                       ▼
+                      Pure-Blood Analytics (polygon --zone + tripwire --line)
+                                       │
+                                       ▼
+                AVX2 StreamTiler (1x2 / 2x2 / 3x3 / 4x4) + Zero-Alloc SIMD OSD
+                                       │
+          ┌────────────────────────────┼────────────────────────────┐
+          ▼                            ▼                            ▼
+  Native H.264 MP4             Live H.264 RTSP               Preview / JSONL / Fake
+ (--sink file:out.mp4)       (--sink rtsp://...)           (--preview / --infer-log)
 ```
 
-Run `./veins [OPTIONS] INPUT [COUNT [OUTPUT.pgm|.ppm]]`. The default limit is 30
-decoded frames. Output ending in `.ppm` runs typed `Gray8 -> RGBA` conversion
-and writes binary P6 PPM; all other paths write binary P5 PGM. Choose a separate
-destination because an existing output is overwritten. Use trusted inputs and
-avoid credentials in command-line arguments.
+---
 
-- `--filter SPEC` selects one or more comma-separated Blood SIMD kernels:
-  `invert` (default), `brighten[:N]` (0–255, default 32), `darken[:N]`
-  (0–255, default 32), and `threshold[:N]` (0–255, default 128). The first
-  stage runs directly on the borrowed decoder plane; subsequent stages chain
-  through `transform_frame` and recycle `Video<Gray8>` buffers from
-  `FramePool<Gray8>`. Cannot be combined with `--decode-only`.
-- `--tee SPEC=OUTPUT` fans out filtered frames concurrently over a bounded
-  `FrameEdge<Gray8>` to a second Blood task (`copy=PATH` or `FILTER_CHAIN=PATH`,
-  writing `.pgm` or `.ppm`). Recycled buffers avoid per-frame heap allocations
-  and refcount atomics. Cannot be combined with `--decode-only`.
-- `--av-sync` tracks interleaved audio timestamps from the demuxer and classifies
-  video frames against the audio clock via `SyncClock` (40 ms tolerance, 100 ms
-  late-drop threshold), reporting `av_dropped`.
-- `--metrics` enables fixed-capacity per-stage latency recording (`decode`,
-  `filter`, and `tee`) with zero steady-state allocations, printing `avg_us`,
-  `p50_us`, `p99_us`, and `max_us` per stage at exit.
-- `--reconfig FRAME=FILTER_CHAIN` (repeatable) pushes live filter updates over
-  `ControlBus` at decoded frame `FRAME` without reopening the decoder or
-  dropping the connection — including live GPU-to-host transitions under `--cuda`.
-- `--config FILE.json` loads a runtime pipeline definition (`input`, `count`,
-  `output`, `filter`, `tee`, `sink`, `reconfig`, `metrics`, `av_sync`, `cuda`,
-  etc.) via `std.json.Cursor` and dispatches over the same monomorphized stages.
-- `--sink SPEC` selects an explicit output sink (also configurable via `"sink"`
-  in `--config`):
-  - `fake` / `null` (shortcut `--fakesink`): runs the full filter pipeline and
-    discards processed frames with zero disk or network I/O (zero downloads
-    under `--cuda`), reporting `sink=fake sink_frames=N sink_bytes=B`.
-  - `rtsp://URL` / `rtsps://URL` (shortcut `--rtsp-sink URL`): encodes processed
-    frames to H.264 (`libx264` ultrafast/zerolatency) and publishes live over
-    RTSP/TCP on a concurrent Blood task fed by `FrameEdge<Gray8>`.
-  - `preview` or `preview:WxH` (shortcut `--preview`): renders a live ANSI
-    24-bit truecolor Unicode half-block (`▀`) preview with status bar over
-    `FrameEdge<Gray8>` using a reusable zero-alloc frame buffer.
-  - `file:PATH`: saves the final frame to `PATH` (`.pgm` or `.ppm`), OR when
-    `PATH` ends in `.mp4` encodes the entire live stream (Gray8 or full-color
-    `Rgb24`, single-camera or multi-camera tiled mosaic) directly to playable
-    H.264 `yuv420p` MP4 (`+faststart`) on a concurrent Blood task via `Mp4Out`.
-- `--onnx MODEL.onnx` attaches a concurrent ONNX Runtime inference stage over
-  `FrameEdge<Gray8>` (`dlopen("libonnxruntime.so")`, so builds without ONNX
-  Runtime stay independent). Blood preprocesses `Video<Gray8>` to NCHW `f32`
-  via precomputed resize + ImageNet normalization LUTs (zero steady-state
-  allocations), runs the model, and reports `infer_frames`, `infer_skipped`,
-  `infer_top1`, `preprocess_us`, `infer_us`, and `stage=infer` under `--metrics`.
-  Use `--onnx-threads N` (1–64) for intra-op CPU threads, `--onnx-workers N`
-  (1–16) to run data-parallel Blood workers sharing one thread-safe `OrtSession`,
-  and `--motion-threshold N` (1–1000 permille) to gate inference with Blood
-  AVX2 `u8x32` frame differencing (`vpmovmskb` + `popcnt`, skipping static frames).
-- `--aot MODEL.veinsw|MODEL.veinsy|MODEL.veinsm` runs the zero-dependency
-  pure-Blood AOT inference engines with zero `libonnxruntime.so` and zero C
-  inference code:
-  - `.veinsm` (`aot_graph.blood`, compiled from **any** standard vision ONNX
-    graph via `tools/compile_onnx.py` — tested on FP32/INT8/QDQ MobileNetV2,
-    SqueezeNet 1.1, YOLOv8n, and ViT/Attention blocks): general static-liveness
-    DAG runtime with Conv+BN folding, native INT8-QDQ / `ConvInteger` /
-    `QLinear*` lowering, Vision Transformer / YOLOv11 ops (`Transpose`,
-    `BatchedMatMul`, `Softmax`, `LayerNorm`, `Elemwise` + AVX2 `GELU`, `Pad`),
-    `4×24` FP32 & `W11A12` `2×16_d2` `vpmaddwd`, direct zero-`im2col` `3×3 s=2`
-    (FP32 & `W10A12` `vpmaddwd`), Winograd `F(4x4, 3x3)`, AVX2 depthwise `3×3`,
-    separable `5×5` MaxPool, automatic factored `Resize2x+Concat+1×1` &
-    `Concat2+1×1` fusion, automatic sparse demand-driven YOLO Detect box head,
-    and Classifier / YOLO Detect heads.
-  - `--sgie CLASSIFIER.veinsm` attaches a zero-alloc secondary ROI classifier
-    (`PGIE → SGIE` cascade) that crops and classifies every detected box in
-    pure Blood (single-stream and multi-stream).
-  - `.veinsw` (`aot_cnn.blood`, compiled via `tools/compile_squeezenet.py`):
-    SqueezeNet 1.1 with collapsed Gray8 stem, Winograd `F(2x2, 3x3)`, 6×16 AVX2
-    `f32x8.fma`, and fused `Conv25+ReLU+GAP`.
-  - `.veinsy` (`aot_yolo.blood` + `aot_yolo_turbo.blood` + `aot_yolo_vpmadd.blood`
-    + `aot_yolo_rgb.blood` + `aot_yolo_batch.blood`, compiled via
-    `tools/compile_yolov8.py`): stock 63-Conv YOLOv8n at any stride-32
-    resolution via `--aot-size N` (64–2048, default `640`, e.g. `1088`),
-    supporting six auto-detected binary formats:
-    - `--dtype turbo` (`VNY80004`, 29.9 MB, **fastest FP32**, 0.9996 IoU / 100% match):
-      `4×24` AVX2 FMA GEMMs (`MC=72`), zero-`vdivps` minimax `silu_pw66`,
-      balanced Winograd `F(4x4, 3x3)` with strided zero-copy `C2f`, split-helper
-      direct `3×3 s=2` `4×24`, rolling row-band cache-fused `model.2 + model.3`
-      (eliminating `p2_out`), algebraically factored `upsample2x + 1×1`, fused
-      `concat2 + 1×1`, separable parallel SPPF, fused Gray8 letterbox + 3-row
-      L2 ring-buffer stem with 16:9 pad-row shortcut, zero-`cls_out` L1-tiled
-      `cv3.2` + AVX2 scan, and 100% bit-exact sparse demand-driven Detect Box
-      head (`cv2.{0,1,2}` evaluated only on surviving class anchors).
-    - `--dtype turbo-rgb` (`VNY80006`, 29.9 MB, **native full-color RGB24**):
-      keeps the full 3-channel RGB `model.0` stem (`K=27`) for `--color`
-      pipelines (`0`-px / `0`-milli exact match vs ONNX Runtime RGB).
-    - `--dtype vpmadd-rgb` (`VNY80007`, 16.5 MB, **full-color 41-layer `vpmaddwd`**):
-      combines the 3-channel RGB24 `model.0` stem with all 41 `vpmaddwd` heavy
-      layers (45% smaller weights and fastest 4-cam color throughput at `1088`).
-    - `--dtype vpmadd` (`VNY80005`, 16.5 MB, **41-layer 256-bit `vpmaddwd`**, 0.998 IoU):
-      compiles 41/63 heavy layers (18 Winograd `F(4x4)` + 19 `1×1` in `W11A12`,
-      plus 4 direct zero-`im2col` `3×3 s=2` layers in `W10A12`) to overflow-proof
-      signed 16-bit integer `vpmaddwd %ymm` (`2×16_d2` dual-accumulator
-      `wrapping_sub`, SROA `vpbroadcastd`, 7-insn IEEE-754 magic-add quant,
-      45% smaller weights, fastest at `640`/`320` on Haswell and unlocks 2×
-      AVX2 FP32 compute ceiling on Zen 3–5 & Intel 12th–15th Gen CPUs).
-    - `--dtype fp32` (`VNY80001`, 18.2 MB, Winograd `F(2x2, 3x3)`, bit-exact).
-    - `--dtype f16` (`VNY80003`, 8.7 MB, hardware F16C `vcvtph2ps`, 0.9987 IoU).
-    - `--dtype w8` (`VNY80002`, 4.5 MB, symmetric per-channel & per-Winograd-point
-      INT8 weights, 3.9× smaller / L3-resident, 0.9728 IoU).
-  - `--color` enables the native end-to-end `Rgb24` pipeline (`FramePool<Rgb24>`,
-    3-channel `VNY80006` / RGB `.veinsm` inference, `Osd.draw_rgb24`, full-color
-    H.264 `RtspSink`, 24-bit truecolor ANSI preview, and direct P6 PPM export).
-  - `--track`, `--osd`, and `--infer-interval N` (1–64): runs DeepStream-style
-    Pure-Blood ByteTrack + constant-velocity Kalman tracking (`tracker.blood`)
-    and zero-alloc AVX2 SIMD On-Screen Display (`osd.blood` — 2px boxes, 5×7
-    font labels, trajectory trails, FPS HUD on `Gray8`, `Rgb24`, and `RGBA`),
-    running full detection every `N`th frame and Kalman prediction in `< 50 us`
-    on intermediate frames.
-  - `--in URL` (repeatable) / `--multi-in URL1,URL2,...`, `--batch-size B`
-    (1–8), `--batch-timeout-us US`, `--reconnect N`, and `--tile WxH`: Pure-Blood
-    lockstep `StreamMux` with per-stream fault-isolated reconnect (`mux.blood`),
-    AVX2 SIMD `StreamTiler` / `StreamTilerRgb24` with native-resolution per-cell
-    OSD & `CAM 0..N` badges (`tiler.blood`, `multi_color.blood`), per-camera
-    ByteTrack + `--infer-interval` (`multi_pipeline.blood`), and true `B`-frame
-    batched YOLOv8n (`VNY80004/5/6/7`) / `.veinsm` + `--sgie` feeding native
-    H.264 `.mp4`, `RtspSink`, `PreviewSink`, `FakeSink`, or PGM/PPM output
-    (also configurable via JSON `--config`).
-  - `--zone NAME=x1,y1,x2,y2[:cls]` (or polygon `NAME=x1,y1;x2,y2;x3,y3[:cls]`)
-    and `--line NAME=x1,y1,x2,y2[:cls]` (repeatable, or `"zones"`/`"lines"` in
-    `--config`): zero-alloc Pure-Blood spatial analytics (`analytics.blood`) with
-    live occupancy/unique/dwell tracking, oriented debounced IN/OUT tripwire
-    counters, OSD overlays (Gray8, RGBA, Rgb24, and tiled cells), and JSONL
-    `"analytics"` enrichment.
-  - All engines support `--onnx-workers`, `--motion-threshold`, `--infer-log PATH`
-    (lock-free `pts_us`-sorted JSONL), and JSON `--config`.
+## Measured CPU Performance
 
-- `--cuda` requests NVIDIA hardware decoding via FFmpeg. It requires an
-  FFmpeg build with CUDA support, a working NVIDIA driver and a compatible
-  GPU and codec. The command fails if unavailable. CPU decoding is the default.
-  For supported 8-bit YUV and gray formats, inversion runs on the GPU via PTX
-  so frames stay on device with zero host downloads unless a snapshot is saved.
-  Pass `--host-filter` with `--cuda` to download each frame and run Blood's
-  CPU SIMD filter instead. Test with your actual workload before choosing a
-  decoder.
-- `--decode-only` skips filtering and file output. With CUDA this also skips
-  downloading the decoded image.
-- `--latest` replaces the waiting frame when a newer one arrives while the
-  consumer is busy. This favors freshness over processing every frame. The
-  count limit still applies to decoded frames. The last decoded frame is
-  retained for output. Without this option frames are processed in order.
-- `--reconnect N` enables up to N additional RTSP connection attempts across
-  the entire run (1–100). Failed opens, read errors and early EOF trigger
-  retries after 250 ms, doubling up to 4 seconds. Frame counts continue across
-  connections. Source timestamps may restart. Each connection has its own
-  decoder, geometry and buffers. Exhaustion before COUNT exits nonzero without
-  saving a partial snapshot. Decode, render and output errors are fatal.
-  By default a clean EOF after at least one frame succeeds.
+All benchmarks below were measured on a **2014 4-core Haswell Intel i7-4790K** (Linux x86-64, 4 threads, stock weights, zero GPU):
 
-The summary reports `frames` delivered to the consumer, `decoded` before
-queue replacement, `dropped` by the application and `retries` attempted.
-It does not count network packet loss.
+| Workload | Model / Engine | Resolution | Throughput / Latency | Notes |
+|---|---|---:|---:|---|
+| **4-Cam Full-Color + Analytics + H.264 MP4** | `VNY80007` (`vpmadd-rgb`, 16.5 MB) | `640` (`int=3`), `1280×720` 2×2 | **81.6 agg FPS** | Full color + ByteTrack + zones/tripwires + live MP4 encode |
+| **4-Cam Full-Color Tiled OSD** | `VNY80006` (`turbo-rgb`, 29.9 MB) | `640` (`int=4`), `1280×720` 2×2 | **95.3 agg FPS** | Native `Rgb24` end-to-end, `--fakesink` |
+| **4-Cam Full-Color High-Res** | `VNY80007` (`vpmadd-rgb`, 16.5 MB) | `1088` (`int=3`), `1280×720` 2×2 | **28.3 agg FPS** | +18.4% faster & 45% smaller than FP32 RGB |
+| **4-Cam Gray8 Tiled OSD** | `VNY80005` (`vpmadd`, 16.5 MB) | `320` (`int=4`) / `640` (`int=4`) | **378.3 / 132.1 agg FPS** | Per-camera ByteTrack + 720p 2×2 OSD |
+| **Single-Cam INT8 ONNX → `.bsm`** | `yolov8n_640_int8.onnx` → `.bsm` | `640×640` | **35.9 ms (27.8 FPS)** | **2.43× faster than ONNX Runtime INT8** (87.3 ms) |
+| **Single-Cam High-Res YOLOv8n** | `VNY80004` (`turbo` FP32, `4w×2T`) | `1088×1088` | **71.1 ms / 20.3 FPS** | **4.15× faster than ONNX Runtime** (`105/105`, 0.9996 IoU) |
+| **General ONNX Classifiers → `.bsm`** | SqueezeNet 1.1 / MobileNetV2 | `224×224` | **354.0 / 203.5 FPS** | **1.47× / 1.28× faster than ONNX Runtime FP32** |
 
-## How frames move
+*Modern CPUs (Intel 12th–15th Gen / AMD Zen 3–5) offer 2–5× higher IPC, L2/L3 bandwidth, and core counts than the 2014 4-core test host.*
 
-1. FFmpeg opens the stream. For RTSP, Veins skips frame-rate estimation and
-   selects slice threading to avoid frame-thread buffering. Keyframe spacing
-   and network conditions still affect startup.
-2. A producer takes a free slot, decodes into its AVFrame and sends the slot
-   number through a bounded FIFO. Ordered mode uses two slots and waits
-   for a free slot. Latest mode uses three slots so one frame can be in
-   processing, one waiting and one decoding. FFmpeg and the network stack
-   maintain their own buffers.
-3. The consumer lends the plane to a synchronous Blood callback. For common
-   host-side 8-bit YUV and gray formats it reads native luma directly, skips row padding
-   and writes 255 minus each sample into one reusable packed output. There is
-   no intermediate luma copy. Other formats use a reusable libswscale gray
-   frame first. The decoder never writes a slot until the consumer returns it.
-4. On EOF the decoder drains delayed frames. On consumer failure, an atomic
-   cancellation flag interrupts pending reads and closing the queues wakes
-   blocked tasks. The parent joins both tasks before releasing FFmpeg state.
+---
 
-The CLI samples presentation timestamps in microseconds on the first frame,
-every 30 deliveries per connection and at the requested limit. Frame numbers
-refer to decoded positions. `open_us` ends at the first successful open.
-`first_frame_us` starts before opening and ends when the consumer finishes the
-first frame. `loop_us` includes task startup, decoding, processing, progress
-output, joining and subsequent reconnects. It excludes the final file write. `transform_ns_per_frame`
-includes the render callback and any pixel conversion. It is zero in decode-only
-mode. These wall times can overlap and should not be summed.
+## Quick Start
 
-## Validate and benchmark
+### Requirements
+- **Linux x86-64** CPU with **AVX2 + FMA + F16C** (`x86-64-v3`, Intel Haswell 2013+ / AMD Excavator+)
+- [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) & Clang 18
+- FFmpeg libraries & CLI: `sudo apt install make ffmpeg libavformat-dev libavcodec-dev libavutil-dev libswscale-dev`
+- Python 3 + NumPy (`pip install -r tools/requirements.txt`) for offline ONNX → `.bsm`/`.bsy` model compilation
 
-- `make test` runs lint, release-mode Blood tests and generated fixtures.
-  Coverage includes SIMD tails, padded rows, early stops, draining B-frames,
-  audio skipping, RGB conversion, producer and consumer failures, and pixel
-  equality against FFmpeg's `extractplanes=y,negate`. Blood 0.0.19's default
-  debug test link failed on the test host with a TLS symbol mismatch.
-- `make cuda` compares CPU and CUDA snapshots, exercises decode-only mode,
-  and checks that hiding the GPU causes a clear failure.
-- `make bench` generates a 300-frame 1080p H.264 file, warms both CLIs, then
-  alternates their order across six paired runs. Rates include process launch,
-  decode, luma extraction, inversion and exit. FFmpeg uses a filter graph and
-  null muxer. Neither pipeline saves an image.
+### Build from Source
 
-Live targets require [MediaMTX](https://github.com/bluenviron/mediamtx)
-(tested with 1.23.0) on PATH and free loopback port 18554. Run them one at a
-time. They publish a pre-encoded 1080p30 H.264 clip with a one-second GOP.
+```sh
+git clone https://github.com/<your-org>/bloodstream.git
+cd bloodstream
+mkdir -p .deps/include .deps/lib
+make build
+./bloodstream --version
+./bloodstream --help
+```
 
-- `make rtsp` checks 150 decoded frames and the output size.
-- `make rtspsink` runs a live 1080p30 RTSP-in → Blood SIMD invert → H.264
-  RTSP-out relay against MediaMTX while a second Veins reader verifies 45
-  relayed frames, plus checks clean failure against an unreachable RTSP port.
-- `make onnx` runs ONNX Runtime inference (`ONNX_MODEL`, defaulting to
-  `.deps/models/mobilenetv2-12.onnx`) on a 1080p clip via CLI and JSON
-  `--config`, checking `stage=infer` metrics and deterministic top-1 output.
-- `make reconnect` stops the publisher after 30 frames, starts it again,
-  verifies the combined output and checks that the retry budget is enforced.
-- `make soak` runs four publishers on distinct RTSP paths with different
-  images. Four Veins processes each decode and filter 1,800 frames. Use
-  `make soak CUDA=1` for hardware decode or set `SECONDS_PER_STREAM=300`
-  for five minutes of source frames per stream. The test checks frame
-  counts and final image sizes. It reports elapsed time separately.
-- `make latency BASELINE=/path/to/previous-veins` starts both binaries
-  together six times, alternating launch order. Save the earlier executable
-  outside the build target before rebuilding. It compares each CLI's
-  `first_frame_us` on the same feed. This measures startup, not camera-to-screen
-  delay.
-- `make multi` runs four independent client processes against one publisher
-  for each of Veins, FFmpeg and GStreamer. Each client must decode 120 frames.
-  Three trials rotate the order of the tools. CPU milliseconds per frame use
-  the clients' combined user and system CPU time including launch, probing
-  and shutdown. The GStreamer client also starts a Python interpreter.
-  All three use libavcodec with slice threading and discard decoded frames.
-  Wall time includes waiting for the live publisher. This test needs Python
-  GObject bindings, GStreamer introspection data, base/good plugins and libav
-  (Ubuntu packages `python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-plugins-base
-  gstreamer1.0-plugins-good gstreamer1.0-libav`).
+### Run via Docker
 
-## Pipeline library design
+```sh
+docker build -t bloodstream .
+docker run --rm bloodstream --version
+docker run --rm -v "$PWD:/work" bloodstream --color --sink file:/work/out.mp4 /work/input.mp4 90
+```
 
-The end state is a video pipeline library that keeps GStreamer's mental
-model — stages connected edge-to-edge — but moves almost all of its
-machinery from runtime to compile time. GStreamer's elements, pads and
-caps exist to work around what C cannot express: without a type system
-across plugin boundaries it needs runtime caps negotiation, without an
-ownership system it refcounts every buffer, and without scoped tasks it
-needs a state machine and sentinel-based EOS. Blood can express all of
-that directly, so the library is built as typed stage composition
-instead:
+### Compile Any Stock ONNX Model to Pure Blood
 
-1. **Caps as types.** A stage's frame type carries its pixel format and
-   dimensions as type parameters — `Video<NV12, 1920, 1080>` — and a
-   stage composes only when its input type matches the previous stage's
-   output. "Caps negotiation" is a compile error, not a runtime
-   `NOT_NEGOTIATED`. A `Supports<T>` trait picks the kernel for each
-   format; where no native kernel exists, the builder inserts a
-   swscale `convert` stage automatically, so no runtime format branch
-   ever reaches the pixel loop. Each filter kernel monomorphizes per
-   format, dropping the dispatch switch entirely.
-2. **Linear frame ownership.** Frame slots are affine values handed
-   exclusively through bounded channels — the discipline the CLI already
-   uses, now proven by the type system. There are no buffer refcount
-   atomics, no use-after-free or double-free classes of bug, and the
-   decoder never writes a slot until the consumer returns it.
-3. **Stages as scoped tasks.** Every edge is a bounded channel with
-   back-pressure; every stage is a task forked inside one `all { ... }`
-   group. Early stop, latest-mode frame dropping and reconnect become
-   structured cancellation (`race`), and teardown is structural — no
-   state machine, no sentinel values, no manual flush protocol.
-4. **Effects in the signatures.** Stages declare what they can fail
-   with (`fails { DecodeError }`) and what they need (`needs`), so the
-   compiler enumerates failure paths instead of returning flow enums
-   and hoping callers check them.
-5. **DAGs for the rest.** Linear chains do not cover A/V merge at a
-   sink or fan-out to preview and encode. A graph builder gives each
-   edge its type, so a mismatched connection is again a compile error.
-   Users who need pipelines assembled at runtime get a thin dynamic
-   dispatcher over the same monomorphized stages.
+```sh
+# 1. Compile stock YOLOv8n ONNX into full-color 41-layer vpmaddwd (.bsy, 16.5 MB)
+python3 tools/compile_yolov8.py --dtype vpmadd-rgb yolov8n.onnx yolov8n_vpmadd_rgb.bsy
 
-Phases:
+# 2. Or compile ANY standard vision ONNX (FP32 / INT8-QDQ / ConvInteger / QLinear / ViT)
+python3 tools/compile_onnx.py --dtype vpmadd --input-size 640 yolov8n_640_int8.onnx yolov8n_int8.bsm
+python3 tools/compile_onnx.py --dtype vpmadd mobilenetv2-12-qdq.onnx mobilenetv2_qdq.bsm
+```
 
-1. **Typed stage core** — landed across `format.blood`, `pipeline.blood`, and
-   `main.blood`: `Pix` trait (`marker`, `name`, `row_stride`, `frame_bytes`)
-   with `Gray8`, `NV12`, `RGBA`, and opaque `Decoded` markers; owned
-   `Video<F>` frames recycled across frames and reconnects by `FramePool<F>`;
-   compile-time `Gray8`-only `encode_pgm`; and linear `Slot<F>` tokens moved
-   over bounded `SlotEdge` channels so zero-copy decoder AVFrame ownership is
-   checked statically without magic sentinels or refcounts.
-2. **Kernel specialization** — landed in `kernel.blood` and wired into
-   `main.blood`: monomorphized `u8x32` Blood SIMD kernels (`Invert`,
-   `Brighten`, `Darken`, `Threshold`) specialized per pixel format via
-   `Supports<F>` on `Spec<K, F>` (`Gray8`, `NV12` luma+chroma, `RGBA`
-   alpha-preserving), plus zero-allocation steady-state `transform_frame`
-   chaining (verified with `@budget(max_heap_allocs: 0)`) and `--filter`
-   CLI chaining. The C layer stays strictly for demux/decode and optional
-   CUDA device execution.
-3. **Conversion and graphs** — landed in `convert.blood`, `graph.blood`, and
-   `main.blood`: typed `Converts<Src, Dst>` via `ConvertPlan<Src, Dst>`
-   (`Gray8 <-> RGBA`, `Gray8 <-> NV12`, `NV12 -> RGBA`), compile-time `RGBA`-only
-   `encode_ppm`, zero-alloc `convert_and_transform` bridging unsupported
-   format/kernel pairs (`RGBA -> Gray8 -> Threshold`), concurrent pooled fan-out
-   over `FrameEdge<F>` (`--tee SPEC=OUTPUT`), and audio-master `SyncClock`
-   (`--av-sync` using demuxed audio PTS from `decoder.c`).
-4. **Scheduling** — landed in `schedule.blood` and wired into `main.blood`:
-   fixed-capacity zero-alloc per-stage latency metrics (`StageMetrics`: `avg`,
-   `p50`, `p99`, `max` for `decode`, `filter`, and `tee`), lock-free live filter
-   reconfiguration over `ControlBus` (`--reconfig FRAME=SPEC`, including live
-   CUDA GPU-to-host switching), and a JSON runtime pipeline dispatcher
-   (`--config FILE.json` via `std.json.Cursor`).
-5. **UI & Sinks** — landed in `sink.blood`, `rtsp_sink.c`, and `main.blood`:
-   unified `SinkKind` (`FakeSink`, `FileSink`, `RtspSink`, `PreviewSink`) over
-   the same typed `FrameEdge<Gray8>` interface — including zero-I/O `--fakesink`,
-   concurrent H.264/RTSP live publishing (`--sink rtsp://...`), and zero-alloc
-   steady-state ANSI truecolor half-block live preview (`--preview` /
-   `--sink preview:WxH`).
+### Example Pipelines
 
-## Limits
+```sh
+# Full-color 4-camera DeepStream mosaic with ByteTrack, zones, tripwires & direct H.264 MP4 output
+./bloodstream --color \
+  --multi-in cam0.mp4,cam1.mp4,cam2.mp4,cam3.mp4 \
+  --batch-size 4 --reconnect 5 \
+  --aot yolov8n_vpmadd_rgb.bsy --aot-size 640 --infer-interval 3 --onnx-threads 4 \
+  --track --osd \
+  --zone lot=360,160,740,420 --line gate=480,100,480,420 \
+  --tile 1280x720 --sink file:quad_analytics.mp4 120
 
-Each process reads one stream. Resolution must remain fixed during a
-connection and cannot exceed 8192² pixels. FFmpeg uses cooperative deadlines
-of 15 seconds for opening and probing and 10 seconds per frame. Latest mode
-cannot clear upstream network or decoder buffering. Loopback measurements
-do not establish performance on external networks or physical cameras.
+# Single-camera live RTSP ingest -> full-color AI + tracking + OSD -> live RTSP republish
+./bloodstream --color --reconnect 10 \
+  --aot yolov8n_vpmadd_rgb.bsy --aot-size 640 --infer-interval 3 --track --osd \
+  --sink rtsp://127.0.0.1:8554/annotated rtsp://127.0.0.1:8554/camera 300
+
+# Two-stage PGIE (detector) -> SGIE (ROI classifier) cascade with JSONL telemetry
+./bloodstream --aot yolov8n_int8.bsm --sgie mobilenetv2_qdq.bsm \
+  --onnx-threads 4 --infer-log detections.jsonl --fakesink --metrics sample.mp4 120
+
+# Run any saved JSON pipeline definition (see examples/)
+./bloodstream --config examples/quad_cam_analytics_mp4.json
+```
+
+---
+
+## CLI Reference Highlights
+
+Run `./bloodstream --help` for the full flag list.
+
+| Category | Flags |
+|---|---|
+| **General** | `-h`/`--help`, `-V`/`--version`, `--config FILE.json`, `--color`, `--decode-only`, `--cuda [--host-filter]`, `--latest`, `--av-sync`, `--reconnect N`, `--metrics` |
+| **Filters & Sinks** | `--filter invert\|brighten[:N]\|darken[:N]\|threshold[:N]`, `--reconfig FRAME=SPEC`, `--tee SPEC=OUT`, `--sink fake\|preview[:WxH]\|rtsp://URL\|file:PATH` (`.mp4`/`.pgm`/`.ppm`) |
+| **Pure-Blood AOT AI** | `--aot MODEL.bsy\|.bsm\|.bsw`, `--sgie MODEL.bsm`, `--aot-size N`, `--onnx MODEL.onnx`, `--onnx-threads N`, `--onnx-workers N`, `--infer-interval N`, `--motion-threshold N`, `--infer-log PATH` |
+| **Tracking & Analytics** | `--track`, `--osd`, `--zone NAME=x1,y1,x2,y2[:cls]` (or polygon `x1,y1;x2,y2;x3,y3[:cls]`), `--line NAME=x1,y1,x2,y2[:cls]` |
+| **Multi-Camera** | `--multi-in URL1,URL2,...` (or repeatable `--in URL`), `--batch-size 1..8`, `--batch-timeout-us US`, `--tile WxH` |
+
+---
+
+## Testing & Benchmarks
+
+```sh
+make test        # blood build --release + blood lint (0 findings) + 85 release unit tests + file pipeline suite
+make onnx        # ONNX Runtime parity, AOT engines, PGIE->SGIE cascade, multi-cam tiler & QDQ checks
+make rtsp        # Live RTSP/TCP ingest against MediaMTX
+make rtspsink    # Live RTSP-in -> SIMD -> H.264 RTSP-out relay
+make reconnect   # Publisher drop & exponential-backoff recovery test
+make bench       # Paired throughput benchmark vs FFmpeg
+make multi       # 4-client CPU/frame comparison vs FFmpeg & GStreamer
+```
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

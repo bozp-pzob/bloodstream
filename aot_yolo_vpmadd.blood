@@ -1,4 +1,4 @@
-namespace veins
+namespace bloodstream
 
 // Pure-Blood 256-bit AVX2 `vpmaddwd` AOT YOLOv8n Engine (VNY80005).
 //
