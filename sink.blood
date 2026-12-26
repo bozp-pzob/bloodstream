@@ -1,21 +1,5 @@
 namespace bloodstream
 
-// C-ABI bridge for live H.264/RTSP publishing (rtsp_sink.c).
-shareable extern service RtspOut {
-    fn open(url: [u8], width: u64, height: u64, fps: u32) -> Option<std.ffi.MutPtr<u8>> = "bloodstream_rtsp_open";
-    fn push(ctx: std.ffi.MutPtr<u8>, data: [u8], width: u64, height: u64, stride: u64, pts_us: i64) -> i32 = "bloodstream_rtsp_push";
-    fn push_rgb24(ctx: std.ffi.MutPtr<u8>, rgb: [u8], pts_us: i64) -> i32 = "bloodstream_rtsp_sink_push_rgb24";
-    fn close(ctx: std.ffi.MutPtr<u8>) -> i32 = "bloodstream_rtsp_close";
-}
-
-// C-ABI bridge for native H.264/MP4 recording (rtsp_sink.c).
-shareable extern service Mp4Out {
-    fn open(path: [u8], width: u64, height: u64, fps: u32) -> Option<std.ffi.MutPtr<u8>> = "bloodstream_mp4_open";
-    fn push_gray8(ctx: std.ffi.MutPtr<u8>, gray: [u8], pts_us: i64) -> i32 = "bloodstream_mp4_push_gray8";
-    fn push_rgb24(ctx: std.ffi.MutPtr<u8>, rgb: [u8], pts_us: i64) -> i32 = "bloodstream_mp4_push_rgb24";
-    fn close(ctx: std.ffi.MutPtr<u8>) -> i32 = "bloodstream_mp4_close";
-}
-
 /// Sink selection parsed from `--sink SPEC` or JSON config `"sink": "..."`.
 @derive(Eq)
 pub enum SinkKind {
@@ -155,8 +139,8 @@ pub fn render_preview_into(frame: Video<Gray8>, cols: u64, rows: u64, number: u6
     out.push_str("\x1b[K\n")
 }
 
-/// Concurrent RTSP publishing sink stage driven by a bounded `FrameEdge<Gray8>`.
-/// Encodes each incoming `Video<Gray8>` frame to H.264 and streams it over
+/// Concurrent Pure-Blood RTSP publishing sink stage driven by a bounded `FrameEdge<Gray8>`.
+/// Encodes each incoming `Video<Gray8>` frame to H.264 via `H264Encoder` and streams it over
 /// RTSP/TCP while recycling buffers back upstream.
 pub fn run_rtsp_sink(
     url: str,
@@ -165,9 +149,9 @@ pub fn run_rtsp_sink(
     metrics_enabled: bool,
     ready: std.sync.Channel<Video<Gray8>>,
     free: std.sync.Channel<Video<Gray8>>,
-) -> (SinkStats, StageMetrics) needs { RtspOut, std.sys.Clock } fails { StreamError } {
+) -> (SinkStats, StageMetrics) needs { std.sys.Net, std.sys.Dns, std.os.Libc, std.sys.ProcSys, std.sys.Clock } fails { StreamError } {
     defer FrameEdge.close_all(ready, free)
-    let .Some(ctx) = RtspOut.open(url, width, height, 30) else { fail StreamError {} }
+    let pub_s = PureRtspPublisher.open(url, width.to_u32(), height.to_u32(), 30u32)?
     let metrics = StageMetrics.new(metrics_enabled, 4096)
     let frames = 0u64
     let bytes = 0u64
@@ -175,10 +159,10 @@ pub fn run_rtsp_sink(
     loop {
         let .Some(frame) = FrameEdge.recv(ready) else { break }
         let before = if metrics_enabled { std.sys.Clock.now() } else { 0u64 }
-        let rc = RtspOut.push(ctx, frame.data, frame.width, frame.height, frame.stride, frame.pts_us)
+        let ok = pub_s.push_gray8(frame.data.view_of(), frame.stride, frame.pts_us)
         let flen = frame.data.len()
         FrameEdge.recycle(free, move frame)
-        if rc < 0 {
+        if !ok {
             failed = true
             break
         }
@@ -188,8 +172,8 @@ pub fn run_rtsp_sink(
         frames += 1
         bytes += flen
     }
-    let close_rc = RtspOut.close(ctx)
-    if failed || close_rc < 0 { fail StreamError {} }
+    let close_ok = pub_s.close()
+    if failed || !close_ok { fail StreamError {} }
     (SinkStats { frames, bytes }, metrics)
 }
 
@@ -269,9 +253,9 @@ pub fn render_preview_rgb24_into(frame: Video<Rgb24>, cols: u64, rows: u64, numb
     out.push_str("\x1b[K\n")
 }
 
-/// Concurrent full-color H.264/RTSP publishing sink stage driven by a bounded
-/// `FrameEdge<Rgb24>`. Encodes each `Video<Rgb24>` frame via cached
-/// `RGB24 -> YUV420P` + `libx264` while recycling buffers upstream.
+/// Concurrent full-color Pure-Blood H.264/RTSP publishing sink stage driven by
+/// a bounded `FrameEdge<Rgb24>`. Encodes each `Video<Rgb24>` frame via Pure-Blood
+/// AVX2 `RGB24 -> YUV420P` + `H264Encoder` while recycling buffers upstream.
 pub fn run_rtsp_sink_rgb24(
     url: str,
     width: u64,
@@ -279,9 +263,9 @@ pub fn run_rtsp_sink_rgb24(
     metrics_enabled: bool,
     ready: std.sync.Channel<Video<Rgb24>>,
     free: std.sync.Channel<Video<Rgb24>>,
-) -> (SinkStats, StageMetrics) needs { RtspOut, std.sys.Clock } fails { StreamError } {
+) -> (SinkStats, StageMetrics) needs { std.sys.Net, std.sys.Dns, std.os.Libc, std.sys.ProcSys, std.sys.Clock } fails { StreamError } {
     defer FrameEdge.close_all(ready, free)
-    let .Some(ctx) = RtspOut.open(url, width, height, 30) else { fail StreamError {} }
+    let pub_s = PureRtspPublisher.open(url, width.to_u32(), height.to_u32(), 30u32)?
     let metrics = StageMetrics.new(metrics_enabled, 4096)
     let frames = 0u64
     let bytes = 0u64
@@ -289,10 +273,10 @@ pub fn run_rtsp_sink_rgb24(
     loop {
         let .Some(frame) = FrameEdge.recv(ready) else { break }
         let before = if metrics_enabled { std.sys.Clock.now() } else { 0u64 }
-        let rc = RtspOut.push_rgb24(ctx, frame.data, frame.pts_us)
+        let ok = pub_s.push_rgb24(frame.data.view_of(), frame.pts_us)
         let flen = frame.data.len()
         FrameEdge.recycle(free, move frame)
-        if rc < 0 {
+        if !ok {
             failed = true
             break
         }
@@ -302,8 +286,8 @@ pub fn run_rtsp_sink_rgb24(
         frames += 1
         bytes += flen
     }
-    let close_rc = RtspOut.close(ctx)
-    if failed || close_rc < 0 { fail StreamError {} }
+    let close_ok = pub_s.close()
+    if failed || !close_ok { fail StreamError {} }
     (SinkStats { frames, bytes }, metrics)
 }
 
@@ -336,10 +320,10 @@ pub fn run_preview_sink_rgb24(
     (SinkStats { frames, bytes }, metrics)
 }
 
-/// Concurrent native H.264/MP4 recording sink stage driven by a bounded
+/// Concurrent Pure-Blood H.264/MP4 recording sink stage driven by a bounded
 /// `FrameEdge<Gray8>`. Encodes every incoming `Video<Gray8>` frame directly
-/// via `libx264` (`ultrafast`, `yuv420p`, `movflags=+faststart`) with zero
-/// subprocesses and recycles frame buffers upstream.
+/// via Pure-Blood `H264Encoder` + `+faststart` ISOBMFF muxer and recycles
+/// frame buffers upstream.
 pub fn run_mp4_sink_gray8(
     path: str,
     width: u64,
@@ -347,9 +331,9 @@ pub fn run_mp4_sink_gray8(
     metrics_enabled: bool,
     ready: std.sync.Channel<Video<Gray8>>,
     free: std.sync.Channel<Video<Gray8>>,
-) -> (SinkStats, StageMetrics) needs { Mp4Out, std.sys.Clock } fails { StreamError } {
+) -> (SinkStats, StageMetrics) needs { std.sys.Fs, std.sys.Clock } fails { StreamError } {
     defer FrameEdge.close_all(ready, free)
-    let .Some(ctx) = Mp4Out.open(path, width, height, 30) else { fail StreamError {} }
+    let writer = PureMp4Writer.open(path, width.to_u32(), height.to_u32(), 30u32)?
     let metrics = StageMetrics.new(metrics_enabled, 4096)
     let frames = 0u64
     let bytes = 0u64
@@ -357,10 +341,10 @@ pub fn run_mp4_sink_gray8(
     loop {
         let .Some(frame) = FrameEdge.recv(ready) else { break }
         let before = if metrics_enabled { std.sys.Clock.now() } else { 0u64 }
-        let rc = Mp4Out.push_gray8(ctx, frame.data, frame.pts_us)
+        let ok = writer.push_gray8(frame.data.view_of(), frame.pts_us)
         let flen = frame.data.len()
         FrameEdge.recycle(free, move frame)
-        if rc < 0 {
+        if !ok {
             failed = true
             break
         }
@@ -370,15 +354,15 @@ pub fn run_mp4_sink_gray8(
         frames += 1
         bytes += flen
     }
-    let close_rc = Mp4Out.close(ctx)
-    if failed || close_rc < 0 { fail StreamError {} }
+    let close_ok = writer.close()
+    if failed || !close_ok { fail StreamError {} }
     (SinkStats { frames, bytes }, metrics)
 }
 
-/// Concurrent full-color native H.264/MP4 recording sink stage driven by a
-/// bounded `FrameEdge<Rgb24>`. Converts `RGB24 -> YUV420P` via cached
-/// `SwsContext` (zero per-frame mallocs) and encodes directly via `libx264`
-/// (`ultrafast`, `movflags=+faststart`) while recycling buffers upstream.
+/// Concurrent full-color Pure-Blood H.264/MP4 recording sink stage driven by a
+/// bounded `FrameEdge<Rgb24>`. Converts `RGB24 -> YUV420P` via Pure-Blood AVX2
+/// `simd_rgb24_to_yuv420p` and encodes directly via Pure-Blood `H264Encoder`
+/// (`+faststart`) while recycling buffers upstream.
 pub fn run_mp4_sink_rgb24(
     path: str,
     width: u64,
@@ -386,9 +370,9 @@ pub fn run_mp4_sink_rgb24(
     metrics_enabled: bool,
     ready: std.sync.Channel<Video<Rgb24>>,
     free: std.sync.Channel<Video<Rgb24>>,
-) -> (SinkStats, StageMetrics) needs { Mp4Out, std.sys.Clock } fails { StreamError } {
+) -> (SinkStats, StageMetrics) needs { std.sys.Fs, std.sys.Clock } fails { StreamError } {
     defer FrameEdge.close_all(ready, free)
-    let .Some(ctx) = Mp4Out.open(path, width, height, 30) else { fail StreamError {} }
+    let writer = PureMp4Writer.open(path, width.to_u32(), height.to_u32(), 30u32)?
     let metrics = StageMetrics.new(metrics_enabled, 4096)
     let frames = 0u64
     let bytes = 0u64
@@ -396,10 +380,10 @@ pub fn run_mp4_sink_rgb24(
     loop {
         let .Some(frame) = FrameEdge.recv(ready) else { break }
         let before = if metrics_enabled { std.sys.Clock.now() } else { 0u64 }
-        let rc = Mp4Out.push_rgb24(ctx, frame.data, frame.pts_us)
+        let ok = writer.push_rgb24(frame.data.view_of(), frame.pts_us)
         let flen = frame.data.len()
         FrameEdge.recycle(free, move frame)
-        if rc < 0 {
+        if !ok {
             failed = true
             break
         }
@@ -409,8 +393,8 @@ pub fn run_mp4_sink_rgb24(
         frames += 1
         bytes += flen
     }
-    let close_rc = Mp4Out.close(ctx)
-    if failed || close_rc < 0 { fail StreamError {} }
+    let close_ok = writer.close()
+    if failed || !close_ok { fail StreamError {} }
     (SinkStats { frames, bytes }, metrics)
 }
 
@@ -494,8 +478,7 @@ test "preview sink rgb24 renders true 24-bit color half-blocks with zero steady-
 }
 
 test "mp4 sink records playable gray8 and rgb24 h264 mp4 files with ftyp header" {
-    provide { std.sys.Host, Mp4Out, MediaSymbols, std.tasks.PoolTasks } {
-        anchor_pure_blood_media()
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let gray_path = "/tmp/bloodstream_unit_test_gray8.mp4"
         let (gr_ready, gr_free) = FrameEdge.open<Gray8>(2)
         defer FrameEdge.release(move gr_ready, move gr_free)

@@ -1,0 +1,1305 @@
+namespace bloodstream
+
+// Pure-Blood Decoder Bridge (`pure_decoder.blood`).
+//
+// Complete Pure-Blood replacement for `decoder.c` and all FFmpeg decode
+// dependencies (`libavcodec`, `libavutil`). Bridges:
+//   - `mp4_demux.blood`   — ISOBMFF MP4/MOV (`ctts` B-frames + interleaved audio),
+//                           Annex-B H.264 AU framing, and raw BMP/PGM/PPM images
+//   - `h264_decode.blood` — bit-exact Baseline/Main/High Profile `H264Decoder`
+//   - `native_io.blood`   — `PureRtspClient` and POSIX `is_sig_interrupted()`
+//   - `color_simd.blood`  — zero-alloc AVX2 YUV420P/packed -> RGB24/Gray8 kernels
+//   - `kernel.blood`      — `Spec.new(Invert/Brighten/Darken/Threshold, Gray8)`
+
+// ============================================================================
+// 1. Pixel Kind, Filter Op, and Internal Constants
+// ============================================================================
+
+pub const PURE_PIX_YUV420P: u32 = 0u32
+pub const PURE_PIX_GRAY8: u32 = 1u32
+pub const PURE_PIX_RGB24: u32 = 2u32
+pub const PURE_PIX_BGR24: u32 = 3u32
+
+pub const PURE_OP_INVERT: u32 = 0u32
+pub const PURE_OP_BRIGHTEN: u32 = 1u32
+pub const PURE_OP_DARKEN: u32 = 2u32
+pub const PURE_OP_THRESHOLD: u32 = 3u32
+
+priv const PD_SRC_NONE: u32 = 0u32
+priv const PD_SRC_MP4: u32 = 1u32
+priv const PD_SRC_ANNEXB: u32 = 2u32
+priv const PD_SRC_RAW_IMAGE: u32 = 3u32
+priv const PD_SRC_RTSP: u32 = 4u32
+
+priv const PD_MAX_DIM: u64 = 16_384u64
+priv const PD_MAX_PIXELS: u64 = 8_192u64 * 8_192u64
+priv const PD_MAX_SAMPLES: u64 = 50_000_000u64
+priv const PD_RTSP_OPEN_TIMEOUT_MS: u64 = 15_000u64
+priv const PD_RTSP_READ_TIMEOUT_MS: u64 = 10_000u64
+priv const PD_ROW_STACK_CAP: u64 = 4_096u64
+
+priv fn pd_zero_bytes(len: u64) -> Vec<u8> {
+    let v = Vec.with_capacity_u8(len)
+    std.Vec.resize_u8(mut v, len, 0u8)
+    v
+}
+
+priv fn pd_plane_ok(plane_len: u64, row_bytes: u64, rows: u64, stride: u64) -> bool {
+    if rows == 0u64 || row_bytes == 0u64 {
+        true
+    } else if stride < row_bytes {
+        false
+    } else {
+        plane_len >= (rows - 1u64) * stride + row_bytes
+    }
+}
+
+priv fn pd_dims_valid(w: u64, h: u64) -> bool {
+    w > 0u64 && h > 0u64 && w <= PD_MAX_DIM && h <= PD_MAX_DIM && w * h <= PD_MAX_PIXELS
+}
+
+priv fn pd_apply_gray8_op_code(
+    op_kind: u32,
+    param: u8,
+    src: [u8],
+    width: u64,
+    height: u64,
+    src_stride: u64,
+    mut dst: [u8],
+    dst_stride: u64,
+) -> bool {
+    if op_kind == PURE_OP_INVERT {
+        Spec.new(Invert {}, Gray8 {}).apply(src, width, height, src_stride, mut dst, dst_stride)
+        true
+    } else if op_kind == PURE_OP_BRIGHTEN {
+        Spec.new(Brighten { delta: param }, Gray8 {}).apply(src, width, height, src_stride, mut dst, dst_stride)
+        true
+    } else if op_kind == PURE_OP_DARKEN {
+        Spec.new(Darken { delta: param }, Gray8 {}).apply(src, width, height, src_stride, mut dst, dst_stride)
+        true
+    } else if op_kind == PURE_OP_THRESHOLD {
+        Spec.new(Threshold { cutoff: param }, Gray8 {}).apply(src, width, height, src_stride, mut dst, dst_stride)
+        true
+    } else {
+        false
+    }
+}
+
+// ============================================================================
+// 2. Portable Decoded Frame Carrier (`PureDecodedFrame`)
+// ============================================================================
+
+/// Portable decoded video/image frame carrying either planar YUV420P planes
+/// from `H264Decoder` or a tightly packed top-down Gray8/RGB24/BGR24 raster
+/// from `mp4_demux.blood`.
+pub struct PureDecodedFrame {
+    pub pix_kind: u32
+    pub width: u64
+    pub height: u64
+    pub stride_y: u64
+    pub stride_uv: u64
+    pub full_range: bool
+    pub pts_us: i64
+    pub number: u64
+    pub y: Vec<u8>
+    pub u: Vec<u8>
+    pub v: Vec<u8>
+}
+
+priv fn pd_frame_from_h264(move hf: H264Frame) -> PureDecodedFrame {
+    PureDecodedFrame {
+        pix_kind: PURE_PIX_YUV420P,
+        width: hf.width.to_u64(),
+        height: hf.height.to_u64(),
+        stride_y: hf.stride_y,
+        stride_uv: hf.stride_uv,
+        full_range: hf.full_range,
+        pts_us: hf.pts_us,
+        number: 0u64,
+        y: hf.y,
+        u: hf.u,
+        v: hf.v,
+    }
+}
+
+/// Applies a Gray8 filter op (`0=Invert`, `1=Brighten`, `2=Darken`, `3=Threshold`)
+/// directly to `frame` into tightly packed `dst` (`width * height` bytes).
+/// - YUV420P / GRAY8: zero-copy SIMD pass directly over `frame.y`.
+/// - RGB24 / BGR24: row-wise AVX2 `simd_packed_to_gray8` into a stack row buffer
+///   (zero heap allocation up to 4096px wide), then SIMD filter into `dst`.
+pub fn PureDecodedFrame.render_gray8_op_code(
+    frame: PureDecodedFrame,
+    op_kind: u32,
+    param: u8,
+    mut dst: [u8],
+) -> bool {
+    let w = frame.width
+    let h = frame.height
+    if !pd_dims_valid(w, h) || op_kind > PURE_OP_THRESHOLD {
+        return false
+    }
+    let total = w * h
+    if dst.len() < total {
+        return false
+    }
+
+    if frame.pix_kind == PURE_PIX_YUV420P || frame.pix_kind == PURE_PIX_GRAY8 {
+        if !pd_plane_ok(frame.y.len(), w, h, frame.stride_y) {
+            return false
+        }
+        return pd_apply_gray8_op_code(
+            op_kind,
+            param,
+            frame.y.view_of(),
+            w,
+            h,
+            frame.stride_y,
+            mut dst[0..total],
+            w,
+        )
+    }
+
+    if frame.pix_kind == PURE_PIX_RGB24 || frame.pix_kind == PURE_PIX_BGR24 {
+        let row_bytes = w * 3u64
+        if !pd_plane_ok(frame.y.len(), row_bytes, h, frame.stride_y) {
+            return false
+        }
+        let fmt_code = if frame.pix_kind == PURE_PIX_RGB24 { 1u32 } else { 2u32 }
+        if w <= PD_ROW_STACK_CAP {
+            let row_gray = [0u8; 4096]
+            for y in 0u64..h {
+                let s_off = y * frame.stride_y
+                let d_off = y * w
+                simd_packed_to_gray8(
+                    frame.y.view_of()[s_off..(s_off + row_bytes)],
+                    row_bytes,
+                    w,
+                    1u64,
+                    fmt_code,
+                    mut row_gray[0..w],
+                    w,
+                )
+                let ok = pd_apply_gray8_op_code(
+                    op_kind,
+                    param,
+                    row_gray[0..w],
+                    w,
+                    1u64,
+                    w,
+                    mut dst[d_off..(d_off + w)],
+                    w,
+                )
+                if !ok {
+                    return false
+                }
+            }
+            return true
+        }
+        let row_gray = pd_zero_bytes(w)
+        for y in 0u64..h {
+            let s_off = y * frame.stride_y
+            let d_off = y * w
+            simd_packed_to_gray8(
+                frame.y.view_of()[s_off..(s_off + row_bytes)],
+                row_bytes,
+                w,
+                1u64,
+                fmt_code,
+                mut row_gray.slice_mut(0u64, w),
+                w,
+            )
+            let ok = pd_apply_gray8_op_code(
+                op_kind,
+                param,
+                row_gray.view_of()[0..w],
+                w,
+                1u64,
+                w,
+                mut dst[d_off..(d_off + w)],
+                w,
+            )
+            if !ok {
+                return false
+            }
+        }
+        return true
+    }
+
+    false
+}
+
+/// Applies a typed `FilterOp` (`Invert`, `Brighten`, `Darken`, `Threshold`)
+/// directly to `frame` into tightly packed Gray8 `dst` (`width * height` bytes).
+pub fn PureDecodedFrame.render_gray8_op(
+    frame: PureDecodedFrame,
+    op: FilterOp,
+    mut dst: [u8],
+) -> bool {
+    match op {
+        .Invert => PureDecodedFrame.render_gray8_op_code(frame, PURE_OP_INVERT, 0u8, mut dst),
+        .Brighten { delta } => PureDecodedFrame.render_gray8_op_code(frame, PURE_OP_BRIGHTEN, delta, mut dst),
+        .Darken { delta } => PureDecodedFrame.render_gray8_op_code(frame, PURE_OP_DARKEN, delta, mut dst),
+        .Threshold { cutoff } => PureDecodedFrame.render_gray8_op_code(frame, PURE_OP_THRESHOLD, cutoff, mut dst),
+    }
+}
+
+/// Converts `frame` into tightly packed top-down RGB24 bytes in `dst`
+/// (`width * height * 3` bytes) using Pure-Blood AVX2 SIMD kernels.
+pub fn PureDecodedFrame.render_rgb24(frame: PureDecodedFrame, mut dst: [u8]) -> bool {
+    let w = frame.width
+    let h = frame.height
+    if !pd_dims_valid(w, h) {
+        return false
+    }
+    let needed = w * h * 3u64
+    if dst.len() < needed {
+        return false
+    }
+
+    if frame.pix_kind == PURE_PIX_YUV420P {
+        let cw = (w + 1u64) / 2u64
+        let ch = (h + 1u64) / 2u64
+        if !pd_plane_ok(frame.y.len(), w, h, frame.stride_y)
+            || !pd_plane_ok(frame.u.len(), cw, ch, frame.stride_uv)
+            || !pd_plane_ok(frame.v.len(), cw, ch, frame.stride_uv)
+        {
+            return false
+        }
+        let full = if frame.full_range { 1u32 } else { 0u32 }
+        simd_yuv420p_to_rgb24(
+            frame.y.view_of(),
+            frame.stride_y,
+            frame.u.view_of(),
+            frame.stride_uv,
+            frame.v.view_of(),
+            frame.stride_uv,
+            w,
+            h,
+            full,
+            mut dst[0..needed],
+        )
+        return true
+    }
+
+    if frame.pix_kind == PURE_PIX_GRAY8 {
+        if !pd_plane_ok(frame.y.len(), w, h, frame.stride_y) {
+            return false
+        }
+        simd_packed_to_rgb24(frame.y.view_of(), frame.stride_y, w, h, 5u32, mut dst[0..needed])
+        return true
+    }
+
+    if frame.pix_kind == PURE_PIX_RGB24 {
+        if !pd_plane_ok(frame.y.len(), w * 3u64, h, frame.stride_y) {
+            return false
+        }
+        simd_packed_to_rgb24(frame.y.view_of(), frame.stride_y, w, h, 1u32, mut dst[0..needed])
+        return true
+    }
+
+    if frame.pix_kind == PURE_PIX_BGR24 {
+        if !pd_plane_ok(frame.y.len(), w * 3u64, h, frame.stride_y) {
+            return false
+        }
+        simd_packed_to_rgb24(frame.y.view_of(), frame.stride_y, w, h, 2u32, mut dst[0..needed])
+        return true
+    }
+
+    false
+}
+
+// ============================================================================
+// 3. Pure-Blood Unified Media Decoder (`PureDecoder`)
+// ============================================================================
+
+/// Unified Pure-Blood decoder replacing `decoder.c` across all 4 source kinds:
+/// MP4/MOV (`ctts` B-frames + interleaved audio), Annex-B H.264, raw images
+/// (BMP/PGM/PPM), and live RTSP/TCP H.264 streams.
+pub struct PureDecoder {
+    priv kind: u32
+    priv width_v: u64
+    priv height_v: u64
+    priv audio_pts_v: i64
+    priv frame_count: u64
+    priv file_data: Vec<u8>
+    priv samples: Vec<Mp4Sample>
+    priv sample_index: u64
+    priv eof_sent: bool
+    priv h264: Vec<H264Decoder>
+    priv rtsp: Vec<PureRtspClient>
+    priv primed: Vec<PureDecodedFrame>
+}
+
+priv fn pd_empty_decoder(kind: u32) -> PureDecoder {
+    PureDecoder {
+        kind,
+        width_v: 0u64,
+        height_v: 0u64,
+        audio_pts_v: PTS_UNKNOWN,
+        frame_count: 0u64,
+        file_data: Vec.new<u8>(),
+        samples: Vec.new<Mp4Sample>(),
+        sample_index: 0u64,
+        eof_sent: false,
+        h264: Vec.new<H264Decoder>(),
+        rtsp: Vec.new<PureRtspClient>(),
+        primed: Vec.new<PureDecodedFrame>(),
+    }
+}
+
+priv fn pd_merge_mp4_samples(vsamples: Vec<Mp4Sample>, asamples: Vec<Mp4Sample>) -> Vec<Mp4Sample> {
+    let vn = vsamples.len()
+    let an = asamples.len()
+    let merged = Vec.with_capacity<Mp4Sample>(vn + an)
+    let vi = 0u64
+    let ai = 0u64
+    while vi < vn && ai < an {
+        if vsamples[vi].offset <= asamples[ai].offset {
+            merged.push(vsamples[vi])
+            vi += 1u64
+        } else {
+            merged.push(asamples[ai])
+            ai += 1u64
+        }
+    }
+    while vi < vn {
+        merged.push(vsamples[vi])
+        vi += 1u64
+    }
+    while ai < an {
+        merged.push(asamples[ai])
+        ai += 1u64
+    }
+    merged
+}
+
+priv fn pd_decode_one_h264_frame(
+    mut d: PureDecoder,
+    cancel_flag: std.sync.Atomic<bool>,
+    audio_out: std.sync.Atomic<i64>,
+    check_dims: bool,
+    rtsp_deadline_ns: u64,
+) -> (i32, Option<PureDecodedFrame>) needs { std.os.Libc, std.sys.ProcSys, std.sys.Stdio } {
+    if d.h264.len() == 0u64 {
+        return (0i32, .None)
+    }
+    loop {
+        if cancel_flag.load(std.sync.Ordering.Relaxed) {
+            return (-1i32, .None)
+        }
+        if is_sig_interrupted() {
+            return (0i32, .None)
+        }
+
+        if move d.h264[0].pop_frame() is .Some(hf) {
+            let frame = pd_frame_from_h264(move hf)
+            if check_dims && (frame.width != d.width_v || frame.height != d.height_v) {
+                std.sys.Stdio.eprintln("frame size changed: Invalid argument")
+                return (-1i32, .None)
+            }
+            return (1i32, .Some(move frame))
+        }
+
+        if d.kind == PD_SRC_MP4 || d.kind == PD_SRC_ANNEXB {
+            let sent = false
+            while d.sample_index < d.samples.len() {
+                let s = d.samples[d.sample_index]
+                d.sample_index += 1u64
+                if (s.flags & SAMPLE_FLAG_AUDIO) != 0u32 {
+                    d.audio_pts_v = s.pts_us
+                    audio_out.store(s.pts_us, std.sync.Ordering.Release)
+                    continue
+                }
+                let sz_u64 = s.size.to_u64()
+                if s.offset > d.file_data.len() || sz_u64 > d.file_data.len() - s.offset {
+                    std.sys.Stdio.eprintln("sample bounds: Invalid data found when processing input")
+                    return (-1i32, .None)
+                }
+                let pkt = d.file_data.view_of()[s.offset..(s.offset + sz_u64)]
+                let is_annexb = (s.flags & SAMPLE_FLAG_ANNEXB) != 0u32
+                let rc = d.h264[0].push_packet(pkt, s.pts_us, is_annexb)
+                if rc < 0i32 {
+                    if cancel_flag.load(std.sync.Ordering.Relaxed) {
+                        return (-1i32, .None)
+                    }
+                    if is_sig_interrupted() {
+                        return (0i32, .None)
+                    }
+                    std.sys.Stdio.eprintln("send packet: Invalid data found when processing input")
+                    return (-1i32, .None)
+                }
+                sent = true
+                break
+            }
+            if !sent {
+                if !d.eof_sent {
+                    d.eof_sent = true
+                    d.h264[0].flush()
+                } else {
+                    return (0i32, .None)
+                }
+            }
+        } else if d.kind == PD_SRC_RTSP {
+            if d.rtsp.len() == 0u64 {
+                return (-2i32, .None)
+            }
+            let now = std.perf.now_ns()
+            if now >= rtsp_deadline_ns {
+                if cancel_flag.load(std.sync.Ordering.Relaxed) {
+                    return (-1i32, .None)
+                }
+                if is_sig_interrupted() {
+                    return (0i32, .None)
+                }
+                std.sys.Stdio.eprintln("read timeout: Connection timed out")
+                return (-2i32, .None)
+            }
+            let rem_ms = (rtsp_deadline_ns - now) / 1_000_000u64 + 1u64
+            let au_opt = d.rtsp[0].read_next_au(rem_ms, cancel_flag)
+            let .Some((au, pts_us)) = move au_opt else {
+                if cancel_flag.load(std.sync.Ordering.Relaxed) {
+                    return (-1i32, .None)
+                }
+                if is_sig_interrupted() {
+                    return (0i32, .None)
+                }
+                std.sys.Stdio.eprintln("read rtsp: End of file or timeout")
+                return (-2i32, .None)
+            }
+            // Live streams may join mid-GOP before the first SPS/PPS/IDR;
+            // skip pre-IDR/corrupt access units cleanly until an IDR arrives.
+            let _ = d.h264[0].push_packet(au.view_of(), pts_us, true)
+        } else {
+            return (0i32, .None)
+        }
+    }
+}
+
+priv fn pd_print_banner(codec_name: str, w: u64, h: u64) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("codec=$codec_name width=$w height=$h decoder=cpu\n")?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: failed to write decoder banner to stdout")
+    }
+}
+
+priv fn pd_open_rtsp(
+    url: str,
+    cancel_flag: std.sync.Atomic<bool>,
+) -> Option<PureDecoder> needs { std.sys.Net, std.sys.Dns, std.os.Libc, std.sys.ProcSys, std.sys.Stdio } {
+    let open_deadline_ns = deadline_from_ms(PD_RTSP_OPEN_TIMEOUT_MS)
+    let client_opt: Option<PureRtspClient> = try {
+        .Some(PureRtspClient.open(url, PD_RTSP_OPEN_TIMEOUT_MS, cancel_flag)?)
+    } catch {
+        StreamError {} => .None
+    }
+    let .Some(client) = move client_opt else {
+        std.sys.Stdio.eprintln("connect rtsp: Connection failed or timed out")
+        return .None
+    }
+
+    if client.codec_id() != 1u64 {
+        client.close()
+        std.sys.Stdio.eprintln("open decoder: Unsupported RTSP video codec")
+        return .None
+    }
+
+    let h264 = H264Decoder.new()
+    if client.extradata().len() > 0u64 {
+        let _ = h264.configure_annexb(client.extradata())
+    }
+
+    let d = pd_empty_decoder(PD_SRC_RTSP)
+    d.h264.push(move h264)
+    d.rtsp.push(move client)
+
+    let dummy_audio = std.sync.Atomic.new<i64>(PTS_UNKNOWN)
+    let (dr, frame_opt) = pd_decode_one_h264_frame(mut d, cancel_flag, dummy_audio, false, open_deadline_ns)
+    if dr != 1i32 {
+        d.close()
+        std.sys.Stdio.eprintln("prime rtsp frame: Connection timed out")
+        return .None
+    }
+    let .Some(frame) = move frame_opt else {
+        d.close()
+        return .None
+    }
+    if !pd_dims_valid(frame.width, frame.height) {
+        d.close()
+        std.sys.Stdio.eprintln("unsupported dimensions: Invalid argument")
+        return .None
+    }
+    d.width_v = frame.width
+    d.height_v = frame.height
+    d.primed.push(move frame)
+
+    pd_print_banner("h264", d.width_v, d.height_v)
+    .Some(move d)
+}
+
+priv fn pd_open_mp4(move file_data: Vec<u8>) -> Option<PureDecoder> needs { std.sys.Stdio } {
+    let (rc, vid, aud) = mp4_parse_tracks(file_data.view_of())
+    if rc < 0i32 || !vid.valid {
+        std.sys.Stdio.eprintln("parse mp4: Invalid data found when processing input")
+        return .None
+    }
+    if vid.codec_id != DEMUX_CODEC_H264 {
+        std.sys.Stdio.eprintln("open decoder: Unsupported video codec (only H.264 supported)")
+        return .None
+    }
+    if !pd_dims_valid(vid.width, vid.height) {
+        std.sys.Stdio.eprintln("unsupported dimensions: Invalid argument")
+        return .None
+    }
+    let aud_count = if aud.valid { aud.sample_count } else { 0u64 }
+    let total = vid.sample_count + aud_count
+    if total == 0u64 || total > PD_MAX_SAMPLES {
+        std.sys.Stdio.eprintln("parse mp4: Invalid sample count")
+        return .None
+    }
+
+    let vsamples = Vec.with_capacity<Mp4Sample>(vid.sample_count)
+    if mp4_build_track_samples(file_data.view_of(), vid, false, mut vsamples) < 0i32 {
+        std.sys.Stdio.eprintln("parse mp4: Invalid video sample table")
+        return .None
+    }
+    sort_samples_by_offset(mut vsamples)
+
+    let asamples = Vec.with_capacity<Mp4Sample>(aud_count)
+    if aud.valid && aud_count > 0u64 {
+        if mp4_build_track_samples(file_data.view_of(), aud, true, mut asamples) < 0i32 {
+            std.sys.Stdio.eprintln("parse mp4: Invalid audio sample table")
+            return .None
+        }
+        sort_samples_by_offset(mut asamples)
+    }
+
+    let h264 = H264Decoder.new()
+    if vid.extra_len > 0u64 {
+        if vid.extra_start > file_data.len() || vid.extra_len > file_data.len() - vid.extra_start {
+            std.sys.Stdio.eprintln("open decoder: Truncated avcC extradata")
+            return .None
+        }
+        let extra = file_data.view_of()[vid.extra_start..(vid.extra_start + vid.extra_len)]
+        if !h264.configure_avcc(extra) {
+            std.sys.Stdio.eprintln("open decoder: Invalid avcC extradata")
+            return .None
+        }
+    }
+
+    let d = pd_empty_decoder(PD_SRC_MP4)
+    d.width_v = vid.width
+    d.height_v = vid.height
+    d.file_data = file_data
+    d.samples = pd_merge_mp4_samples(vsamples, asamples)
+    d.h264.push(move h264)
+
+    pd_print_banner("h264", d.width_v, d.height_v)
+    .Some(move d)
+}
+
+priv fn pd_open_annexb(
+    url: str,
+    move file_data: Vec<u8>,
+    cancel_flag: std.sync.Atomic<bool>,
+) -> Option<PureDecoder> needs { std.os.Libc, std.sys.ProcSys, std.sys.Stdio } {
+    if url.ends_with(".hevc") || url.ends_with(".265") {
+        std.sys.Stdio.eprintln("open decoder: Unsupported HEVC Annex-B stream")
+        return .None
+    }
+
+    let dummy_off = [0u64; 1]
+    let dummy_sz = [0u32; 1]
+    let dummy_fl = [0u32; 1]
+    let n_aus_i64 = annexb_scan_aus(
+        file_data.view_of(),
+        false,
+        false,
+        mut dummy_off[0..0],
+        mut dummy_sz[0..0],
+        mut dummy_fl[0..0],
+    )
+    if n_aus_i64 <= 0i64 || n_aus_i64.to_u64() > PD_MAX_SAMPLES {
+        std.sys.Stdio.eprintln("parse annexb: Invalid data found when processing input")
+        return .None
+    }
+    let n_aus = n_aus_i64.to_u64()
+    let offs = Vec.with_capacity<u64>(n_aus)
+    let szs = Vec.with_capacity<u32>(n_aus)
+    let fls = Vec.with_capacity<u32>(n_aus)
+    for _ in 0u64..n_aus {
+        offs.push(0u64)
+        szs.push(0u32)
+        fls.push(0u32)
+    }
+    let parsed = annexb_scan_aus(
+        file_data.view_of(),
+        false,
+        true,
+        mut offs.slice_mut(0u64, n_aus),
+        mut szs.slice_mut(0u64, n_aus),
+        mut fls.slice_mut(0u64, n_aus),
+    )
+    if parsed <= 0i64 {
+        std.sys.Stdio.eprintln("parse annexb: Invalid data found when processing input")
+        return .None
+    }
+
+    let count = parsed.to_u64()
+    let samples = Vec.with_capacity<Mp4Sample>(count)
+    for i in 0u64..count {
+        let ts = (i * 33_333u64).to_i64()
+        samples.push(Mp4Sample {
+            offset: offs[i],
+            size: szs[i],
+            flags: fls[i] | SAMPLE_FLAG_ANNEXB,
+            pts_us: ts,
+            dts_us: ts,
+        })
+    }
+
+    let d = pd_empty_decoder(PD_SRC_ANNEXB)
+    d.file_data = file_data
+    d.samples = samples
+    d.h264.push(H264Decoder.new())
+
+    let dummy_audio = std.sync.Atomic.new<i64>(PTS_UNKNOWN)
+    let (dr, frame_opt) = pd_decode_one_h264_frame(mut d, cancel_flag, dummy_audio, false, 0u64)
+    if dr != 1i32 {
+        std.sys.Stdio.eprintln("prime annexb frame: Invalid data found when processing input")
+        return .None
+    }
+    let .Some(frame) = move frame_opt else {
+        return .None
+    }
+    if !pd_dims_valid(frame.width, frame.height) {
+        std.sys.Stdio.eprintln("unsupported dimensions: Invalid argument")
+        return .None
+    }
+    d.width_v = frame.width
+    d.height_v = frame.height
+    d.primed.push(move frame)
+
+    pd_print_banner("h264", d.width_v, d.height_v)
+    .Some(move d)
+}
+
+priv fn pd_open_raw_image(file_data: Vec<u8>) -> Option<PureDecoder> needs { std.sys.Stdio } {
+    let (rc, info) = raw_image_parse_info(file_data.view_of())
+    if rc < 0i32 {
+        std.sys.Stdio.eprintln("parse image: Invalid data found when processing input")
+        return .None
+    }
+    if !pd_dims_valid(info.width, info.height) {
+        std.sys.Stdio.eprintln("unsupported dimensions: Invalid argument")
+        return .None
+    }
+
+    let pix_kind = PURE_PIX_GRAY8
+    let codec_name = "pgm"
+    let bpp = 1u64
+    if info.codec_id == DEMUX_CODEC_RAW_BGR24 {
+        pix_kind = PURE_PIX_BGR24
+        codec_name = "bmp"
+        bpp = 3u64
+    } else if info.codec_id == DEMUX_CODEC_RAW_RGB24 {
+        pix_kind = PURE_PIX_RGB24
+        codec_name = "ppm"
+        bpp = 3u64
+    } else if info.codec_id != DEMUX_CODEC_RAW_GRAY8 {
+        std.sys.Stdio.eprintln("parse image: Unsupported raw image format")
+        return .None
+    }
+
+    let total = info.width * info.height * bpp
+    let pixels = pd_zero_bytes(total)
+    if raw_image_decode_into(file_data.view_of(), info, mut pixels.slice_mut(0u64, total)) < 0i32 {
+        std.sys.Stdio.eprintln("decode image: Invalid data found when processing input")
+        return .None
+    }
+
+    let frame = PureDecodedFrame {
+        pix_kind,
+        width: info.width,
+        height: info.height,
+        stride_y: info.width * bpp,
+        stride_uv: 0u64,
+        full_range: true,
+        pts_us: 0i64,
+        number: 0u64,
+        y: pixels,
+        u: Vec.new<u8>(),
+        v: Vec.new<u8>(),
+    }
+
+    let d = pd_empty_decoder(PD_SRC_RAW_IMAGE)
+    d.width_v = info.width
+    d.height_v = info.height
+    d.primed.push(move frame)
+
+    pd_print_banner(codec_name, d.width_v, d.height_v)
+    .Some(move d)
+}
+
+/// Opens a Pure-Blood decoder for a local file (MP4/MOV, Annex-B `.h264`,
+/// `.bmp`/`.pgm`/`.ppm`) or live `rtsp://` stream.
+/// Rejects `cuda != 0` explicitly without falling back to CPU.
+pub fn PureDecoder.open(
+    url: str,
+    cuda: u32,
+    cancel_flag: std.sync.Atomic<bool>,
+) -> Option<PureDecoder> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.os.Libc, std.sys.ProcSys, std.sys.Stdio } {
+    let url_b: [u8] = url
+    if url_b.len() == 0u64 || url_b.len() >= 1024u64 {
+        std.sys.Stdio.eprintln("input: Invalid argument")
+        return .None
+    }
+    for i in 0u64..url_b.len() {
+        if url_b[i] == 0u8 {
+            std.sys.Stdio.eprintln("input: Invalid argument")
+            return .None
+        }
+    }
+    if cuda != 0u32 {
+        std.sys.Stdio.eprintln("initialize CUDA decoder: Function not implemented")
+        return .None
+    }
+
+    if url.starts_with("rtsp://") {
+        return pd_open_rtsp(url, cancel_flag)
+    }
+
+    let file_data_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(url)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(file_data) = move file_data_opt else {
+        std.sys.Stdio.eprintln("open input: Failed to read input file")
+        return .None
+    }
+    if file_data.len() == 0u64 {
+        std.sys.Stdio.eprintln("open input: Empty input file")
+        return .None
+    }
+
+    let probe = demux_probe(file_data.view_of())
+    if probe == DEMUX_FMT_MP4 {
+        return pd_open_mp4(move file_data)
+    }
+    if probe == DEMUX_FMT_ANNEXB {
+        return pd_open_annexb(url, move file_data, cancel_flag)
+    }
+    if probe == DEMUX_FMT_BMP || probe == DEMUX_FMT_PGM || probe == DEMUX_FMT_PPM {
+        return pd_open_raw_image(file_data)
+    }
+
+    std.sys.Stdio.eprintln("probe input: Invalid data found when processing input")
+    .None
+}
+
+pub fn PureDecoder.width(d: PureDecoder) -> u64 { d.width_v }
+pub fn PureDecoder.height(d: PureDecoder) -> u64 { d.height_v }
+pub fn PureDecoder.audio_pts_us(d: PureDecoder) -> i64 { d.audio_pts_v }
+
+/// Decodes and returns the next frame with status codes matching `decoder.c`:
+///   `1`  = frame ready (`.Some(frame)`)
+///   `0`  = clean EOF or SIGINT/SIGTERM (`.None`)
+///   `-1` = fatal decode error, cancellation, or mid-stream resolution change (`.None`)
+///   `-2` = retryable RTSP read error, timeout, or peer EOF (`.None`)
+pub fn PureDecoder.next_frame(
+    mut d: PureDecoder,
+    cancel_flag: std.sync.Atomic<bool>,
+    audio_out: std.sync.Atomic<i64>,
+) -> (i32, Option<PureDecodedFrame>) needs { std.os.Libc, std.sys.ProcSys, std.sys.Stdio } {
+    if cancel_flag.load(std.sync.Ordering.Relaxed) {
+        return (-1i32, .None)
+    }
+    if is_sig_interrupted() {
+        return (0i32, .None)
+    }
+
+    if move d.primed.try_pop() is .Some(frame) {
+        if frame.width != d.width_v || frame.height != d.height_v {
+            std.sys.Stdio.eprintln("frame size changed: Invalid argument")
+            return (-1i32, .None)
+        }
+        d.frame_count += 1u64
+        frame.number = d.frame_count
+        return (1i32, .Some(move frame))
+    }
+
+    if d.kind == PD_SRC_RAW_IMAGE || d.kind == PD_SRC_NONE {
+        return (0i32, .None)
+    }
+
+    let rtsp_deadline_ns = if d.kind == PD_SRC_RTSP {
+        deadline_from_ms(PD_RTSP_READ_TIMEOUT_MS)
+    } else {
+        0u64
+    }
+    let (rc, frame_opt) = pd_decode_one_h264_frame(mut d, cancel_flag, audio_out, true, rtsp_deadline_ns)
+    if rc == 1i32 {
+        if move frame_opt is .Some(frame) {
+            d.frame_count += 1u64
+            frame.number = d.frame_count
+            return (1i32, .Some(move frame))
+        }
+    }
+    (rc, .None)
+}
+
+/// Sends RTSP `TEARDOWN` (when live) and releases decoder resources.
+pub fn PureDecoder.close(mut d: PureDecoder) needs { std.os.Libc, std.sys.ProcSys } {
+    if d.rtsp.len() > 0u64 {
+        d.rtsp[0].close()
+        d.rtsp.clear()
+    }
+    d.primed.clear()
+    d.h264.clear()
+    d.samples.clear()
+    d.file_data.clear()
+    d.kind = PD_SRC_NONE
+}
+
+// ============================================================================
+// 4. Bounded `DecodedFrameEdge` Helper
+// ============================================================================
+
+/// Bounded channel helper for producer/consumer overlap of `PureDecodedFrame`
+/// values across threads, supporting `--latest` stale-frame dropping identically
+/// to `SlotEdge.publish`.
+@derive(Copy)
+pub struct DecodedFrameEdge {}
+
+pub fn DecodedFrameEdge.open(cap: u64) -> std.sync.Channel<PureDecodedFrame> {
+    let eff_cap = if cap == 0u64 { 1u64 } else { cap }
+    std.sync.Channel.new<PureDecodedFrame>(eff_cap)
+}
+
+/// Publishes a decoded frame downstream. In `latest` mode, drops any unconsumed
+/// stale frame already waiting in `ready` before enqueueing `frame`.
+pub fn DecodedFrameEdge.publish(
+    latest: bool,
+    ready: std.sync.Channel<PureDecodedFrame>,
+    move frame: PureDecodedFrame,
+) -> bool {
+    if latest {
+        while ready.try_recv() is .Ok(_) {}
+    }
+    ready.send(move frame) is .Ok(_)
+}
+
+pub fn DecodedFrameEdge.recv(ready: std.sync.Channel<PureDecodedFrame>) -> Option<PureDecodedFrame> {
+    match move (try ready.recv()) {
+        .Ok(frame) => .Some(frame),
+        .Err(_) => .None,
+    }
+}
+
+pub fn DecodedFrameEdge.close(ready: std.sync.Channel<PureDecodedFrame>) {
+    std.sync.Channel.close(ready)
+}
+
+pub fn DecodedFrameEdge.release(move ready: std.sync.Channel<PureDecodedFrame>) {
+    std.sync.Channel.release(move ready)
+}
+
+// ============================================================================
+// 5. Unit & Integration Tests
+// ============================================================================
+
+priv fn pd_test_abs_diff_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+test "pure_decoder decodes real person-bicycle-car-detection.mp4 and renders gray8 ops and rgb24" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        provide { std.sys.Stdio = std.sys.Stdio.Null } {
+            let sample = ".deps/samples/person-bicycle-car-detection.mp4"
+            if !(std.sys.Fs.exists(sample) ?? false) {
+                return
+            }
+            let cancel = std.sync.Atomic.new<bool>(false)
+            let audio_pts = std.sync.Atomic.new<i64>(PTS_UNKNOWN)
+
+            let .Some(dec) = PureDecoder.open(sample, 0u32, cancel) else {
+                assert false
+                return
+            }
+            assert dec.width() == 768u64 && dec.height() == 432u64
+
+            let w = dec.width()
+            let h = dec.height()
+            let gray_inv = pd_zero_bytes(w * h)
+            let gray_lit = pd_zero_bytes(w * h)
+            let gray_dim = pd_zero_bytes(w * h)
+            let gray_thr = pd_zero_bytes(w * h)
+            let rgb = pd_zero_bytes(w * h * 3u64)
+
+            let decoded = 0u64
+            for _ in 0u64..8u64 {
+                let (rc, fopt) = dec.next_frame(cancel, audio_pts)
+                assert rc == 1i32
+                let .Some(frame) = move fopt else {
+                    assert false
+                    return
+                }
+                decoded += 1u64
+                assert frame.pix_kind == PURE_PIX_YUV420P
+                assert frame.width == 768u64 && frame.height == 432u64
+                assert frame.number == decoded
+
+                assert frame.render_gray8_op(.Invert, mut gray_inv.slice_mut(0u64, w * h))
+                assert frame.render_gray8_op(.Brighten { delta: 20u8 }, mut gray_lit.slice_mut(0u64, w * h))
+                assert frame.render_gray8_op(.Darken { delta: 20u8 }, mut gray_dim.slice_mut(0u64, w * h))
+                assert frame.render_gray8_op(.Threshold { cutoff: 128u8 }, mut gray_thr.slice_mut(0u64, w * h))
+                assert frame.render_rgb24(mut rgb.slice_mut(0u64, w * h * 3u64))
+
+                // Spot-check exact SIMD filter results against frame luma plane.
+                let y0 = frame.y[0]
+                assert gray_inv[0] == (255u8 - y0)
+                assert gray_lit[0] == (if y0 > 235u8 { 255u8 } else { y0 + 20u8 })
+                assert gray_dim[0] == (if y0 < 20u8 { 0u8 } else { y0 - 20u8 })
+                assert gray_thr[0] == (if y0 >= 128u8 { 255u8 } else { 0u8 })
+
+                // Ensure RGB24 frame has real non-zero scene energy.
+                let sum = 0u64
+                for k in 0u64..1024u64 {
+                    sum += rgb[k].to_u64()
+                }
+                assert sum > 0u64
+            }
+            assert decoded == 8u64
+            dec.close()
+        }
+    }
+}
+
+test "pure_decoder decodes synthetic 24-bit white BMP, PGM, and PPM with exact invert and EOF" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        provide { std.sys.Stdio = std.sys.Stdio.Null } {
+            let cancel = std.sync.Atomic.new<bool>(false)
+            let audio_pts = std.sync.Atomic.new<i64>(PTS_UNKNOWN)
+
+            // 1. Synthetic 64x48 white 24-bit BMP -> render_gray8_op(.Invert) must be all 0u8.
+            let bmp_path = "/tmp/bloodstream_pd_test_white.bmp"
+            let bmp_bytes = test_build_bmp24(64u64, 48u64, false, 255u8, 255u8, 255u8)
+            std.sys.Fs.write(bmp_path, bmp_bytes)?
+            defer { std.sys.Fs.remove(bmp_path) ?? () }
+
+            let .Some(dec) = PureDecoder.open(bmp_path, 0u32, cancel) else {
+                assert false
+                return
+            }
+            assert dec.width() == 64u64 && dec.height() == 48u64
+            assert dec.audio_pts_us() == PTS_UNKNOWN
+
+            let (rc1, f1_opt) = dec.next_frame(cancel, audio_pts)
+            assert rc1 == 1i32
+            let .Some(f1) = move f1_opt else {
+                assert false
+                return
+            }
+            assert f1.pix_kind == PURE_PIX_BGR24 && f1.number == 1u64 && f1.pts_us == 0i64
+
+            let gray = pd_zero_bytes(64u64 * 48u64)
+            for i in 0u64..gray.len() { gray[i] = 99u8 }
+            assert f1.render_gray8_op(.Invert, mut gray.slice_mut(0u64, 64u64 * 48u64))
+            for i in 0u64..gray.len() {
+                assert gray[i] == 0u8
+            }
+
+            let rgb = pd_zero_bytes(64u64 * 48u64 * 3u64)
+            assert f1.render_rgb24(mut rgb.slice_mut(0u64, 64u64 * 48u64 * 3u64))
+            for i in 0u64..rgb.len() {
+                assert rgb[i] == 255u8
+            }
+
+            // Frame 2 must be clean EOF (0).
+            let (rc2, f2_opt) = dec.next_frame(cancel, audio_pts)
+            assert rc2 == 0i32 && f2_opt is .None
+            dec.close()
+
+            // 2. Binary P5 PGM & P6 PPM smoke checks.
+            let pgm_path = "/tmp/bloodstream_pd_test_gray.pgm"
+            let pgm_bytes = Vec.with_capacity_u8(32u64)
+            pgm_bytes.push_str("P5\n4 2\n255\n")
+            for i in 0u64..8u64 { pgm_bytes.push((i * 30u64).to_u8()) }
+            std.sys.Fs.write(pgm_path, pgm_bytes)?
+            defer { std.sys.Fs.remove(pgm_path) ?? () }
+
+            let .Some(d_pgm) = PureDecoder.open(pgm_path, 0u32, cancel) else {
+                assert false
+                return
+            }
+            assert d_pgm.width() == 4u64 && d_pgm.height() == 2u64
+            let (prc, pf_opt) = d_pgm.next_frame(cancel, audio_pts)
+            assert prc == 1i32
+            let .Some(pf) = move pf_opt else { assert false; return }
+            assert pf.pix_kind == PURE_PIX_GRAY8
+            let pg_out = [0u8; 8]
+            assert pf.render_gray8_op(.Invert, mut pg_out)
+            assert pg_out[0] == 255u8 && pg_out[1] == 225u8
+            let prgb = [0u8; 24]
+            assert pf.render_rgb24(mut prgb)
+            assert prgb[3] == 30u8 && prgb[4] == 30u8 && prgb[5] == 30u8
+            d_pgm.close()
+
+            let ppm_path = "/tmp/bloodstream_pd_test_rgb.ppm"
+            let ppm_bytes = Vec.with_capacity_u8(32u64)
+            ppm_bytes.push_str("P6\n2 1\n255\n")
+            ppm_bytes.push_bytes([10u8, 20u8, 30u8, 255u8, 255u8, 255u8])
+            std.sys.Fs.write(ppm_path, ppm_bytes)?
+            defer { std.sys.Fs.remove(ppm_path) ?? () }
+
+            let .Some(d_ppm) = PureDecoder.open(ppm_path, 0u32, cancel) else {
+                assert false
+                return
+            }
+            assert d_ppm.width() == 2u64 && d_ppm.height() == 1u64
+            let (pprc, ppf_opt) = d_ppm.next_frame(cancel, audio_pts)
+            assert pprc == 1i32
+            let .Some(ppf) = move ppf_opt else { assert false; return }
+            assert ppf.pix_kind == PURE_PIX_RGB24
+            let pprgb = [0u8; 6]
+            assert ppf.render_rgb24(mut pprgb)
+            assert pprgb == [10u8, 20u8, 30u8, 255u8, 255u8, 255u8]
+            let ppgray = [0u8; 2]
+            assert ppf.render_gray8_op(.Invert, mut ppgray)
+            assert ppgray[1] == 0u8
+            d_ppm.close()
+        }
+    }
+}
+
+test "pure_decoder round-trips Pure-Blood H264Encoder + mp4_mux MP4 file" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        provide { std.sys.Stdio = std.sys.Stdio.Null } {
+            let mp4_path = "/tmp/bloodstream_pd_roundtrip_64x48.mp4"
+            let w = 64u32
+            let h = 48u32
+            let mw = PureMp4Writer.open(mp4_path, w, h, 30u32)?
+            defer { std.sys.Fs.remove(mp4_path) ?? () }
+
+            let rgb_in = pd_zero_bytes(w.to_u64() * h.to_u64() * 3u64)
+            for f in 0u64..4u64 {
+                let val = (40u64 + f * 50u64).to_u8()
+                for p in 0u64..(w.to_u64() * h.to_u64()) {
+                    rgb_in[p * 3u64] = val
+                    rgb_in[p * 3u64 + 1u64] = val
+                    rgb_in[p * 3u64 + 2u64] = val
+                }
+                assert mw.push_rgb24(rgb_in.view_of(), (f * 33_333u64).to_i64())
+            }
+            assert mw.close()
+
+            let cancel = std.sync.Atomic.new<bool>(false)
+            let audio_pts = std.sync.Atomic.new<i64>(PTS_UNKNOWN)
+            let .Some(dec) = PureDecoder.open(mp4_path, 0u32, cancel) else {
+                assert false
+                return
+            }
+            assert dec.width() == 64u64 && dec.height() == 48u64
+            assert dec.audio_pts_us() == PTS_UNKNOWN
+
+            let rgb_out = pd_zero_bytes(w.to_u64() * h.to_u64() * 3u64)
+            let gray_out = pd_zero_bytes(w.to_u64() * h.to_u64())
+            let seen = 0u64
+            loop {
+                let (rc, fopt) = dec.next_frame(cancel, audio_pts)
+                if rc == 0i32 { break }
+                assert rc == 1i32
+                let .Some(frame) = move fopt else { assert false; return }
+                assert frame.width == 64u64 && frame.height == 48u64
+                assert frame.render_rgb24(mut rgb_out.slice_mut(0u64, w.to_u64() * h.to_u64() * 3u64))
+                assert frame.render_gray8_op(.Invert, mut gray_out.slice_mut(0u64, w.to_u64() * h.to_u64()))
+                let expected = (40u64 + seen * 50u64).to_u8()
+                // Uniform neutral gray frame survives H.264 QP=26 + BT.601 round-trip tightly.
+                assert pd_test_abs_diff_u8(rgb_out[0], expected) <= 12u8
+                assert pd_test_abs_diff_u8(rgb_out[1], expected) <= 12u8
+                assert pd_test_abs_diff_u8(rgb_out[2], expected) <= 12u8
+                seen += 1u64
+            }
+            assert seen == 4u64
+            dec.close()
+        }
+    }
+}
+
+test "pure_decoder rejects cuda=1 cleanly without trapping" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        provide { std.sys.Stdio = std.sys.Stdio.Null } {
+            let cancel = std.sync.Atomic.new<bool>(false)
+            let res = PureDecoder.open("/tmp/nonexistent_or_valid.mp4", 1u32, cancel)
+            assert res is .None
+        }
+    }
+}
+
+test "pure_decoder detects Annex-B mid-stream resolution change cleanly" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        provide { std.sys.Stdio = std.sys.Stdio.Null } {
+            let h264_path = "/tmp/bloodstream_pd_resize.h264"
+            let enc1 = H264Encoder.new(64u32, 48u32, 30u32, 26i32)
+            let enc2 = H264Encoder.new(32u32, 32u32, 30u32, 26i32)
+            let g1 = pd_zero_bytes(64u64 * 48u64)
+            for i in 0u64..g1.len() { g1[i] = 100u8 }
+            let g2 = pd_zero_bytes(32u64 * 32u64)
+            for i in 0u64..g2.len() { g2[i] = 200u8 }
+
+            let stream = Vec.with_capacity_u8(8192u64)
+            let (au0, _) = enc1.encode_gray8(g1.view_of(), 64u64, true)
+            let (au1, _) = enc1.encode_gray8(g1.view_of(), 64u64, false)
+            let (au2, _) = enc2.encode_gray8(g2.view_of(), 32u64, true)
+            stream.push_bytes(au0.view_of())
+            stream.push_bytes(au1.view_of())
+            stream.push_bytes(au2.view_of())
+            std.sys.Fs.write(h264_path, stream)?
+            defer { std.sys.Fs.remove(h264_path) ?? () }
+
+            let cancel = std.sync.Atomic.new<bool>(false)
+            let audio_pts = std.sync.Atomic.new<i64>(PTS_UNKNOWN)
+            let .Some(dec) = PureDecoder.open(h264_path, 0u32, cancel) else {
+                assert false
+                return
+            }
+            assert dec.width() == 64u64 && dec.height() == 48u64
+            assert dec.audio_pts_us() == PTS_UNKNOWN
+
+            let (r1, f1) = dec.next_frame(cancel, audio_pts)
+            assert r1 == 1i32 && f1 is .Some(_)
+            let (r2, f2) = dec.next_frame(cancel, audio_pts)
+            assert r2 == 1i32 && f2 is .Some(_)
+            let (r3, f3) = dec.next_frame(cancel, audio_pts)
+            assert r3 == -1i32 && f3 is .None
+            dec.close()
+        }
+    }
+}
+
+priv fn pd_test_mk_frame(num: u64) -> PureDecodedFrame {
+    PureDecodedFrame {
+        pix_kind: PURE_PIX_GRAY8,
+        width: 2u64,
+        height: 2u64,
+        stride_y: 2u64,
+        stride_uv: 0u64,
+        full_range: true,
+        pts_us: (num * 1000u64).to_i64(),
+        number: num,
+        y: pd_zero_bytes(4u64),
+        u: Vec.new<u8>(),
+        v: Vec.new<u8>(),
+    }
+}
+
+test "DecodedFrameEdge supports FIFO, latest-drop, and cross-thread portability" {
+    provide { std.tasks.PoolTasks } {
+        let ready = DecodedFrameEdge.open(2u64)
+        defer DecodedFrameEdge.release(move ready)
+
+        // Latest mode drops stale frame 1 when frame 2 is published.
+        assert DecodedFrameEdge.publish(true, ready, pd_test_mk_frame(1u64))
+        assert DecodedFrameEdge.publish(true, ready, pd_test_mk_frame(2u64))
+        let .Some(got) = DecodedFrameEdge.recv(ready) else { assert false; return }
+        assert got.number == 2u64
+
+        // Cross-thread send proves PureDecodedFrame is Portable.
+        scope {
+            let t = fork {
+                DecodedFrameEdge.publish(false, ready, pd_test_mk_frame(9u64))
+            }
+            assert std.tasks.Task.join_ok(move t)
+        }
+        let .Some(cross) = DecodedFrameEdge.recv(ready) else { assert false; return }
+        assert cross.number == 9u64
+        DecodedFrameEdge.close(ready)
+        assert DecodedFrameEdge.recv(ready) is .None
+    }
+}
+
+test "pure_decoder live loopback RTSP/TCP open, decode, retryable EOF (-2), and close" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Stdio = std.sys.Stdio.Null } {
+            let (lraw, port) = test_bind_loopback()?
+            scope {
+                let srv = fork {
+                    let lfd = std.os.from_raw(lraw)
+                    let peer_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lfd)?) } catch { std.sys.IoError { .. } => .None }
+                    if move peer_opt is .Some(peer) {
+                        let enc = H264Encoder.new(64u32, 48u32, 30u32, 26i32)
+                        let extra = enc.extradata_annexb()
+                        let sdp_buf = pd_zero_bytes(4096u64)
+                        let sdp_len = nio_sdp_build_h264(extra.view_of(), mut sdp_buf.slice_mut(0u64, 4096u64))
+
+                        let rx = std.bytes.Bytes.with_capacity(4096u64)
+                        let off = 0u64
+                        let (m1, _) = try { test_read_rtsp_msg(peer, mut rx, mut off)? } catch { std.sys.IoError { .. } => (Vec.new<u8>(), 0u64) }
+                        let c1 = test_extract_cseq(m1.view_of())
+                        let _ = test_send_ok(peer, "RTSP/1.0 200 OK\r\nCSeq: $c1\r\nPublic: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n\r\n")
+
+                        let (m2, _) = try { test_read_rtsp_msg(peer, mut rx, mut off)? } catch { std.sys.IoError { .. } => (Vec.new<u8>(), 0u64) }
+                        let c2 = test_extract_cseq(m2.view_of())
+                        let _ = test_send_ok(peer, "RTSP/1.0 200 OK\r\nCSeq: $c2\r\nContent-Type: application/sdp\r\nContent-Length: $sdp_len\r\n\r\n")
+                        if sdp_len > 0i64 {
+                            let _ = test_send_ok(peer, sdp_buf.view_of()[0..sdp_len.to_u64()])
+                        }
+
+                        let (m3, _) = try { test_read_rtsp_msg(peer, mut rx, mut off)? } catch { std.sys.IoError { .. } => (Vec.new<u8>(), 0u64) }
+                        let c3 = test_extract_cseq(m3.view_of())
+                        let _ = test_send_ok(peer, "RTSP/1.0 200 OK\r\nCSeq: $c3\r\nSession: PDSESS77\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n")
+
+                        let (m4, _) = try { test_read_rtsp_msg(peer, mut rx, mut off)? } catch { std.sys.IoError { .. } => (Vec.new<u8>(), 0u64) }
+                        let c4 = test_extract_cseq(m4.view_of())
+                        let _ = test_send_ok(peer, "RTSP/1.0 200 OK\r\nCSeq: $c4\r\nSession: PDSESS77\r\n\r\n")
+
+                        let gray = pd_zero_bytes(64u64 * 48u64)
+                        let rtp_buf = pd_zero_bytes(65_536u64)
+                        let seq = [1u32]
+                        for fi in 0u64..2u64 {
+                            let v = (60u64 + fi * 80u64).to_u8()
+                            for k in 0u64..gray.len() { gray[k] = v }
+                            let (au, _) = enc.encode_gray8(gray.view_of(), 64u64, fi == 0u64)
+                            let n = nio_rtp_h264_packetize_interleaved(
+                                au.view_of(),
+                                0u32,
+                                96u32,
+                                (fi * 3000u64).to_u32(),
+                                0x1234_5678u32,
+                                1400u32,
+                                mut seq,
+                                mut rtp_buf.slice_mut(0u64, 65_536u64),
+                            )
+                            if n > 0i64 {
+                                let _ = test_send_ok(peer, rtp_buf.view_of()[0..n.to_u64()])
+                            }
+                        }
+                        std.sys.Net.close(move peer) ?? ()
+                    }
+                    std.sys.Net.close(move lfd) ?? ()
+                }
+                defer std.tasks.Task.join_ok(move srv)
+
+                let cancel = std.sync.Atomic.new<bool>(false)
+                let audio_pts = std.sync.Atomic.new<i64>(PTS_UNKNOWN)
+                let url = "rtsp://127.0.0.1:$port/live"
+                let .Some(dec) = PureDecoder.open(url, 0u32, cancel) else {
+                    assert false
+                    return
+                }
+                assert dec.width() == 64u64 && dec.height() == 48u64
+            assert dec.audio_pts_us() == PTS_UNKNOWN
+
+                let (r1, f1_opt) = dec.next_frame(cancel, audio_pts)
+                assert r1 == 1i32 && f1_opt is .Some(_)
+                let (r2, f2_opt) = dec.next_frame(cancel, audio_pts)
+                assert r2 == 1i32 && f2_opt is .Some(_)
+                // Server closed after 2 frames -> retryable -2 for --reconnect.
+                let (r3, f3_opt) = dec.next_frame(cancel, audio_pts)
+                assert r3 == -2i32 && f3_opt is .None
+                dec.close()
+            }
+        }
+    }
+}

@@ -5,51 +5,53 @@
 <h1 align="center">Bloodstream</h1>
 
 <p align="center">
-  <strong>DeepStream-class multi-camera video streaming, AI inference, tracking, and spatial analytics on CPU — written in Pure <a href="https://github.com/anomalyco/blood">Blood</a>.</strong>
+  <strong>100% Pure-Blood CPU video streaming, H.264 codec, AI inference, tracking, and spatial analytics pipeline — written in <a href="https://github.com/anomalyco/blood">Blood</a>.</strong>
 </p>
 
 <p align="center">
-  Zero GC &bull; Zero <code>libonnxruntime</code> for AOT &bull; Zero <code>libavformat</code> / <code>libswscale</code> &bull; Pure-Blood MP4, RTSP/RTP &amp; AVX2 SIMD
+  Zero C &bull; Zero FFmpeg &bull; Zero ONNX Runtime &bull; Zero GC &bull; Links <strong>only <code>libc.so.6</code></strong>
 </p>
 
 ---
 
-Bloodstream is a general-purpose, real-time video processing and AI inference pipeline designed to deliver NVIDIA DeepStream-class workflows on commodity x86-64 CPUs:
+Bloodstream is a general-purpose, real-time video processing and AI inference pipeline written **100.0% in Pure Blood** (67,812 lines of Blood, 0 lines of C) delivering multi-camera video orchestration, neural inference, tracking, OSD, and spatial analytics in a single **3.8 MB** binary with **zero external library dependencies beyond `libc.so.6`**:
 
-- **100% Pure-Blood AOT Inference Engines** — Offline-compile stock ONNX models (YOLOv8, MobileNetV2, SqueezeNet, QDQ/INT8 quantized networks, Vision Transformer / attention blocks) into standalone `.bsy` / `.bsm` binaries and execute them in Pure Blood AVX2 FMA + 256-bit `vpmaddwd` with **no ONNX Runtime, no PyTorch, and no C inference code**.
-- **Full-Color Multi-Camera DeepStream Orchestration** — Concurrent RTSP/file decoding, lockstep `StreamMux` micro-batching with per-camera fault-isolated reconnect, true `B`-frame batched inference, optional `PGIE → SGIE` ROI classification cascades, per-stream ByteTrack + Kalman tracking (`--infer-interval N`), AVX2 `StreamTiler` grid composition, and native-resolution zero-alloc SIMD OSD.
-- **Pure-Blood Spatial Analytics (`nvdsanalytics`-style)** — Zero-allocation polygon/rectangle occupancy & dwell zones (`--zone`) and oriented debounced IN/OUT virtual tripwires (`--line`) with live OSD overlays and PTS-sorted JSONL telemetry.
-- **Direct Production Sinks** — Record playable H.264 `yuv420p` `.mp4` (`+faststart`) via Pure-Blood ISOBMFF muxing (`mp4_mux.blood`), republish live H.264 over RTSP/TCP via Pure-Blood RTSP/SDP/RFC 6184 (`rtsp_proto.blood`), inspect live 24-bit truecolor terminal previews, or benchmark cleanly with `--fakesink`.
-- **Pure-Blood Media Stack (Zero `libavformat`, Zero `libswscale`)** — ISOBMFF MP4/MOV demuxer (`ctts` v0/v1 B-frames, interleaved audio, `co64`), Annex-B H.264/HEVC & BMP/PGM/PPM parsing (`mp4_demux.blood`), `+faststart` MP4 muxer (`mp4_mux.blood`), RTSP/1.0 + SDP + RFC 6184 H.264 RTP packetizer/depacketizer (`rtsp_proto.blood`), and zero-alloc AVX2 `vpmaddwd` YUV↔RGB color conversion (`color_simd.blood`).
+- **100% Pure-Blood H.264 Codec & Media Stack** — Full ITU-T H.264 Baseline/Main/High Profile decoder (`h264_bitstream.blood`, `h264_recon.blood`, `h264_decode.blood`, bit-exact vs FFmpeg), H.264 Constrained Baseline encoder (`h264_encode.blood`), ISOBMFF MP4/MOV demuxer & `+faststart` muxer (`mp4_demux.blood`, `mp4_mux.blood`), RTSP/1.0 + SDP + RFC 6184 H.264 RTP client & publisher (`rtsp_proto.blood`, `native_io.blood`), BMP/PGM/PPM image decoding, and zero-alloc AVX2 `vpmaddwd` YUV↔RGB color conversion (`color_simd.blood`).
+- **100% Pure-Blood ONNX Compiler & AVX2 Inference Engines** — Compile stock `.onnx` models directly with `bloodstream compile` (`onnx_compile.blood`) or run `.onnx` models in-memory with `--onnx` (`pure_onnx_infer.blood`), or execute precompiled `.bsy` / `.bsm` binaries via AVX2 FMA + 256-bit `vpmaddwd` with **no ONNX Runtime, no PyTorch, no Python, and no C inference code**.
+- **Full-Color Multi-Camera Orchestration** — Concurrent RTSP/file decoding, lockstep `StreamMux` micro-batching with per-camera fault-isolated reconnect, true `B`-frame batched inference, optional `PGIE → SGIE` ROI classification cascades, per-stream ByteTrack + Kalman tracking (`--infer-interval N`), AVX2 `StreamTiler` grid composition, and native-resolution zero-alloc SIMD OSD.
+- **Pure-Blood Spatial Analytics** — Zero-allocation polygon/rectangle occupancy & dwell zones (`--zone`) and oriented debounced IN/OUT virtual tripwires (`--line`) with live OSD overlays and PTS-sorted JSONL telemetry.
+- **Direct Production Sinks** — Record playable H.264 `yuv420p` `.mp4` (`+faststart`) via `PureMp4Writer`, republish live H.264 over RTSP/TCP via `PureRtspPublisher`, inspect live 24-bit truecolor terminal previews (`--preview`), or benchmark cleanly with `--fakesink`.
 
-> **Architecture boundary:** Direct ELF dependencies are strictly **3 shared libraries** (`libavcodec`, `libavutil`, `libc`). Thin C FFI is limited to `libavcodec` raw codec frames, POSIX sockets/`mmap`, and optional `dlopen` hooks (`--cuda`, `--onnx`). All MP4/RTSP/RTP/SDP container & protocol handling, YUV↔RGB SIMD color conversion, neural network kernels, tracking, OSD, tiling, muxing, and spatial analytics are 100% Pure Blood.
+> **Zero external dependencies:** `readelf -d ./bloodstream | grep NEEDED` reports strictly **one** shared library: **`libc.so.6`**. Zero C sources, zero `libavcodec`/`libavformat`/`libavutil`/`libswscale`, zero `libx264`, zero `libonnxruntime`, and pure MIT licensing throughout.
 
 ---
 
 ## Architecture
 
 ```
- Camera 0..N (RTSP / MP4) ──► Concurrent Decoders (FFmpeg FFI, fault-isolated --reconnect)
-                                       │
-                                       ▼  (Linear Video<Gray8 | Rgb24> via FramePool<F>)
-                              StreamMux (lockstep unique-stream micro-batching)
-                                       │
-                                       ▼
-                        Batched PGIE (Pure-Blood AOT: .bsy / .bsm)
-                       ├── --infer-interval N (full infer every Nth frame)
-                       ├── --sgie MODEL.bsm (zero-alloc ROI crop classifier)
-                       └── Per-Stream ByteTrack + Kalman prediction (<50 µs skipped frames)
-                                       │
-                                       ▼
-                      Pure-Blood Analytics (polygon --zone + tripwire --line)
-                                       │
-                                       ▼
-                AVX2 StreamTiler (1x2 / 2x2 / 3x3 / 4x4) + Zero-Alloc SIMD OSD
-                                       │
-          ┌────────────────────────────┼────────────────────────────┐
-          ▼                            ▼                            ▼
-  Native H.264 MP4             Live H.264 RTSP               Preview / JSONL / Fake
- (--sink file:out.mp4)       (--sink rtsp://...)           (--preview / --infer-log)
+ Camera 0..N (RTSP / MP4 / Annex-B / BMP/PGM/PPM)
+                       │
+                       ▼  Pure-Blood PureDecoder (mp4_demux + rtsp_proto + h264_decode)
+                       │  Linear Video<Gray8 | Rgb24> via FramePool<F>
+                       ▼
+              StreamMux (lockstep unique-stream micro-batching)
+                       │
+                       ▼
+      Pure-Blood AI Engine (--onnx in-memory | --aot .bsy / .bsm | bloodstream compile)
+     ├── --infer-interval N (full infer every Nth frame)
+     ├── --sgie MODEL.bsm (zero-alloc ROI crop classifier)
+     └── Per-Stream ByteTrack + Kalman prediction (<50 µs skipped frames)
+                       │
+                       ▼
+      Pure-Blood Analytics (polygon --zone + tripwire --line)
+                       │
+                       ▼
+  AVX2 StreamTiler (1x2 / 2x2 / 3x3 / 4x4) + Zero-Alloc SIMD OSD
+                       │
+        ┌──────────────┼──────────────┐
+        ▼              ▼              ▼
+ Pure-Blood MP4   Pure-Blood RTSP   Preview / JSONL / Fake
+(--sink file:.mp4) (--sink rtsp://) (--preview / --infer-log)
 ```
 
 ---
@@ -75,21 +77,19 @@ All benchmarks below were measured on a **2014 4-core Haswell Intel i7-4790K** (
 ## Quick Start
 
 ### Requirements
-- **Linux x86-64** CPU with **AVX2 + FMA + F16C** (`x86-64-v3`, Intel Haswell 2013+ / AMD Excavator+)
-- [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) & Clang 18
-- Codec libraries (`libavcodec`/`libavutil` only — no `libavformat` or `libswscale` needed): `sudo apt install make libavcodec-dev libavutil-dev` (optional `ffmpeg` CLI for `scripts/demo.sh` & integration tests)
-- Python 3 + NumPy (`pip install -r tools/requirements.txt`) for offline ONNX → `.bsm`/`.bsy` model compilation
+- **Runtime:** Any Linux x86-64 CPU with **AVX2 + FMA + F16C** (`x86-64-v3`, Intel Haswell 2013+ / AMD Excavator+) and standard `libc.so.6`. **Zero external shared libraries required.**
+- **Build from source:** [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) & Clang 18 (linker). No FFmpeg dev headers, no ONNX Runtime, no C compiler inputs.
 
 ### Build from Source
 
 ```sh
 git clone https://github.com/<your-org>/bloodstream.git
 cd bloodstream
-mkdir -p .deps/include .deps/lib
 make build
+readelf -d ./bloodstream | grep NEEDED   # -> ONLY libc.so.6!
 ./bloodstream --version
 ./bloodstream --help
-./scripts/demo.sh                # One-command full-color H.264 MP4 demo
+./scripts/demo.sh                        # One-command full-color H.264 MP4 demo
 ```
 
 ### Run via Docker
@@ -100,21 +100,25 @@ docker run --rm bloodstream --version
 docker run --rm -v "$PWD:/work" bloodstream --color --sink file:/work/out.mp4 /work/input.mp4 90
 ```
 
-### Compile Any Stock ONNX Model to Pure Blood
+### Compile Any Stock ONNX Model in Pure Blood (Zero Python)
 
 ```sh
-# 1. Compile stock YOLOv8n ONNX into full-color 41-layer vpmaddwd (.bsy, 16.5 MB)
-python3 tools/compile_yolov8.py --dtype vpmadd-rgb yolov8n.onnx yolov8n_vpmadd_rgb.bsy
+# Built-in Pure-Blood ONNX -> .bsm compiler (INT16 vpmaddwd by default, or --fp32)
+./bloodstream compile yolov8n.onnx yolov8n.bsm --size 640
+./bloodstream compile mobilenetv2-12.onnx mobilenetv2.bsm
+./bloodstream compile squeezenet1.1-7.onnx squeezenet1.1.bsm --fp32
 
-# 2. Or compile ANY standard vision ONNX (FP32 / INT8-QDQ / ConvInteger / QLinear / ViT)
-python3 tools/compile_onnx.py --dtype vpmadd --input-size 640 yolov8n_640_int8.onnx yolov8n_int8.bsm
-python3 tools/compile_onnx.py --dtype vpmadd mobilenetv2-12-qdq.onnx mobilenetv2_qdq.bsm
+# Or pass a raw .onnx file directly at runtime (compiled in-memory in Pure Blood):
+./bloodstream --onnx yolov8n_640.onnx --track --osd --sink file:out.mp4 input.mp4 90
+
+# Optional Python compiler for specialized YOLOv8n full-color .bsy bundles (VNY80007):
+python3 tools/compile_yolov8.py --dtype vpmadd-rgb yolov8n.onnx yolov8n_vpmadd_rgb.bsy
 ```
 
 ### Example Pipelines
 
 ```sh
-# Full-color 4-camera DeepStream mosaic with ByteTrack, zones, tripwires & direct H.264 MP4 output
+# Full-color 4-camera mosaic with ByteTrack, zones, tripwires & direct H.264 MP4 output
 ./bloodstream --color \
   --multi-in cam0.mp4,cam1.mp4,cam2.mp4,cam3.mp4 \
   --batch-size 4 --reconnect 5 \
@@ -144,11 +148,12 @@ python3 tools/compile_onnx.py --dtype vpmadd mobilenetv2-12-qdq.onnx mobilenetv2
 
 Run `./bloodstream --help` for the full flag list.
 
-| Category | Flags |
+| Category | Flags / Subcommands |
 |---|---|
-| **General** | `-h`/`--help`, `-V`/`--version`, `--config FILE.json`, `--color`, `--decode-only`, `--cuda [--host-filter]`, `--latest`, `--av-sync`, `--reconnect N`, `--metrics` |
+| **Subcommands** | `compile INPUT.onnx OUTPUT.bsm [--size N] [--fp32]` |
+| **General** | `-h`/`--help`, `-V`/`--version`, `--config FILE.json`, `--color`, `--decode-only`, `--latest`, `--av-sync`, `--reconnect N`, `--metrics` |
 | **Filters & Sinks** | `--filter invert\|brighten[:N]\|darken[:N]\|threshold[:N]`, `--reconfig FRAME=SPEC`, `--tee SPEC=OUT`, `--sink fake\|preview[:WxH]\|rtsp://URL\|file:PATH` (`.mp4`/`.pgm`/`.ppm`) |
-| **Pure-Blood AOT AI** | `--aot MODEL.bsy\|.bsm\|.bsw`, `--sgie MODEL.bsm`, `--aot-size N`, `--onnx MODEL.onnx`, `--onnx-threads N`, `--onnx-workers N`, `--infer-interval N`, `--motion-threshold N`, `--infer-log PATH` |
+| **Pure-Blood AI** | `--aot MODEL.bsy\|.bsm\|.bsw`, `--sgie MODEL.bsm`, `--aot-size N`, `--onnx MODEL.onnx`, `--onnx-threads N`, `--onnx-workers N`, `--infer-interval N`, `--motion-threshold N`, `--infer-log PATH` |
 | **Tracking & Analytics** | `--track`, `--osd`, `--zone NAME=x1,y1,x2,y2[:cls]` (or polygon `x1,y1;x2,y2;x3,y3[:cls]`), `--line NAME=x1,y1,x2,y2[:cls]` |
 | **Multi-Camera** | `--multi-in URL1,URL2,...` (or repeatable `--in URL`), `--batch-size 1..8`, `--batch-timeout-us US`, `--tile WxH` |
 
@@ -157,10 +162,10 @@ Run `./bloodstream --help` for the full flag list.
 ## Testing & Benchmarks
 
 ```sh
-make test        # blood build --release + blood lint (0 findings) + 110 release unit tests + file pipeline suite
-make onnx        # ONNX Runtime parity, AOT engines, PGIE->SGIE cascade, multi-cam tiler & QDQ checks
-make rtsp        # Live RTSP/TCP ingest against MediaMTX
-make rtspsink    # Live RTSP-in -> SIMD -> H.264 RTSP-out relay
+make test        # blood build --release + blood lint (0 findings) + 161 release unit tests + file pipeline suite
+make onnx        # Pure-Blood ONNX compiler, AOT engines, PGIE->SGIE cascade, multi-cam tiler & QDQ checks
+make rtsp        # Live 1080p30 RTSP/TCP ingest against MediaMTX
+make rtspsink    # Live 1080p30 RTSP-in -> SIMD -> Pure-Blood H.264 RTSP-out relay
 make reconnect   # Publisher drop & exponential-backoff recovery test
 make bench       # Paired throughput benchmark vs FFmpeg
 make multi       # 4-client CPU/frame comparison vs FFmpeg & GStreamer

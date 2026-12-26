@@ -1444,8 +1444,8 @@ pub fn PureRtspClient.open(
 
 pub fn PureRtspClient.extradata(c: PureRtspClient) -> [u8] { c.extradata_v.view_of() }
 pub fn PureRtspClient.codec_id(c: PureRtspClient) -> u64 { c.codec_id_v }
-pub fn PureRtspClient.rtp_channel(c: PureRtspClient) -> u32 { c.rtp_channel_v }
-pub fn PureRtspClient.rtp_pt(c: PureRtspClient) -> u32 { c.rtp_pt_v }
+priv fn PureRtspClient.rtp_channel(c: PureRtspClient) -> u32 { c.rtp_channel_v }
+priv fn PureRtspClient.rtp_pt(c: PureRtspClient) -> u32 { c.rtp_pt_v }
 pub fn PureRtspClient.rtp_clock_rate(c: PureRtspClient) -> u32 { c.rtp_clock_rate_v }
 
 /// Reads the next completed Annex-B H.264 access unit and its timestamp in

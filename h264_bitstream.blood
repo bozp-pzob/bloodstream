@@ -734,7 +734,7 @@ pub fn BitReader.bits_remaining(br: BitReader) -> u64 {
 }
 
 /// Returns total full unread bytes remaining in the RBSP buffer.
-pub fn BitReader.bytes_remaining(br: BitReader) -> u64 {
+priv fn BitReader.bytes_remaining(br: BitReader) -> u64 {
     br.bits_remaining() / 8u64
 }
 
@@ -744,7 +744,7 @@ pub fn BitReader.byte_offset(br: BitReader) -> u64 {
 }
 
 /// Returns whether an out-of-bounds or invalid-syntax read occurred.
-pub fn BitReader.is_overflow(br: BitReader) -> bool {
+priv fn BitReader.is_overflow(br: BitReader) -> bool {
     br.overflow
 }
 
@@ -2477,7 +2477,7 @@ pub fn CabacDecoder.init(
 }
 
 /// Returns the current `pStateIdx` (`0..=63`) for context `ctx_idx`.
-pub fn CabacDecoder.ctx_p_state_idx(c: CabacDecoder, ctx_idx: u64) -> u8 {
+priv fn CabacDecoder.ctx_p_state_idx(c: CabacDecoder, ctx_idx: u64) -> u8 {
     if ctx_idx >= 460u64 {
         return 0u8
     }
@@ -2485,7 +2485,7 @@ pub fn CabacDecoder.ctx_p_state_idx(c: CabacDecoder, ctx_idx: u64) -> u8 {
 }
 
 /// Returns the current `valMPS` (`0` or `1`) for context `ctx_idx`.
-pub fn CabacDecoder.ctx_val_mps(c: CabacDecoder, ctx_idx: u64) -> u8 {
+priv fn CabacDecoder.ctx_val_mps(c: CabacDecoder, ctx_idx: u64) -> u8 {
     if ctx_idx >= 460u64 {
         return 0u8
     }

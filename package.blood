@@ -3,12 +3,6 @@ Package {
     version: "0.1.0"
     entry: "bloodstream.main"
     ffi: Ffi {
-        symbols: ["bloodstream_*"]
-        common: Link {
-            c_sources: ["decoder.c", "cuda_filter.c", "rtsp_sink.c", "onnx_infer.c"]
-            include_dirs: [".deps/include"]
-            lib_dirs: [".deps/lib"]
-            libs: ["avcodec", "avutil", "dl"]
-        }
+        symbols: []
     }
 }

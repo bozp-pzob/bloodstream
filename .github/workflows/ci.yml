@@ -20,12 +20,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install FFmpeg, Clang 18, and Python deps
+      - name: Install Clang 18 (linker) and test-oracle tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ca-certificates curl make ffmpeg python3 python3-numpy \
-            libavcodec-dev libavutil-dev
+            ca-certificates curl make binutils ffmpeg python3 python3-numpy
           if ! command -v clang-18 >/dev/null 2>&1; then
             sudo apt-get install -y --no-install-recommends lsb-release wget software-properties-common gnupg
             wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 18
@@ -37,21 +36,25 @@ jobs:
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
           sh install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          mkdir -p .deps/include .deps/lib
 
-      - name: Check, lint, build, and run Blood unit tests
+      - name: Check, lint, build, verify zero external libs, and run Blood unit tests
         run: |
           blood check
           blood lint
           make build
           ./bloodstream --version
           ./bloodstream --help >/dev/null
+          ./bloodstream compile --help >/dev/null
+          NEEDED="$(readelf -d ./bloodstream | grep NEEDED)"
+          echo "$NEEDED"
+          test "$(echo "$NEEDED" | wc -l)" -eq 1
+          echo "$NEEDED" | grep -q 'libc\.so\.6'
           blood test --release
 
       - name: Run pipeline integration suite
         run: python3 tests/pipeline.py file
 
-      - name: Verify Python AOT compilers
+      - name: Verify optional Python AOT compilers
         run: |
           python3 tools/compile_onnx.py --help >/dev/null
           python3 tools/compile_yolov8.py --help >/dev/null

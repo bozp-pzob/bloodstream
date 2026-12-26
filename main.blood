@@ -1,39 +1,14 @@
 namespace bloodstream
 
-// The producer owns the demuxer and codec; the consumer owns the converter and
-// FramePool<Gray8>. Linear Slot<Decoded> tokens move exclusively through a
-// bounded SlotEdge so the decoder never reuses a slot before the consumer
-// returns it. Host pixel transforms dispatch to monomorphized Blood SIMD
-// kernels via `Supports<F>`, optional fan-out branches and streaming sinks
-// (`RtspSink`, `PreviewSink`) run concurrently over bounded `FrameEdge<Gray8>`
-// channels, `--av-sync` aligns video PTS to the interleaved audio clock via
-// `SyncClock`, and scheduling adds `StageMetrics`, `ControlBus`, and `--config`.
-shareable extern service Decoder {
-    fn open(url: [u8], cuda: u32) -> Option<std.ffi.MutPtr<u8>> = "bloodstream_open";
-    fn width(ctx: std.ffi.MutPtr<u8>) -> u64 = "bloodstream_width";
-    fn height(ctx: std.ffi.MutPtr<u8>) -> u64 = "bloodstream_height";
-    fn next(ctx: std.ffi.MutPtr<u8>, slot: u32) -> i32 = "bloodstream_next";
-    fn pts(ctx: std.ffi.MutPtr<u8>, slot: u32) -> i64 = "bloodstream_pts";
-    fn audio_pts(ctx: std.ffi.MutPtr<u8>) -> i64 = "bloodstream_audio_pts";
-    @c_symbol("bloodstream_invert")
-    fn invert_kernel() -> std.ffi.CFn<fn([u8], u64, u64, u64, u64, mut [u8]) -> ()>
-    @c_symbol("bloodstream_brighten")
-    fn brighten_kernel() -> std.ffi.CFn<fn([u8], u64, u64, u64, u64, mut [u8]) -> ()>
-    @c_symbol("bloodstream_darken")
-    fn darken_kernel() -> std.ffi.CFn<fn([u8], u64, u64, u64, u64, mut [u8]) -> ()>
-    @c_symbol("bloodstream_threshold")
-    fn threshold_kernel() -> std.ffi.CFn<fn([u8], u64, u64, u64, u64, mut [u8]) -> ()>
-    fn render(ctx: std.ffi.MutPtr<u8>, slot: u32,
-        filter: std.ffi.CFn<fn([u8], u64, u64, u64, u64, mut [u8]) -> ()>,
-        param: u64, mut dst: [u8]) -> i32 = "bloodstream_render";
-    fn render_rgb24(ctx: std.ffi.MutPtr<u8>, slot: u32, mut dst: [u8]) -> i32 = "bloodstream_render_rgb24";
-    fn device_filter(ctx: std.ffi.MutPtr<u8>, slot: u32) -> i32 = "bloodstream_device_filter";
-    fn snapshot(ctx: std.ffi.MutPtr<u8>, mut dst: [u8]) -> i32 = "bloodstream_snapshot";
-    fn cancel(ctx: std.ffi.MutPtr<u8>) = "bloodstream_cancel";
-    fn close(ctx: std.ffi.MutPtr<u8>) = "bloodstream_close";
-    fn check_cpu() -> i32 = "bloodstream_check_cpu";
-    fn install_signals() = "bloodstream_install_signals";
-}
+// 100% Pure-Blood Video Streaming & AI Inference Pipeline (Zero C, Zero FFmpeg,
+// Zero external shared libraries beyond libc).
+//
+// The producer owns `PureDecoder` (ISOBMFF MP4/MOV, Annex-B H.264, BMP/PGM/PPM,
+// live RTSP/TCP + ITU-T H.264 Baseline/Main/High Profile decoder); the consumer
+// owns `FramePool<Gray8|Rgb24>` and applies AVX2 SIMD kernels via `Supports<F>`,
+// optional fan-out branches, Pure-Blood streaming sinks (`PureRtspPublisher`,
+// `PureMp4Writer`, `PreviewSink`, `FakeSink`), Pure-Blood ONNX/AOT inference,
+// ByteTrack + Kalman tracking, spatial analytics, and live `--reconfig`.
 
 priv fn is_yolo_aot_path(path: str) -> bool {
     path.ends_with(".bsy") || path.ends_with(".veinsy")
@@ -48,14 +23,15 @@ priv fn is_cnn_aot_path(path: str) -> bool {
 }
 
 priv fn print_version() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("bloodstream 0.1.0 (Linux x86-64 AVX2/FMA Pure-Blood)\n")?
+    std.sys.Stdio.write_out("bloodstream 0.1.0 (Linux x86-64 AVX2/FMA 100% Pure-Blood, Zero C/FFmpeg)\n")?
 }
 
 priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let text = "bloodstream 0.1.0 - Pure-Blood CPU Video Streaming & AI Inference Pipeline\n\n"
+    let text = "bloodstream 0.1.0 - 100% Pure-Blood CPU Video Streaming & AI Inference Pipeline\n\n"
     text.push("USAGE:\n")
     text.push("  bloodstream [OPTIONS] INPUT [COUNT [OUTPUT.mp4|.pgm|.ppm]]\n")
     text.push("  bloodstream [OPTIONS] --multi-in URL1,URL2,... [COUNT [OUTPUT.mp4|.pgm|.ppm]]\n")
+    text.push("  bloodstream compile INPUT.onnx OUTPUT.bsm [--size N] [--fp32]\n")
     text.push("  bloodstream --config PIPELINE.json\n\n")
     text.push("GENERAL:\n")
     text.push("  -h, --help                 Show this help message and exit\n")
@@ -63,7 +39,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     text.push("  --config FILE.json         Load full pipeline definition from JSON\n")
     text.push("  --color                    Run native end-to-end Rgb24 color pipeline\n")
     text.push("  --decode-only              Decode frames without filters, sinks, or AI\n")
-    text.push("  --cuda [--host-filter]     Enable NVIDIA hardware decode (optional host filter)\n")
+    text.push("  --cuda [--host-filter]     Hardware decode flag (not enabled in Pure-Blood CPU build)\n")
     text.push("  --latest                   Drop stale frames when consumer is busy\n")
     text.push("  --av-sync                  Sync video PTS against interleaved audio clock\n")
     text.push("  --reconnect N              Fault-isolated RTSP reconnect retries (1-100)\n")
@@ -78,7 +54,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     text.push("AI INFERENCE, TRACKING & ANALYTICS:\n")
     text.push("  --aot MODEL                Pure-Blood AOT model (.bsy/.bsm/.bsw or legacy .veins*)\n")
     text.push("  --sgie MODEL.bsm           Secondary ROI classifier cascade (PGIE -> SGIE)\n")
-    text.push("  --onnx MODEL.onnx          Optional ONNX Runtime inference backend (dlopen)\n")
+    text.push("  --onnx MODEL.onnx          Pure-Blood in-memory ONNX compiler & AVX2 engine\n")
     text.push("  --aot-size N               YOLO input resolution (64-2048, multiple of 32, default 640)\n")
     text.push("  --onnx-threads N           Intra-op CPU threads per worker (1-64)\n")
     text.push("  --onnx-workers N           Concurrent inference workers (1-16)\n")
@@ -89,7 +65,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     text.push("  --osd                      Render zero-alloc SIMD boxes, labels, trails, and HUD\n")
     text.push("  --zone NAME=COORDS[:CLS]   Spatial occupancy/dwell zone (x1,y1,x2,y2 or x1,y1;...)\n")
     text.push("  --line NAME=COORDS[:CLS]   Directional tripwire IN/OUT counter (x1,y1,x2,y2)\n\n")
-    text.push("MULTI-CAMERA DEEPSTREAM MODE:\n")
+    text.push("MULTI-CAMERA MODE:\n")
     text.push("  --multi-in URL1,URL2,...   Concurrent cameras (or repeat --in URL)\n")
     text.push("  --batch-size B             StreamMux micro-batch size (1-8, default 4)\n")
     text.push("  --batch-timeout-us US      Max batch assembly wait in microseconds (default 20000)\n")
@@ -142,7 +118,6 @@ priv struct Options {
 }
 
 priv struct StreamMeta {
-    ctx: std.ffi.MutPtr<u8>
     width: u64
     height: u64
     limit: u64
@@ -202,16 +177,6 @@ priv struct Output {
     infer_metrics: StageMetrics
 }
 
-priv fn resolve_first_kernel(op: FilterOp)
-    -> (std.ffi.CFn<fn([u8], u64, u64, u64, u64, mut [u8]) -> ()>, u64) needs { Decoder } {
-    match op {
-        .Invert => (Decoder.invert_kernel(), 0u64),
-        .Brighten { delta } => (Decoder.brighten_kernel(), delta.to_u64()),
-        .Darken { delta } => (Decoder.darken_kernel(), delta.to_u64()),
-        .Threshold { cutoff } => (Decoder.threshold_kernel(), cutoff.to_u64()),
-    }
-}
-
 priv fn apply_op_borrowed(op: FilterOp, src: Video<Gray8>, mut pool: FramePool<Gray8>) -> Video<Gray8> {
     match op {
         .Invert => transform_frame(Spec.new(Invert {}, Gray8 {}), src, mut pool),
@@ -263,30 +228,42 @@ priv fn write_image_rgba_osd(
     n
 }
 
-/// Source stage: decodes packets into exclusive linear `Slot<Decoded>` tokens
-/// and optionally records per-frame decode latency.
-priv fn produce(s: StreamMeta, offset: u64, free: std.sync.Channel<Slot<Decoded>>, ready: std.sync.Channel<Slot<Decoded>>)
-    -> (u64, StageMetrics) needs { Decoder, std.sys.Clock } fails { StreamError } {
-    defer SlotEdge.close_ready(ready)
+/// Source stage: receives `PureDecoder` over `dec_ch`, decodes frames into a bounded
+/// `DecodedFrameEdge` channel, and optionally records per-frame decode latency.
+priv fn produce(
+    dec_ch: std.sync.Channel<PureDecoder>,
+    s: StreamMeta,
+    offset: u64,
+    cancel_flag: std.sync.Atomic<bool>,
+    audio_pts: std.sync.Atomic<i64>,
+    ready: std.sync.Channel<PureDecodedFrame>,
+) -> (u64, StageMetrics) needs { std.os.Libc, std.sys.ProcSys, std.sys.Stdio, std.sys.Clock } fails { StreamError } {
+    defer DecodedFrameEdge.close(ready)
+    let dec = match move (try dec_ch.recv()) {
+        .Ok(d) => d,
+        .Err(_) => fail StreamError {},
+    }
+    defer dec.close()
     let metrics = StageMetrics.new(s.metrics, 4096)
     let decoded = offset
     while decoded < s.limit {
-        let .Some(slot) = SlotEdge.acquire(free) else { break }
         let before = if s.metrics { std.sys.Clock.now() } else { 0u64 }
-        let result = Decoder.next(s.ctx, slot.index)
+        let (result, frame_opt) = dec.next_frame(cancel_flag, audio_pts)
         if result == 0 || (result == -2 && s.retries > 0) {
-            Slot.retire(move slot)
             break
         }
         if result < 0 {
-            Slot.retire(move slot)
+            fail StreamError {}
+        }
+        let .Some(frame) = move frame_opt else {
             fail StreamError {}
         }
         if s.metrics {
             metrics.record(std.sys.Clock.now() - before)
         }
         decoded += 1
-        if !SlotEdge.publish(s.latest, free, ready, Slot.stamp(move slot, decoded)) { break }
+        frame.number = decoded
+        if !DecodedFrameEdge.publish(s.latest, ready, move frame) { break }
     }
     (decoded, metrics)
 }
@@ -331,14 +308,10 @@ priv fn run_tee_branch(
     (seen, last, metrics)
 }
 
-priv fn can_use_device_invert(s: StreamMeta, filters: [FilterOp]) -> bool {
-    s.cuda && !s.host_filter && !s.tee_enabled && !s.sink_stream && !s.onnx_enabled && filters.len() == 1 && filters[0] == .Invert
-}
-
-/// Consumer stage: executes GPU inversion or specialized Blood SIMD kernels,
+/// Consumer stage: executes specialized Blood SIMD kernels over `PureDecodedFrame`,
 /// applies live filter reconfigurations via `ControlBus`, recycles `Video<Gray8>`
-/// buffers through `FramePool<Gray8>`, feeds `FakeSink` / streaming sinks /
-/// `Tee` fan-out / ONNX inference, and returns slots to the source stage.
+/// buffers through `FramePool<Gray8>`, and feeds `FakeSink` / streaming sinks /
+/// `Tee` fan-out / Pure-Blood inference.
 priv fn consume(
     s: StreamMeta,
     move initial_filters: Vec<FilterOp>,
@@ -346,8 +319,9 @@ priv fn consume(
     initial_rule: u64,
     ctrl: std.sync.Channel<ReconfigCmd>,
     move pool: FramePool<Gray8>,
-    free: std.sync.Channel<Slot<Decoded>>,
-    ready: std.sync.Channel<Slot<Decoded>>,
+    cancel_flag: std.sync.Atomic<bool>,
+    audio_pts: std.sync.Atomic<i64>,
+    ready: std.sync.Channel<PureDecodedFrame>,
     tee_ready: std.sync.Channel<Video<Gray8>>,
     tee_free: std.sync.Channel<Video<Gray8>>,
     sink_ready: std.sync.Channel<Video<Gray8>>,
@@ -357,22 +331,20 @@ priv fn consume(
     det_ready: std.sync.Channel<InferJob>,
     post_ready: std.sync.Channel<DetResult>,
     frame_free: std.sync.Channel<Video<Gray8>>,
-) -> Output needs { Decoder, std.sys.Clock, std.sys.Stdio }
+) -> Output needs { std.sys.Clock, std.sys.Stdio }
     fails { StreamError, std.sys.IoError } {
     let det_pipeline = s.onnx_enabled && (s.track || s.osd || s.has_analytics)
-    defer SlotEdge.close_all(free, ready)
+    defer DecodedFrameEdge.close(ready)
+    defer cancel_flag.store(true, std.sync.Ordering.Release)
     defer if !det_pipeline { FrameEdge.close_ready(tee_ready) }
     defer if !det_pipeline { FrameEdge.close_ready(sink_ready) }
     defer FrameEdge.close_ready(infer_ready)
     defer std.sync.Channel.close(det_ready)
-    errdefer Decoder.cancel(s.ctx)
     let width = s.width
     let height = s.height
     let pixels = width * height
     let active_filters = initial_filters
-    let (first_kernel, first_param) = resolve_first_kernel(active_filters[0])
-    let use_device_invert = can_use_device_invert(s, active_filters.view_of())
-    let last_frame: Option<Video<Gray8>> = if !s.decode_only && !use_device_invert && !det_pipeline {
+    let last_frame: Option<Video<Gray8>> = if !s.decode_only && !det_pipeline {
         .Some(FramePool.take(mut pool, width, height, 0))
     } else {
         .None
@@ -386,15 +358,12 @@ priv fn consume(
     let next_rule = initial_rule
     let reconfigs = 0u64
     let av_dropped = 0u64
-    let gpu_frames = 0u64
-    let last_on_device = false
     let first = 0u64
     let processing = 0u64
     let count = 0u64
     loop {
-        let .Some(slot) = SlotEdge.next_ready(ready) else { break }
-        let index = slot.index
-        let number = slot.number
+        let .Some(dframe) = DecodedFrameEdge.recv(ready) else { break }
+        let number = dframe.number
         while next_rule < rules.len() && rules[next_rule].at_frame <= number {
             let _ = ControlBus.send(ctrl, rules[next_rule].filters.clone())
             next_rule += 1
@@ -402,52 +371,28 @@ priv fn consume(
         while ControlBus.poll(ctrl) is .Some(new_filters) {
             if !new_filters.is_empty() {
                 active_filters = new_filters
-                let (k, p) = resolve_first_kernel(active_filters[0])
-                first_kernel = k
-                first_param = p
-                use_device_invert = can_use_device_invert(s, active_filters.view_of())
                 reconfigs += 1
             }
         }
         let next_count = count + 1
         let need_log = !s.sink_quiet_log && (next_count == 1 || number == s.limit || next_count % 30 == 0)
-        let stamp = if need_log || s.av_sync || s.sink_stream || s.onnx_enabled { Decoder.pts(s.ctx, index) } else { 0i64 }
+        let stamp = dframe.pts_us
         if s.av_sync {
-            sync.advance_audio(Decoder.audio_pts(s.ctx))
+            sync.advance_audio(audio_pts.load(std.sync.Ordering.Acquire))
             if sync.classify_video(stamp) == .DropLate {
                 av_dropped += 1
-                if !SlotEdge.recycle(free, move slot) { break }
                 continue
             }
         }
         let sink_ok = true
         if !s.decode_only {
             let before = std.sys.Clock.now()
-            let device = if use_device_invert {
-                Decoder.device_filter(s.ctx, index)
-            } else { 0i32 }
-            if device < 0 {
-                Slot.retire(move slot)
-                fail StreamError {}
-            }
-            last_on_device = device == 1
-            if last_on_device {
-                gpu_frames += 1
-                let elapsed = std.sys.Clock.now() - before
-                processing += elapsed
-                filter_metrics.record(elapsed)
-                if s.sink_fake {
-                    fake_sink.frames += 1
-                    fake_sink.bytes += pixels
-                }
-            } else if det_pipeline {
+            if det_pipeline {
                 let .Some(target) = FrameEdge.recv(frame_free) else {
-                    Slot.retire(move slot)
                     break
                 }
                 let filter_before = std.sys.Clock.now()
-                if Decoder.render(s.ctx, index, first_kernel, first_param, mut target.data.slice_mut(0, pixels)) < 0 {
-                    Slot.retire(move slot)
+                if !dframe.render_gray8_op(active_filters[0], mut target.data.slice_mut(0, pixels)) {
                     FramePool.give(mut pool, move target)
                     fail StreamError {}
                 }
@@ -502,8 +447,7 @@ priv fn consume(
                     .Some(f) => f,
                     .None => FramePool.take(mut pool, width, height, stamp),
                 }
-                if Decoder.render(s.ctx, index, first_kernel, first_param, mut target.data.slice_mut(0, pixels)) < 0 {
-                    Slot.retire(move slot)
+                if !dframe.render_gray8_op(active_filters[0], mut target.data.slice_mut(0, pixels)) {
                     FramePool.give(mut pool, move target)
                     fail StreamError {}
                 }
@@ -558,12 +502,11 @@ priv fn consume(
         }
         if count == 0 { first = std.sys.Clock.now() - s.start }
         count = next_count
-        let recycled = SlotEdge.recycle(free, move slot)
         if need_log {
             let pts = if stamp == PTS_UNKNOWN { "unknown" } else { "$stamp" }
             std.sys.Stdio.write_out("frame=$number pts_us=$pts size=${width}x$height\n")?
         }
-        if !recycled || !sink_ok { break }
+        if !sink_ok { break }
     }
     if move motion_ref is .Some(mref) {
         FramePool.give(mut pool, move mref)
@@ -591,8 +534,8 @@ priv fn consume(
         reconfigs,
         first,
         processing,
-        gpu_frames,
-        last_on_device,
+        gpu_frames: 0,
+        last_on_device: false,
         decode_metrics: StageMetrics.new(false, 0),
         filter_metrics,
         tee_metrics: StageMetrics.new(false, 0),
@@ -642,7 +585,7 @@ priv fn run_infer_det_backend(
     threads: u32,
     det_ready: std.sync.Channel<InferJob>,
     post_ready: std.sync.Channel<DetResult>,
-) needs { OnnxInfer, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
     if aot {
         if is_yolo_aot_path(model) {
             run_aot_yolo_det_pool(model, aot_size, workers, threads, det_ready, post_ready)?
@@ -655,7 +598,7 @@ priv fn run_infer_det_backend(
             fail StreamError {}
         }
     } else {
-        run_onnx_det_pool(model, workers, threads, det_ready, post_ready)?
+        run_pure_onnx_det_pool(model, workers, threads, det_ready, post_ready)?
     }
 }
 
@@ -892,7 +835,7 @@ priv fn run_infer_backend(
     metrics_enabled: bool,
     ready: std.sync.Channel<Video<Gray8>>,
     free: std.sync.Channel<Video<Gray8>>,
-) -> (InferStats, StageMetrics) needs { OnnxInfer, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+) -> (InferStats, StageMetrics) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
     if aot {
         if is_graph_aot_path(model) {
             run_aot_graph_pool(model, sgie_model, infer_log, workers, threads, metrics_enabled, ready, free)?
@@ -906,11 +849,13 @@ priv fn run_infer_backend(
             run_aot_pool(model, infer_log, workers, metrics_enabled, ready, free)?
         }
     } else {
-        run_onnx_pool(model, infer_log, workers, threads, metrics_enabled, ready, free)?
+        run_pure_onnx_pool(model, infer_log, workers, threads, metrics_enabled, ready, free)?
     }
 }
 
 priv fn session(
+    move dec: PureDecoder,
+    cancel_flag: std.sync.Atomic<bool>,
     s: StreamMeta,
     move active_filters: Vec<FilterOp>,
     rules: [ReconfigRule],
@@ -925,12 +870,14 @@ priv fn session(
     offset: u64,
     move pool: FramePool<Gray8>,
 ) -> (u64, Output)
-    needs { Decoder, RtspOut, Mp4Out, OnnxInfer, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Dns, std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
     fails { StreamError, std.sys.IoError } {
-    // Latest mode needs a third slot to decode while one is active and one queued.
-    let slots = if s.latest { 3u32 } else { 2u32 }
-    let (free, ready) = SlotEdge.open(Decoded {}, slots)?
-    defer SlotEdge.release(move free, move ready)
+    let audio_pts = std.sync.Atomic.new<i64>(dec.audio_pts_us())
+    let dec_ch = std.sync.Channel.new<PureDecoder>(1)
+    defer std.sync.Channel.release(move dec_ch)
+    let _ = dec_ch.try_send(move dec)
+    let ready = DecodedFrameEdge.open(2)
+    defer DecodedFrameEdge.release(move ready)
     let (tee_ready, tee_free) = FrameEdge.open<Gray8>(2)
     defer FrameEdge.release(move tee_ready, move tee_free)
     let (sink_ready, sink_free) = FrameEdge.open<Gray8>(2)
@@ -968,7 +915,7 @@ priv fn session(
         let sgie = sgie_model.clone()
         let ilog = infer_log.clone()
         return scope {
-            let producer = fork { produce(s, offset, free, ready)? }
+            let producer = fork { produce(dec_ch, s, offset, cancel_flag, audio_pts, ready)? }
             let det_worker = fork {
                 run_infer_det_backend(model, s.onnx_aot, s.aot_size, s.onnx_workers, s.onnx_threads, det_ready, post_ready)?
             }
@@ -991,7 +938,7 @@ priv fn session(
                 }
             }
             let out = try {
-                consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
+                consume(s, move active_filters, rules, next_rule, ctrl, move pool, cancel_flag, audio_pts, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
             } catch {
                 StreamError { .. } => {
                     std.tasks.Task.cancel(move producer)
@@ -1056,11 +1003,11 @@ priv fn session(
         let sgie = sgie_model.clone()
         let ilog = infer_log.clone()
         return scope {
-            let producer = fork { produce(s, offset, free, ready)? }
+            let producer = fork { produce(dec_ch, s, offset, cancel_flag, audio_pts, ready)? }
             let infer_worker = fork { run_infer_backend(model, sgie, ilog, s.onnx_aot, s.aot_size, s.onnx_workers, s.onnx_threads, s.metrics, infer_ready, infer_free)? }
             let tee_worker = fork { run_tee_branch(tee_ops, s.metrics, tee_ready, tee_free) }
             let out = try {
-                consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
+                consume(s, move active_filters, rules, next_rule, ctrl, move pool, cancel_flag, audio_pts, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
             } catch {
                 StreamError { .. } => {
                     std.tasks.Task.cancel(move producer)
@@ -1102,7 +1049,7 @@ priv fn session(
         let sgie = sgie_model.clone()
         let ilog = infer_log.clone()
         return scope {
-            let producer = fork { produce(s, offset, free, ready)? }
+            let producer = fork { produce(dec_ch, s, offset, cancel_flag, audio_pts, ready)? }
             let sink_worker = fork { run_mp4_sink_gray8(mp4_path, s.width, s.height, s.metrics, sink_ready, sink_free)? }
             let infer_worker = fork {
                 if s.onnx_enabled {
@@ -1113,7 +1060,7 @@ priv fn session(
             }
             let tee_worker = fork { run_tee_branch(tee_ops, s.metrics, tee_ready, tee_free) }
             let out = try {
-                consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
+                consume(s, move active_filters, rules, next_rule, ctrl, move pool, cancel_flag, audio_pts, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
             } catch {
                 StreamError { .. } => {
                     std.tasks.Task.cancel(move producer)
@@ -1164,7 +1111,7 @@ priv fn session(
         let sgie = sgie_model.clone()
         let ilog = infer_log.clone()
         return scope {
-            let producer = fork { produce(s, offset, free, ready)? }
+            let producer = fork { produce(dec_ch, s, offset, cancel_flag, audio_pts, ready)? }
             let sink_worker = fork { run_rtsp_sink(rtsp_url, s.width, s.height, s.metrics, sink_ready, sink_free)? }
             let infer_worker = fork {
                 if s.onnx_enabled {
@@ -1175,7 +1122,7 @@ priv fn session(
             }
             let tee_worker = fork { run_tee_branch(tee_ops, s.metrics, tee_ready, tee_free) }
             let out = try {
-                consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
+                consume(s, move active_filters, rules, next_rule, ctrl, move pool, cancel_flag, audio_pts, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
             } catch {
                 StreamError { .. } => {
                     std.tasks.Task.cancel(move producer)
@@ -1225,7 +1172,7 @@ priv fn session(
         let sgie = sgie_model.clone()
         let ilog = infer_log.clone()
         return scope {
-            let producer = fork { produce(s, offset, free, ready)? }
+            let producer = fork { produce(dec_ch, s, offset, cancel_flag, audio_pts, ready)? }
             let sink_worker = fork { run_preview_sink(cols, rows, s.metrics, sink_ready, sink_free)? }
             let infer_worker = fork {
                 if s.onnx_enabled {
@@ -1236,7 +1183,7 @@ priv fn session(
             }
             let tee_worker = fork { run_tee_branch(tee_ops, s.metrics, tee_ready, tee_free) }
             let out = try {
-                consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
+                consume(s, move active_filters, rules, next_rule, ctrl, move pool, cancel_flag, audio_pts, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
             } catch {
                 StreamError { .. } => {
                     std.tasks.Task.cancel(move producer)
@@ -1283,9 +1230,9 @@ priv fn session(
 
     if !s.tee_enabled {
         return scope {
-            let producer = fork { produce(s, offset, free, ready)? }
+            let producer = fork { produce(dec_ch, s, offset, cancel_flag, audio_pts, ready)? }
             let out = try {
-                consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
+                consume(s, move active_filters, rules, next_rule, ctrl, move pool, cancel_flag, audio_pts, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
             } catch {
                 StreamError { .. } => {
                     std.tasks.Task.cancel(move producer)
@@ -1306,10 +1253,10 @@ priv fn session(
     }
 
     scope {
-        let producer = fork { produce(s, offset, free, ready)? }
+        let producer = fork { produce(dec_ch, s, offset, cancel_flag, audio_pts, ready)? }
         let tee_worker = fork { run_tee_branch(tee_ops, s.metrics, tee_ready, tee_free) }
         let out = try {
-            consume(s, move active_filters, rules, next_rule, ctrl, move pool, free, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
+            consume(s, move active_filters, rules, next_rule, ctrl, move pool, cancel_flag, audio_pts, ready, tee_ready, tee_free, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
         } catch {
             StreamError { .. } => {
                 std.tasks.Task.cancel(move producer)
@@ -1764,7 +1711,7 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio
 }
 
 priv fn run_multi_stream(mut opts: Options, args: [str])
-    needs { Decoder, RtspOut, Mp4Out, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Dns, std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
     fails { StreamError, std.sys.IoError } {
     if args.len() > 2 {
         std.sys.Stdio.eprintln("usage: bloodstream [--color] --multi-in URL1,URL2,... [--batch-size B] [--batch-timeout-us US] [--tile WxH] [--aot MODEL.bsy|.bsm] [--sgie MODEL.bsm] [--aot-size N] [--infer-interval N] [--track] [--osd] [--zone SPEC] [--line SPEC] [--reconnect N] [--sink SPEC] [COUNT [OUTPUT.mp4|.pgm|.ppm]]")
@@ -1897,8 +1844,60 @@ priv fn run_multi_stream(mut opts: Options, args: [str])
     )?
 }
 
-priv fn run(move args: Vec<str>) needs { Decoder, RtspOut, Mp4Out, OnnxInfer, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+priv fn run_compile_subcommand(args: [str])
+    needs { std.sys.Fs, std.sys.Stdio }
     fails { StreamError, std.sys.IoError } {
+    let pos: Vec<str> = []
+    let input_size = 0u32
+    let use_vpmadd = true
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            std.sys.Stdio.write_out("usage: bloodstream compile INPUT.onnx OUTPUT.bsm [--size N] [--fp32]\n")?
+            return
+        } else if a == "--fp32" {
+            use_vpmadd = false
+            i += 1
+        } else if a == "--size" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("--size requires a multiple of 32 between 64 and 2048")
+                fail StreamError {}
+            }
+            let n = std.num.parse_u64(args[i + 1]) ?? 0u64
+            if n < 64 || n > 2048 || n % 32 != 0 {
+                std.sys.Stdio.eprintln("--size requires a multiple of 32 between 64 and 2048")
+                fail StreamError {}
+            }
+            input_size = n.to_u32()
+            i += 2
+        } else if a.starts_with("--") {
+            std.sys.Stdio.eprintln("unknown compile option")
+            fail StreamError {}
+        } else {
+            pos.push(a.clone())
+            i += 1
+        }
+    }
+    if pos.len() != 2 {
+        std.sys.Stdio.eprintln("usage: bloodstream compile INPUT.onnx OUTPUT.bsm [--size N] [--fp32]")
+        fail StreamError {}
+    }
+    let in_path = pos[0].clone()
+    let out_path = pos[1].clone()
+    compile_onnx_file_to_bsm(in_path, out_path, input_size, use_vpmadd)?
+    let out_bytes = std.sys.Fs.read(out_path)?
+    let mode = if use_vpmadd { "int16" } else { "fp32" }
+    std.sys.Stdio.write_out("compiled $in_path -> $out_path (${out_bytes.len()} bytes, mode=$mode)\n")?
+}
+
+priv fn run(move args: Vec<str>) needs { std.sys.Net, std.sys.Dns, std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+    fails { StreamError, std.sys.IoError } {
+    if args.len() > 0 && args[0] == "compile" {
+        args.drop_front(1)
+        run_compile_subcommand(args.view_of())?
+        return
+    }
     for i in 0u64..args.len() {
         let a = args[i]
         if a == "--" { break }
@@ -1911,11 +1910,11 @@ priv fn run(move args: Vec<str>) needs { Decoder, RtspOut, Mp4Out, OnnxInfer, st
             return
         }
     }
-    if Decoder.check_cpu() == 0 {
+    if !check_cpu_avx2() {
         std.sys.Stdio.eprintln("bloodstream requires an x86-64 CPU with AVX2, FMA, and F16C (x86-64-v3, Intel Haswell 2013+ / AMD Excavator+)")
         fail StreamError {}
     }
-    Decoder.install_signals()
+    install_pure_signals()
     let opts = options(mut args)?
     if opts.multi_inputs.len() > 0 {
         run_multi_stream(mut opts, args.view_of())?
@@ -2068,13 +2067,12 @@ priv fn run(move args: Vec<str>) needs { Decoder, RtspOut, Mp4Out, OnnxInfer, st
     let total_sink_metrics = StageMetrics.new(opts.metrics, 4096)
     let total_infer_metrics = StageMetrics.new(opts.metrics, 4096)
     loop {
-        if Decoder.open(opts.input, if opts.cuda { 1u32 } else { 0u32 }) is .Some(ctx) {
-            defer Decoder.close(ctx)
+        let cancel_flag = std.sync.Atomic.new<bool>(false)
+        if PureDecoder.open(opts.input, if opts.cuda { 1u32 } else { 0u32 }, cancel_flag) is .Some(dec) {
             if opened == 0 { opened = std.sys.Clock.now() }
             let s = StreamMeta {
-                ctx,
-                width: Decoder.width(ctx),
-                height: Decoder.height(ctx),
+                width: dec.width(),
+                height: dec.height(),
                 limit,
                 start,
                 decode_only: opts.decode_only,
@@ -2100,7 +2098,7 @@ priv fn run(move args: Vec<str>) needs { Decoder, RtspOut, Mp4Out, OnnxInfer, st
                 has_analytics,
                 retries: opts.retries,
             }
-            let (total, out) = session(s, move active_filters, rules, next_rule, tee_ops, opts.sink, opts.onnx_model, opts.sgie_model, opts.infer_log, opts.zones.view_of(), opts.lines.view_of(), decoded, move pool)?
+            let (total, out) = session(move dec, cancel_flag, s, move active_filters, rules, next_rule, tee_ops, opts.sink, opts.onnx_model, opts.sgie_model, opts.infer_log, opts.zones.view_of(), opts.lines.view_of(), decoded, move pool)?
             pool = out.pool
             active_filters = out.active_filters
             next_rule = out.next_rule
@@ -2135,19 +2133,10 @@ priv fn run(move args: Vec<str>) needs { Decoder, RtspOut, Mp4Out, OnnxInfer, st
                     fail StreamError {}
                 }
                 let finish = std.sys.Clock.now()
-                let downloads = if opts.cuda && !opts.decode_only { count - gpu_frames } else { 0u64 }
+                let downloads = 0u64
                 if opts.has_output {
                     let written = 0u64
-                    if out.last_on_device {
-                        let snap = FramePool.take(mut pool, s.width, s.height, 0)
-                        if Decoder.snapshot(ctx, mut snap.data.slice_mut(0, s.width * s.height)) < 0 {
-                            FramePool.give(mut pool, move snap)
-                            fail StreamError {}
-                        }
-                        downloads += 1
-                        written = write_image(opts.output, snap)?
-                        FramePool.give(mut pool, move snap)
-                    } else if opts.osd && opts.output.ends_with(".ppm") {
+                    if opts.osd && opts.output.ends_with(".ppm") {
                         if move out.clean_last_frame is .Some(clean_frame) {
                             written = write_image_rgba_osd(opts.output, clean_frame, out.last_tracks.view_of(), out.last_fps_tenths, out.last_analytics)?
                             FramePool.give(mut pool, move clean_frame)
@@ -2454,8 +2443,9 @@ priv fn run_color_track_osd_stage(
 priv fn consume_rgb24(
     s: StreamMeta,
     move pool: FramePool<Rgb24>,
-    free: std.sync.Channel<Slot<Decoded>>,
-    ready: std.sync.Channel<Slot<Decoded>>,
+    cancel_flag: std.sync.Atomic<bool>,
+    audio_pts: std.sync.Atomic<i64>,
+    ready: std.sync.Channel<PureDecodedFrame>,
     sink_ready: std.sync.Channel<Video<Rgb24>>,
     sink_free: std.sync.Channel<Video<Rgb24>>,
     infer_ready: std.sync.Channel<Video<Rgb24>>,
@@ -2463,13 +2453,13 @@ priv fn consume_rgb24(
     det_ready: std.sync.Channel<RgbInferJob>,
     post_ready: std.sync.Channel<RgbDetResult>,
     frame_free: std.sync.Channel<Video<Rgb24>>,
-) -> ColorOut needs { Decoder, std.sys.Clock, std.sys.Stdio } fails { StreamError, std.sys.IoError } {
+) -> ColorOut needs { std.sys.Clock, std.sys.Stdio } fails { StreamError, std.sys.IoError } {
     let det_pipeline = s.onnx_enabled && (s.track || s.osd || s.has_analytics)
-    defer SlotEdge.close_all(free, ready)
+    defer DecodedFrameEdge.close(ready)
+    defer cancel_flag.store(true, std.sync.Ordering.Release)
     defer if !det_pipeline { FrameEdge.close_ready(sink_ready) }
     defer FrameEdge.close_ready(infer_ready)
     defer std.sync.Channel.close(det_ready)
-    errdefer Decoder.cancel(s.ctx)
 
     let width = s.width
     let height = s.height
@@ -2491,29 +2481,25 @@ priv fn consume_rgb24(
     let count = 0u64
 
     loop {
-        let .Some(slot) = SlotEdge.next_ready(ready) else { break }
-        let index = slot.index
-        let number = slot.number
+        let .Some(dframe) = DecodedFrameEdge.recv(ready) else { break }
+        let number = dframe.number
         let next_count = count + 1
         let need_log = !s.sink_quiet_log && (next_count == 1 || number == s.limit || next_count % 30 == 0)
-        let stamp = if need_log || s.av_sync || s.sink_stream || s.onnx_enabled { Decoder.pts(s.ctx, index) } else { 0i64 }
+        let stamp = dframe.pts_us
         if s.av_sync {
-            sync.advance_audio(Decoder.audio_pts(s.ctx))
+            sync.advance_audio(audio_pts.load(std.sync.Ordering.Acquire))
             if sync.classify_video(stamp) == .DropLate {
                 av_dropped += 1
-                if !SlotEdge.recycle(free, move slot) { break }
                 continue
             }
         }
         let sink_ok = true
         if det_pipeline {
             let .Some(target) = FrameEdge.recv(frame_free) else {
-                Slot.retire(move slot)
                 break
             }
             let before = std.sys.Clock.now()
-            if Decoder.render_rgb24(s.ctx, index, mut target.data.slice_mut(0, frame_bytes)) < 0 {
-                Slot.retire(move slot)
+            if !dframe.render_rgb24(mut target.data.slice_mut(0, frame_bytes)) {
                 FramePool.give(mut pool, move target)
                 fail StreamError {}
             }
@@ -2566,8 +2552,7 @@ priv fn consume_rgb24(
                 .None => FramePool.take(mut pool, width, height, stamp),
             }
             let before = std.sys.Clock.now()
-            if Decoder.render_rgb24(s.ctx, index, mut target.data.slice_mut(0, frame_bytes)) < 0 {
-                Slot.retire(move slot)
+            if !dframe.render_rgb24(mut target.data.slice_mut(0, frame_bytes)) {
                 FramePool.give(mut pool, move target)
                 fail StreamError {}
             }
@@ -2615,12 +2600,11 @@ priv fn consume_rgb24(
         }
         if count == 0 { first = std.sys.Clock.now() - s.start }
         count = next_count
-        let recycled = SlotEdge.recycle(free, move slot)
         if need_log {
             let pts = if stamp == PTS_UNKNOWN { "unknown" } else { "$stamp" }
             std.sys.Stdio.write_out("frame=$number pts_us=$pts size=${width}x$height fmt=rgb24\n")?
         }
-        if !recycled || !sink_ok { break }
+        if !sink_ok { break }
     }
     if move motion_ref is .Some(mref) {
         FramePool.give(mut pool, move mref)
@@ -2672,7 +2656,7 @@ priv fn run_color_sink_stage(
     metrics_enabled: bool,
     ready: std.sync.Channel<Video<Rgb24>>,
     free: std.sync.Channel<Video<Rgb24>>,
-) -> (SinkStats, StageMetrics) needs { RtspOut, Mp4Out, std.sys.Clock, std.sys.Stdio } fails { StreamError } {
+) -> (SinkStats, StageMetrics) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { StreamError } {
     match sink_kind {
         .Mp4 { path } => run_mp4_sink_rgb24(path, width, height, metrics_enabled, ready, free)?,
         .Rtsp { url } => run_rtsp_sink_rgb24(url, width, height, metrics_enabled, ready, free)?,
@@ -2688,7 +2672,7 @@ priv fn run_color_sink_stage(
 }
 
 priv fn run_color_pipeline(move opts: Options)
-    needs { Decoder, RtspOut, Mp4Out, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Dns, std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
     fails { StreamError, std.sys.IoError } {
     if opts.decode_only {
         std.sys.Stdio.eprintln("--color cannot be combined with --decode-only")
@@ -2710,16 +2694,15 @@ priv fn run_color_pipeline(move opts: Options)
     let sink_explicit = !(opts.sink is .Default)
     let start = std.sys.Clock.now()
 
-    let .Some(ctx) = Decoder.open(opts.input, if opts.cuda { 1u32 } else { 0u32 }) else {
+    let cancel_flag = std.sync.Atomic.new<bool>(false)
+    let .Some(dec) = PureDecoder.open(opts.input, if opts.cuda { 1u32 } else { 0u32 }, cancel_flag) else {
         fail StreamError {}
     }
-    defer Decoder.close(ctx)
     let opened = std.sys.Clock.now()
 
     let s = StreamMeta {
-        ctx,
-        width: Decoder.width(ctx),
-        height: Decoder.height(ctx),
+        width: dec.width(),
+        height: dec.height(),
         limit: opts.count,
         start,
         decode_only: false,
@@ -2747,9 +2730,12 @@ priv fn run_color_pipeline(move opts: Options)
     }
 
     let pool = FramePool.new(Rgb24 {})
-    let slots = if s.latest { 3u32 } else { 2u32 }
-    let (free, ready) = SlotEdge.open(Decoded {}, slots)?
-    defer SlotEdge.release(move free, move ready)
+    let audio_pts = std.sync.Atomic.new<i64>(dec.audio_pts_us())
+    let dec_ch = std.sync.Channel.new<PureDecoder>(1)
+    defer std.sync.Channel.release(move dec_ch)
+    let _ = dec_ch.try_send(move dec)
+    let ready = DecodedFrameEdge.open(2)
+    defer DecodedFrameEdge.release(move ready)
     let (sink_ready, sink_free) = FrameEdge.open<Rgb24>(2)
     defer FrameEdge.release(move sink_ready, move sink_free)
     let infer_cap = if s.onnx_workers > 1 { s.onnx_workers.to_u64() * 2 } else { 2u64 }
@@ -2787,7 +2773,7 @@ priv fn run_color_pipeline(move opts: Options)
 
     let (decoded, out) = if det_pipeline {
         scope {
-            let producer = fork { produce(s, 0, free, ready)? }
+            let producer = fork { produce(dec_ch, s, 0, cancel_flag, audio_pts, ready)? }
             let det_worker = fork {
                 run_aot_yolo_rgb_det_pool(model, s.aot_size, s.onnx_workers, s.onnx_threads, det_ready, post_ready)?
             }
@@ -2798,7 +2784,7 @@ priv fn run_color_pipeline(move opts: Options)
                 run_color_sink_stage(sink_kind, s.width, s.height, s.metrics, sink_ready, sink_free)?
             }
             let cout = try {
-                consume_rgb24(s, move pool, free, ready, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
+                consume_rgb24(s, move pool, cancel_flag, audio_pts, ready, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
             } catch {
                 StreamError { .. } => {
                     std.tasks.Task.cancel(move producer)
@@ -2848,7 +2834,7 @@ priv fn run_color_pipeline(move opts: Options)
         }
     } else {
         scope {
-            let producer = fork { produce(s, 0, free, ready)? }
+            let producer = fork { produce(dec_ch, s, 0, cancel_flag, audio_pts, ready)? }
             let infer_worker = fork {
                 if s.onnx_enabled {
                     run_color_infer_backend(model, ilog, s.aot_size, s.onnx_workers, s.onnx_threads, s.metrics, infer_ready, infer_free)?
@@ -2860,7 +2846,7 @@ priv fn run_color_pipeline(move opts: Options)
                 run_color_sink_stage(sink_kind, s.width, s.height, s.metrics, sink_ready, sink_free)?
             }
             let cout = try {
-                consume_rgb24(s, move pool, free, ready, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
+                consume_rgb24(s, move pool, cancel_flag, audio_pts, ready, sink_ready, sink_free, infer_ready, infer_free, det_ready, post_ready, frame_free)?
             } catch {
                 StreamError { .. } => {
                     std.tasks.Task.cancel(move producer)
@@ -2952,92 +2938,8 @@ priv fn run_color_pipeline(move opts: Options)
     }
 }
 
-shareable extern service MediaSymbols {
-    @c_symbol("bloodstream_simd_yuv420p_to_rgb24")
-    fn simd_yuv420p_to_rgb24() -> std.ffi.CFn<fn([u8], u64, [u8], u64, [u8], u64, u64, u64, u32, mut [u8]) -> ()>
-    @c_symbol("bloodstream_simd_nv12_to_rgb24")
-    fn simd_nv12_to_rgb24() -> std.ffi.CFn<fn([u8], u64, [u8], u64, u64, u64, u32, mut [u8]) -> ()>
-    @c_symbol("bloodstream_simd_yuv422p_to_rgb24")
-    fn simd_yuv422p_to_rgb24() -> std.ffi.CFn<fn([u8], u64, [u8], u64, [u8], u64, u64, u64, u32, mut [u8]) -> ()>
-    @c_symbol("bloodstream_simd_yuv444p_to_rgb24")
-    fn simd_yuv444p_to_rgb24() -> std.ffi.CFn<fn([u8], u64, [u8], u64, [u8], u64, u64, u64, u32, mut [u8]) -> ()>
-    @c_symbol("bloodstream_simd_rgb24_to_yuv420p")
-    fn simd_rgb24_to_yuv420p() -> std.ffi.CFn<fn([u8], u64, u64, u64, u64, mut [u8], u64, mut [u8], u64, mut [u8], u64) -> ()>
-    @c_symbol("bloodstream_simd_packed_to_gray8")
-    fn simd_packed_to_gray8() -> std.ffi.CFn<fn([u8], u64, u64, u64, u32, mut [u8], u64) -> ()>
-    @c_symbol("bloodstream_simd_packed_to_rgb24")
-    fn simd_packed_to_rgb24() -> std.ffi.CFn<fn([u8], u64, u64, u64, u32, mut [u8]) -> ()>
-    @c_symbol("bloodstream_demux_probe")
-    fn demux_probe() -> std.ffi.CFn<fn([u8]) -> u32>
-    @c_symbol("bloodstream_mp4_parse_meta")
-    fn mp4_parse_meta() -> std.ffi.CFn<fn([u8], mut [u64], mut [u8]) -> i32>
-    @c_symbol("bloodstream_mp4_parse_samples")
-    fn mp4_parse_samples() -> std.ffi.CFn<fn([u8], mut [u64], mut [u32], mut [u32], mut [i64], mut [i64]) -> i64>
-    @c_symbol("bloodstream_annexb_count_aus")
-    fn annexb_count_aus() -> std.ffi.CFn<fn([u8], u32) -> i64>
-    @c_symbol("bloodstream_annexb_parse_aus")
-    fn annexb_parse_aus() -> std.ffi.CFn<fn([u8], u32, mut [u64], mut [u32], mut [u32]) -> i64>
-    @c_symbol("bloodstream_raw_image_parse_meta")
-    fn raw_image_parse_meta() -> std.ffi.CFn<fn([u8], mut [u64]) -> i32>
-    @c_symbol("bloodstream_raw_image_decode")
-    fn raw_image_decode() -> std.ffi.CFn<fn([u8], mut [u8]) -> i32>
-    @c_symbol("bloodstream_h264_build_avcc")
-    fn h264_build_avcc() -> std.ffi.CFn<fn([u8], mut [u8]) -> i64>
-    @c_symbol("bloodstream_h264_packet_to_avcc")
-    fn h264_packet_to_avcc() -> std.ffi.CFn<fn([u8], mut [u8]) -> i64>
-    @c_symbol("bloodstream_mp4_header_size")
-    fn mp4_header_size() -> std.ffi.CFn<fn(u64, u64, u64, u32) -> u64>
-    @c_symbol("bloodstream_mp4_build_faststart_prefix")
-    fn mp4_build_faststart_prefix() -> std.ffi.CFn<fn(u32, u32, u32, [u8], [u32], [u32], [u32], u64, mut [u8]) -> i64>
-    @c_symbol("bloodstream_rtsp_parse_url")
-    fn rtsp_parse_url() -> std.ffi.CFn<fn([u8], mut [u8], mut [u8], mut [u8], mut [u64]) -> i32>
-    @c_symbol("bloodstream_rtsp_build_request")
-    fn rtsp_build_request() -> std.ffi.CFn<fn(u32, [u8], u32, [u8], [u8], [u8], [u8], mut [u8]) -> i64>
-    @c_symbol("bloodstream_rtsp_parse_response")
-    fn rtsp_parse_response() -> std.ffi.CFn<fn([u8], mut [u8], mut [u8], mut [u64]) -> i32>
-    @c_symbol("bloodstream_sdp_parse_video")
-    fn sdp_parse_video() -> std.ffi.CFn<fn([u8], mut [u8], mut [u8], mut [u64]) -> i32>
-    @c_symbol("bloodstream_sdp_build_h264")
-    fn sdp_build_h264() -> std.ffi.CFn<fn([u8], u32, u32, mut [u8]) -> i64>
-    @c_symbol("bloodstream_rtp_h264_depacketize")
-    fn rtp_h264_depacketize() -> std.ffi.CFn<fn([u8], u32, mut [u8], mut [u64]) -> i32>
-    @c_symbol("bloodstream_rtp_h264_packetize_interleaved")
-    fn rtp_h264_packetize_interleaved() -> std.ffi.CFn<fn([u8], u32, u32, u32, u32, u32, mut [u32], mut [u8]) -> i64>
-}
-
-// Keep all Pure-Blood `@c_fn` media entry points (color SIMD, MP4 demux/mux,
-// RTSP/SDP/RTP) reachable from `bloodstream.main` for C-ABI linking.
-pub fn anchor_pure_blood_media() needs { MediaSymbols } {
-    let _ = MediaSymbols.simd_yuv420p_to_rgb24()
-    let _ = MediaSymbols.simd_nv12_to_rgb24()
-    let _ = MediaSymbols.simd_yuv422p_to_rgb24()
-    let _ = MediaSymbols.simd_yuv444p_to_rgb24()
-    let _ = MediaSymbols.simd_rgb24_to_yuv420p()
-    let _ = MediaSymbols.simd_packed_to_gray8()
-    let _ = MediaSymbols.simd_packed_to_rgb24()
-    let _ = MediaSymbols.demux_probe()
-    let _ = MediaSymbols.mp4_parse_meta()
-    let _ = MediaSymbols.mp4_parse_samples()
-    let _ = MediaSymbols.annexb_count_aus()
-    let _ = MediaSymbols.annexb_parse_aus()
-    let _ = MediaSymbols.raw_image_parse_meta()
-    let _ = MediaSymbols.raw_image_decode()
-    let _ = MediaSymbols.h264_build_avcc()
-    let _ = MediaSymbols.h264_packet_to_avcc()
-    let _ = MediaSymbols.mp4_header_size()
-    let _ = MediaSymbols.mp4_build_faststart_prefix()
-    let _ = MediaSymbols.rtsp_parse_url()
-    let _ = MediaSymbols.rtsp_build_request()
-    let _ = MediaSymbols.rtsp_parse_response()
-    let _ = MediaSymbols.sdp_parse_video()
-    let _ = MediaSymbols.sdp_build_h264()
-    let _ = MediaSymbols.rtp_h264_depacketize()
-    let _ = MediaSymbols.rtp_h264_packetize_interleaved()
-}
-
 pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host, Decoder, RtspOut, Mp4Out, OnnxInfer, MediaSymbols, std.os.Libc, std.tasks.PoolTasks } {
-        anchor_pure_blood_media()
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } {
         try { run(std.os.args())? } catch {
             StreamError { .. } => std.os.exit(1),
             _ => ?

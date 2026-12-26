@@ -27,7 +27,7 @@ pub struct BitWriter {
     priv bit_count: u32
 }
 
-pub fn BitWriter.new() -> BitWriter {
+priv fn BitWriter.new() -> BitWriter {
     BitWriter {
         bytes: Vec.with_capacity_u8(256),
         cur_byte: 0u8,
@@ -124,7 +124,7 @@ pub fn BitWriter.write_rbsp_trailing_bits(mut bw: BitWriter) {
 }
 
 /// Returns the raw RBSP byte slice currently flushed in the writer.
-pub fn BitWriter.rbsp_bytes(bw: BitWriter) -> [u8] {
+priv fn BitWriter.rbsp_bytes(bw: BitWriter) -> [u8] {
     bw.bytes.view_of()
 }
 
@@ -2347,9 +2347,9 @@ pub struct H264Encoder {
     priv enc_h: u32
     priv mb_w: u64
     priv mb_h: u64
-    priv padded_w: u64
+    pub padded_w: u64
     priv padded_h: u64
-    priv chroma_w: u64
+    pub chroma_w: u64
     priv chroma_h: u64
     priv fps: u32
     priv qp: i32
@@ -2362,9 +2362,9 @@ pub struct H264Encoder {
     priv src_y: Vec<u8>
     priv src_u: Vec<u8>
     priv src_v: Vec<u8>
-    priv ref_y: Vec<u8>
-    priv ref_u: Vec<u8>
-    priv ref_v: Vec<u8>
+    pub ref_y: Vec<u8>
+    pub ref_u: Vec<u8>
+    pub ref_v: Vec<u8>
     priv rec_y: Vec<u8>
     priv rec_u: Vec<u8>
     priv rec_v: Vec<u8>
@@ -2465,16 +2465,16 @@ pub fn H264Encoder.with_gop(width: u32, height: u32, fps: u32, qp: i32, gop_size
     }
 }
 
-pub fn H264Encoder.width(enc: H264Encoder) -> u32 { enc.enc_w }
-pub fn H264Encoder.height(enc: H264Encoder) -> u32 { enc.enc_h }
-pub fn H264Encoder.fps(enc: H264Encoder) -> u32 { enc.fps }
-pub fn H264Encoder.qp(enc: H264Encoder) -> i32 { enc.qp }
-pub fn H264Encoder.frame_count(enc: H264Encoder) -> u64 { enc.frame_count }
-pub fn H264Encoder.padded_stride_y(enc: H264Encoder) -> u64 { enc.padded_w }
-pub fn H264Encoder.padded_stride_uv(enc: H264Encoder) -> u64 { enc.chroma_w }
-pub fn H264Encoder.reconstructed_y(enc: H264Encoder) -> [u8] { enc.ref_y.view_of() }
-pub fn H264Encoder.reconstructed_u(enc: H264Encoder) -> [u8] { enc.ref_u.view_of() }
-pub fn H264Encoder.reconstructed_v(enc: H264Encoder) -> [u8] { enc.ref_v.view_of() }
+priv fn H264Encoder.width(enc: H264Encoder) -> u32 { enc.enc_w }
+priv fn H264Encoder.height(enc: H264Encoder) -> u32 { enc.enc_h }
+priv fn H264Encoder.fps(enc: H264Encoder) -> u32 { enc.fps }
+priv fn H264Encoder.qp(enc: H264Encoder) -> i32 { enc.qp }
+priv fn H264Encoder.frame_count(enc: H264Encoder) -> u64 { enc.frame_count }
+priv fn H264Encoder.padded_stride_y(enc: H264Encoder) -> u64 { enc.padded_w }
+priv fn H264Encoder.padded_stride_uv(enc: H264Encoder) -> u64 { enc.chroma_w }
+priv fn H264Encoder.reconstructed_y(enc: H264Encoder) -> [u8] { enc.ref_y.view_of() }
+priv fn H264Encoder.reconstructed_u(enc: H264Encoder) -> [u8] { enc.ref_u.view_of() }
+priv fn H264Encoder.reconstructed_v(enc: H264Encoder) -> [u8] { enc.ref_v.view_of() }
 
 /// Returns a valid ISO/IEC 14496-15 `AVCDecoderConfigurationRecord` (`avcC`)
 /// ready for `mp4_mux.blood` (`bloodstream_mp4_build_faststart_prefix`).

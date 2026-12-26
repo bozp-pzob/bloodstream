@@ -1,0 +1,930 @@
+namespace bloodstream
+
+// Pure-Blood ONNX Runtime Replacement (`pure_onnx_infer.blood`).
+//
+// Zero C FFI / zero `libonnxruntime.so` / zero external protobuf dependencies:
+//   - Reads raw `.onnx` model bytes via `std.sys.Fs.read`.
+//   - Compiles `.onnx` in-memory to `VNMG0001` FP32 (`compile_onnx_bytes_to_bsm(..., 0, false)`)
+//     auto-detecting static spatial dimensions (e.g. 224x224 classifiers, 640x640 YOLOv8n)
+//     and normalization/head mode (`GRAPH_PRE_RESIZE_IMAGENET` / `GRAPH_PRE_RESIZE_01` /
+//     `GRAPH_PRE_LETTERBOX_01`, `GRAPH_HEAD_CLASSIFIER` / `GRAPH_HEAD_YOLO_DETECT`).
+//   - Executes via Pure-Blood AVX2 `GraphModel` workers (`aot_graph.blood`) with
+//     optional SIMD motion gating (`motion_threshold`), per-stage latency histograms,
+//     structured JSONL inference telemetry, intra-frame threading (`threads`), and
+//     multi-worker data-parallel pooling (`workers`).
+
+/// Reads an `.onnx` file from disk, compiles it in-memory to an FP32 `VNMG0001`
+/// graph binary, and parses it into an immutable shareable `GraphModel`.
+pub fn load_onnx_graph_model(
+    model_path: str,
+) -> GraphModel needs { std.sys.Fs, std.sys.Stdio } fails { StreamError } {
+    let raw = try {
+        std.sys.Fs.read(model_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("pure-onnx: failed to read .onnx model file")
+            fail StreamError {}
+        }
+    }
+    let bsm = compile_onnx_bytes_to_bsm(raw.view_of(), 0u32, false)?
+    GraphModel.from_bytes(bsm.view_of())?
+}
+
+priv struct PureOnnxMotionGate {
+    threshold: u64
+    has_ref: bool
+    ref_data: Vec<u8>
+}
+
+priv fn PureOnnxMotionGate.new(threshold: u64) -> PureOnnxMotionGate {
+    PureOnnxMotionGate {
+        threshold,
+        has_ref: false,
+        ref_data: Vec.with_capacity_u8(0),
+    }
+}
+
+priv fn PureOnnxMotionGate.should_infer(mut gate: PureOnnxMotionGate, frame: Video<Gray8>) -> bool {
+    if gate.threshold == 0 {
+        return true
+    }
+    let pixels = frame.data.len()
+    if !gate.has_ref || gate.ref_data.len() != pixels {
+        std.Vec.resize_u8(mut gate.ref_data, pixels, 0u8)
+        copy_bytes(frame.data, mut gate.ref_data)
+        gate.has_ref = true
+        return true
+    }
+    let changed = simd_changed_pixels(frame.data.view_of(), gate.ref_data.view_of(), 16u8)
+    if changed * 1000 < pixels * gate.threshold {
+        return false
+    }
+    copy_bytes(frame.data, mut gate.ref_data)
+    true
+}
+
+priv fn pure_onnx_take_slot(sc: GraphScratch, idx: u64) -> Vec<f32> {
+    match move sc.slot_ch[idx].try_recv() {
+        .Ok(v) => v,
+        .Err(_) => {
+            let z = Vec.with_capacity<f32>(16)
+            for _ in 0u64..16 { z.push(0.0f32) }
+            z
+        }
+    }
+}
+
+priv fn pure_onnx_put_slot(sc: GraphScratch, idx: u64, move v: Vec<f32>) {
+    let _ = sc.slot_ch[idx].try_send(move v)
+}
+
+priv fn pure_onnx_pool_cap(threads: u32) -> u64 {
+    let raw_cap = if threads <= 1 {
+        1u64
+    } else if threads >= 4 {
+        threads.to_u64() * 2
+    } else {
+        threads.to_u64()
+    }
+    if raw_cap > 8 { 8u64 } else { raw_cap }
+}
+
+priv fn run_pure_onnx_motion_pump(
+    motion_threshold: u32,
+    src_ready: std.sync.Channel<Video<Gray8>>,
+    dst_ready: std.sync.Channel<Video<Gray8>>,
+    free: std.sync.Channel<Video<Gray8>>,
+) {
+    defer FrameEdge.close_ready(dst_ready)
+    let gate = PureOnnxMotionGate.new(motion_threshold.to_u64())
+    loop {
+        let .Some(frame) = FrameEdge.recv(src_ready) else { break }
+        if !gate.should_infer(frame) {
+            FrameEdge.recycle(free, move frame)
+            continue
+        }
+        if !(dst_ready.send(move frame) is .Ok(_)) {
+            break
+        }
+    }
+}
+
+priv fn run_pure_onnx_worker(
+    model: GraphModel,
+    threads: u32,
+    motion_threshold: u32,
+    metrics_enabled: bool,
+    collect_log: bool,
+    ready: std.sync.Channel<Video<Gray8>>,
+    free: std.sync.Channel<Video<Gray8>>,
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let sc = GraphScratch.for_model(model)
+    defer GraphScratch.release(move sc)
+    let pool_cap = pure_onnx_pool_cap(threads)
+    let ts_pool = std.sync.Channel.new<GraphThreadScratch>(pool_cap)
+    defer std.sync.Channel.release(move ts_pool)
+    for _ in 0u64..pool_cap {
+        let _ = ts_pool.try_send(GraphThreadScratch.new(model.max_im2col, model.max_wino))
+    }
+
+    let gate = PureOnnxMotionGate.new(motion_threshold.to_u64())
+    let cached_w = 0u64
+    let cached_h = 0u64
+    let lb_new_w = 0u64
+    let lb_new_h = 0u64
+    let lb_pad_x = 0u64
+    let lb_pad_y = 0u64
+    let lb_scale = 1.0
+    let x_lut: Vec<u64> = []
+    let y_lut: Vec<u64> = []
+
+    let metrics = StageMetrics.new(metrics_enabled, 4096)
+    let log_rows: Vec<InferLogRow> = []
+    let frames = 0u64
+    let last_class = 0u64
+    let last_score_milli = 0i64
+    let preprocess_ns_total = 0u64
+    let infer_ns_total = 0u64
+
+    loop {
+        let .Some(frame) = FrameEdge.recv(ready) else { break }
+        if !gate.should_infer(frame) {
+            FrameEdge.recycle(free, move frame)
+            continue
+        }
+        let fw = frame.width
+        let fh = frame.height
+        let fpts = frame.pts_us
+        if fw != cached_w || fh != cached_h {
+            if model.pre_mode == GRAPH_PRE_LETTERBOX_01 {
+                let sw = fw.to_f64()
+                let sh = fh.to_f64()
+                let sx = model.in_w.to_f64() / sw
+                let sy = model.in_h.to_f64() / sh
+                lb_scale = if sx < sy { sx } else { sy }
+                lb_new_w = (sw * lb_scale + 0.5).to_u64()
+                lb_new_h = (sh * lb_scale + 0.5).to_u64()
+                lb_pad_x = (model.in_w - lb_new_w) / 2
+                lb_pad_y = (model.in_h - lb_new_h) / 2
+                x_lut = build_resize_lut(fw, lb_new_w)
+                y_lut = build_resize_lut(fh, lb_new_h)
+            } else {
+                x_lut = build_resize_lut(fw, model.in_w)
+                y_lut = build_resize_lut(fh, model.in_h)
+            }
+            cached_w = fw
+            cached_h = fh
+        }
+        let t0 = std.sys.Clock.now()
+        let in_buf = pure_onnx_take_slot(sc, 0)
+        let in_n = in_buf.len()
+        preprocess_graph_frame(
+            frame, model, lb_new_w, lb_new_h, lb_pad_x, lb_pad_y,
+            x_lut.view_of(), y_lut.view_of(), mut in_buf.slice_mut(0, in_n),
+        )
+        pure_onnx_put_slot(sc, 0, move in_buf)
+        FrameEdge.recycle(free, move frame)
+        let t1 = std.sys.Clock.now()
+
+        if model.head_kind == GRAPH_HEAD_YOLO_DETECT {
+            let dets = graph_forward_detect(
+                model, sc, ts_pool, fw, fh, lb_scale, lb_pad_x.to_f64(), lb_pad_y.to_f64(),
+                0.28f32, 0.45, threads,
+            )
+            let t2 = std.sys.Clock.now()
+            let pre_ns = t1 - t0
+            let inf_ns = t2 - t1
+            if dets.len() > 0 {
+                last_class = dets[0].cls
+                last_score_milli = dets[0].score_milli
+            }
+            if collect_log {
+                log_rows.push(InferLogRow {
+                    pts_us: fpts,
+                    line: format_det_log_line(fpts, fw, fh, pre_ns / 1000, inf_ns / 1000, dets.view_of()),
+                })
+            }
+            preprocess_ns_total += pre_ns
+            infer_ns_total += inf_ns
+            if metrics_enabled {
+                metrics.record(t2 - t0)
+            }
+        } else {
+            let (cls, score_milli) = graph_forward_classify(model, sc, ts_pool, threads)
+            let t2 = std.sys.Clock.now()
+            let pre_ns = t1 - t0
+            let inf_ns = t2 - t1
+            last_class = cls
+            last_score_milli = score_milli
+            if collect_log {
+                log_rows.push(InferLogRow {
+                    pts_us: fpts,
+                    line: format_cls_log_line(fpts, fw, fh, pre_ns / 1000, inf_ns / 1000, cls, score_milli),
+                })
+            }
+            preprocess_ns_total += pre_ns
+            infer_ns_total += inf_ns
+            if metrics_enabled {
+                metrics.record(t2 - t0)
+            }
+        }
+        frames += 1
+    }
+    (InferStats { frames, last_class, last_score_milli, preprocess_ns_total, infer_ns_total }, metrics, log_rows)
+}
+
+priv fn run_pure_onnx_workers(
+    model: GraphModel,
+    workers: u32,
+    threads: u32,
+    motion_threshold: u32,
+    metrics_enabled: bool,
+    collect_log: bool,
+    ready: std.sync.Channel<Video<Gray8>>,
+    free: std.sync.Channel<Video<Gray8>>,
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Clock, std.tasks.Tasks } {
+    if workers <= 1 {
+        return run_pure_onnx_worker(model, threads, motion_threshold, metrics_enabled, collect_log, ready, free)
+    }
+    scope {
+        let task = fork {
+            run_pure_onnx_worker(model, threads, motion_threshold, metrics_enabled, collect_log, ready, free)
+        }
+        let rest = run_pure_onnx_workers(
+            model, workers - 1, threads, motion_threshold, metrics_enabled, collect_log, ready, free,
+        )
+        let first = std.tasks.Task.join_ok(move task)
+        merge_infer_results(move first, move rest)
+    }
+}
+
+/// Runs a single-worker Pure-Blood ONNX inference stage over a `FrameEdge<Gray8>`.
+/// Compiles `.onnx` in-memory to an FP32 `GraphModel` with zero `libonnxruntime.so`.
+priv fn run_pure_onnx_infer_stage(
+    model_path: str,
+    threads: u32,
+    motion_threshold: u32,
+    metrics_enabled: bool,
+    collect_log: bool,
+    ready: std.sync.Channel<Video<Gray8>>,
+    free: std.sync.Channel<Video<Gray8>>,
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    run_pure_onnx_infer_stage_pooled(
+        model_path, 1u32, threads, motion_threshold, metrics_enabled, collect_log, ready, free,
+    )?
+}
+
+/// Runs a `workers`-wide data-parallel Pure-Blood ONNX inference stage over a
+/// shared immutable `GraphModel` compiled in-memory from `.onnx`.
+///
+/// When `motion_threshold > 0` and `workers > 1`, a shared front-end SIMD motion
+/// gate filters static frames once before fan-out so static sequences infer exactly
+/// the initial reference frame regardless of worker count.
+priv fn run_pure_onnx_infer_stage_pooled(
+    model_path: str,
+    workers: u32,
+    threads: u32,
+    motion_threshold: u32,
+    metrics_enabled: bool,
+    collect_log: bool,
+    ready: std.sync.Channel<Video<Gray8>>,
+    free: std.sync.Channel<Video<Gray8>>,
+) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    defer FrameEdge.close_all(ready, free)
+    let model = load_onnx_graph_model(model_path)?
+    let eff_workers = if workers == 0 { 1u32 } else { workers }
+    let eff_threads = if threads == 0 { 1u32 } else { threads }
+    if motion_threshold > 0 && eff_workers > 1 {
+        let gated_cap = eff_workers.to_u64() * 2 + 2
+        let gated_ready = std.sync.Channel.new<Video<Gray8>>(gated_cap)
+        defer std.sync.Channel.release(move gated_ready)
+        return scope {
+            let pump = fork {
+                run_pure_onnx_motion_pump(motion_threshold, ready, gated_ready, free)
+            }
+            let res = run_pure_onnx_workers(
+                model, eff_workers, eff_threads, 0u32, metrics_enabled, collect_log, gated_ready, free,
+            )
+            std.tasks.Task.join_ok(move pump)
+            res
+        }
+    }
+    run_pure_onnx_workers(
+        model, eff_workers, eff_threads, motion_threshold, metrics_enabled, collect_log, ready, free,
+    )
+}
+
+/// Drop-in Pure-Blood replacement for `run_onnx_pool` (`--onnx` pipeline backend).
+pub fn run_pure_onnx_pool(
+    model_path: str,
+    infer_log_path: str,
+    workers: u32,
+    threads: u32,
+    metrics_enabled: bool,
+    ready: std.sync.Channel<Video<Gray8>>,
+    free: std.sync.Channel<Video<Gray8>>,
+) -> (InferStats, StageMetrics) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    let collect_log = !infer_log_path.is_empty()
+    let (stats, metrics, rows) = run_pure_onnx_infer_stage_pooled(
+        model_path, workers, threads, 0u32, metrics_enabled, collect_log, ready, free,
+    )?
+    write_infer_log(infer_log_path, move rows)?
+    (stats, metrics)
+}
+
+priv fn run_pure_onnx_det_worker(
+    model: GraphModel,
+    threads: u32,
+    det_ready: std.sync.Channel<InferJob>,
+    post_ready: std.sync.Channel<DetResult>,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    let sc = GraphScratch.for_model(model)
+    defer GraphScratch.release(move sc)
+    let pool_cap = pure_onnx_pool_cap(threads)
+    let ts_pool = std.sync.Channel.new<GraphThreadScratch>(pool_cap)
+    defer std.sync.Channel.release(move ts_pool)
+    for _ in 0u64..pool_cap {
+        let _ = ts_pool.try_send(GraphThreadScratch.new(model.max_im2col, model.max_wino))
+    }
+
+    let cached_w = 0u64
+    let cached_h = 0u64
+    let lb_new_w = 0u64
+    let lb_new_h = 0u64
+    let lb_pad_x = 0u64
+    let lb_pad_y = 0u64
+    let lb_scale = 1.0
+    let x_lut: Vec<u64> = []
+    let y_lut: Vec<u64> = []
+
+    loop {
+        let job = match move (try det_ready.recv()) {
+            .Ok(j) => j,
+            .Err(_) => break,
+        }
+        let fw = job.frame.width
+        let fh = job.frame.height
+        if fw != cached_w || fh != cached_h {
+            if model.pre_mode == GRAPH_PRE_LETTERBOX_01 {
+                let sw = fw.to_f64()
+                let sh = fh.to_f64()
+                let sx = model.in_w.to_f64() / sw
+                let sy = model.in_h.to_f64() / sh
+                lb_scale = if sx < sy { sx } else { sy }
+                lb_new_w = (sw * lb_scale + 0.5).to_u64()
+                lb_new_h = (sh * lb_scale + 0.5).to_u64()
+                lb_pad_x = (model.in_w - lb_new_w) / 2
+                lb_pad_y = (model.in_h - lb_new_h) / 2
+                x_lut = build_resize_lut(fw, lb_new_w)
+                y_lut = build_resize_lut(fh, lb_new_h)
+            } else {
+                lb_scale = 1.0
+                lb_new_w = model.in_w
+                lb_new_h = model.in_h
+                lb_pad_x = 0
+                lb_pad_y = 0
+                x_lut = build_resize_lut(fw, model.in_w)
+                y_lut = build_resize_lut(fh, model.in_h)
+            }
+            cached_w = fw
+            cached_h = fh
+        }
+        let t0 = std.sys.Clock.now()
+        let in_buf = pure_onnx_take_slot(sc, 0)
+        let in_n = in_buf.len()
+        preprocess_graph_frame(
+            job.frame, model, lb_new_w, lb_new_h, lb_pad_x, lb_pad_y,
+            x_lut.view_of(), y_lut.view_of(), mut in_buf.slice_mut(0, in_n),
+        )
+        pure_onnx_put_slot(sc, 0, move in_buf)
+        let t1 = std.sys.Clock.now()
+        let dets = if model.head_kind == GRAPH_HEAD_YOLO_DETECT {
+            graph_forward_detect(
+                model, sc, ts_pool, fw, fh, lb_scale, lb_pad_x.to_f64(), lb_pad_y.to_f64(),
+                0.28f32, 0.45, threads,
+            )
+        } else {
+            graph_execute_core(model, sc, ts_pool, threads)
+            Vec.new<DetBox>()
+        }
+        let t2 = std.sys.Clock.now()
+        let res = DetResult {
+            seq: job.seq,
+            frame: job.frame,
+            has_dets: true,
+            dets,
+            pre_ns: t1 - t0,
+            inf_ns: t2 - t1,
+        }
+        if !(post_ready.send(move res) is .Ok(_)) {
+            break
+        }
+    }
+}
+
+priv fn run_pure_onnx_det_workers(
+    model: GraphModel,
+    workers: u32,
+    threads: u32,
+    det_ready: std.sync.Channel<InferJob>,
+    post_ready: std.sync.Channel<DetResult>,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    if workers <= 1 {
+        run_pure_onnx_det_worker(model, threads, det_ready, post_ready)
+        return
+    }
+    scope {
+        let task = fork { run_pure_onnx_det_worker(model, threads, det_ready, post_ready) }
+        run_pure_onnx_det_workers(model, workers - 1, threads, det_ready, post_ready)
+        std.tasks.Task.join_ok(move task)
+    }
+}
+
+/// Drop-in Pure-Blood replacement for `run_onnx_det_pool` (`--onnx --track/--osd`).
+pub fn run_pure_onnx_det_pool(
+    model_path: str,
+    workers: u32,
+    threads: u32,
+    det_ready: std.sync.Channel<InferJob>,
+    post_ready: std.sync.Channel<DetResult>,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { StreamError } {
+    defer std.sync.Channel.close(det_ready)
+    defer std.sync.Channel.close(post_ready)
+    let model = load_onnx_graph_model(model_path)?
+    let eff_workers = if workers == 0 { 1u32 } else { workers }
+    let eff_threads = if threads == 0 { 1u32 } else { threads }
+    run_pure_onnx_det_workers(model, eff_workers, eff_threads, det_ready, post_ready)
+}
+
+// ============================================================================
+// Unit & Real-Model Parity Tests (Zero libonnxruntime.so)
+// ============================================================================
+
+priv fn pure_onnx_make_pattern_frame(w: u64, h: u64, seed: u64, pts_us: i64) -> Video<Gray8> {
+    let n = w * h
+    let data = Vec.with_capacity_u8(n)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let v = ((x * 5 + y * 3 + seed * 29) & 255u64).to_u8()
+            data.push_byte(v)
+        }
+    }
+    Video<Gray8> {
+        fmt: Gray8 {},
+        width: w,
+        height: h,
+        stride: w,
+        pts_us,
+        data,
+    }
+}
+
+priv fn pure_onnx_make_solid_frame(w: u64, h: u64, val: u8, pts_us: i64) -> Video<Gray8> {
+    let n = w * h
+    let data = Vec.with_capacity_u8(n)
+    std.Vec.resize_u8(mut data, n, val)
+    Video<Gray8> {
+        fmt: Gray8 {},
+        width: w,
+        height: h,
+        stride: w,
+        pts_us,
+        data,
+    }
+}
+
+priv fn pure_onnx_str_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0 { return true }
+    if needle.len() > hay.len() { return false }
+    let limit = hay.len() - needle.len() + 1
+    for i in 0u64..limit {
+        let matched = for j in 0u64..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn pure_onnx_abs_i64(v: i64) -> i64 {
+    if v < 0 { -v } else { v }
+}
+
+priv fn pure_onnx_decode_mp4_gray_frame(path: str, target_idx: u64) -> Option<Video<Gray8>> needs { std.sys.Fs } {
+    let mp4_bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => { return .None }
+    }
+    if mp4_bytes.len() == 0 { return .None }
+    let (rc, vid, _aud) = mp4_parse_tracks(mp4_bytes.view_of())
+    if rc != 0i32 || !vid.valid || vid.codec_id != DEMUX_CODEC_H264 {
+        return .None
+    }
+    let extra = mp4_bytes.view_of()[vid.extra_start..(vid.extra_start + vid.extra_len)]
+    let dec = H264Decoder.new()
+    if !dec.configure_avcc(extra) { return .None }
+    let vsamples = Vec.with_capacity<Mp4Sample>(vid.sample_count)
+    if mp4_build_track_samples(mp4_bytes.view_of(), vid, false, mut vsamples) != 0i32 {
+        return .None
+    }
+    let decoded = 0u64
+    let limit = if target_idx + 12 < vsamples.len() { target_idx + 12 } else { vsamples.len() }
+    for si in 0u64..limit {
+        let s = vsamples[si]
+        let pkt = mp4_bytes.view_of()[s.offset..(s.offset + s.size.to_u64())]
+        if dec.push_packet(pkt, s.pts_us, false) < 0i32 {
+            return .None
+        }
+        loop {
+            let opt = dec.pop_frame()
+            if opt is .Some(frame) {
+                if decoded == target_idx {
+                    let w = frame.width.to_u64()
+                    let h = frame.height.to_u64()
+                    return .Some(Video<Gray8> {
+                        fmt: Gray8 {},
+                        width: w,
+                        height: h,
+                        stride: w,
+                        pts_us: frame.pts_us,
+                        data: frame.y,
+                    })
+                }
+                decoded += 1
+            } else {
+                break
+            }
+        }
+    }
+    dec.flush()
+    loop {
+        let opt = dec.pop_frame()
+        if opt is .Some(frame) {
+            if decoded == target_idx {
+                let w = frame.width.to_u64()
+                let h = frame.height.to_u64()
+                return .Some(Video<Gray8> {
+                    fmt: Gray8 {},
+                    width: w,
+                    height: h,
+                    stride: w,
+                    pts_us: frame.pts_us,
+                    data: frame.y,
+                })
+            }
+            decoded += 1
+        } else {
+            break
+        }
+    }
+    .None
+}
+
+test "pure_onnx_infer MobileNetV2 stage, motion gating (29/30 skipped), and 2-worker pool" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let probe = try { std.sys.Fs.read(".deps/models/mobilenetv2-12.onnx")? } catch {
+            std.sys.IoError { .. } => { return }
+        }
+        assert probe.len() > 0
+
+        // 1. Single-worker stage with metrics + JSONL log collection
+        let ok1 = try {
+            let (ready, free) = FrameEdge.open<Gray8>(4)
+            defer FrameEdge.release(move ready, move free)
+            scope {
+                let worker = fork {
+                    run_pure_onnx_infer_stage(
+                        ".deps/models/mobilenetv2-12.onnx", 2u32, 0u32, true, true, ready, free,
+                    )?
+                }
+                let f0 = pure_onnx_make_pattern_frame(320, 240, 1, 0)
+                let f1 = pure_onnx_make_pattern_frame(320, 240, 2, 33333)
+                assert FrameEdge.dispatch(ready, free, f0)
+                assert FrameEdge.dispatch(ready, free, f1)
+                FrameEdge.close_ready(ready)
+                let (stats, metrics, rows) = match move std.tasks.Task.join(move worker) {
+                    .Ok(r) => r,
+                    .Err(e) => fail e,
+                }
+                assert stats.frames == 2
+                assert stats.last_class < 1000
+                assert metrics.count == 2
+                assert rows.len() == 2
+                assert pure_onnx_str_contains(rows[0].line, "\"top1\":")
+                assert pure_onnx_str_contains(rows[1].line, "\"pts_us\":33333")
+                true
+            }
+        } catch {
+            StreamError {} => false
+        }
+        assert ok1
+
+        // 2. Motion-threshold=50 skips 29/30 static frames (single-worker)
+        let ok2 = try {
+            let (ready, free) = FrameEdge.open<Gray8>(4)
+            defer FrameEdge.release(move ready, move free)
+            scope {
+                let worker = fork {
+                    run_pure_onnx_infer_stage(
+                        ".deps/models/mobilenetv2-12.onnx", 2u32, 50u32, false, true, ready, free,
+                    )?
+                }
+                let static_frame = pure_onnx_make_solid_frame(320, 180, 128u8, 0)
+                for i in 0u64..30 {
+                    static_frame.pts_us = (i * 33333).to_i64()
+                    assert FrameEdge.dispatch(ready, free, static_frame)
+                }
+                FrameEdge.close_ready(ready)
+                let (stats, _metrics, rows) = match move std.tasks.Task.join(move worker) {
+                    .Ok(r) => r,
+                    .Err(e) => fail e,
+                }
+                assert stats.frames == 1
+                assert stats.last_class < 1000
+                assert rows.len() == 1
+                true
+            }
+        } catch {
+            StreamError {} => false
+        }
+        assert ok2
+
+        // 3. 2-worker pooled mode processes all 4 frames + pooled motion-threshold=50 skips 29/30
+        let ok3 = try {
+            let (ready, free) = FrameEdge.open<Gray8>(6)
+            defer FrameEdge.release(move ready, move free)
+            scope {
+                let pool = fork {
+                    run_pure_onnx_infer_stage_pooled(
+                        ".deps/models/mobilenetv2-12.onnx", 2u32, 1u32, 0u32, true, true, ready, free,
+                    )?
+                }
+                let pat = pure_onnx_make_pattern_frame(320, 240, 7, 0)
+                for i in 0u64..4 {
+                    pat.pts_us = (i * 33333).to_i64()
+                    assert FrameEdge.dispatch(ready, free, pat)
+                }
+                FrameEdge.close_ready(ready)
+                let (stats, metrics, rows) = match move std.tasks.Task.join(move pool) {
+                    .Ok(r) => r,
+                    .Err(e) => fail e,
+                }
+                assert stats.frames == 4
+                assert stats.last_class < 1000
+                assert metrics.count == 4
+                assert rows.len() == 4
+                true
+            }
+        } catch {
+            StreamError {} => false
+        }
+        assert ok3
+
+        let ok4 = try {
+            let (ready, free) = FrameEdge.open<Gray8>(6)
+            defer FrameEdge.release(move ready, move free)
+            scope {
+                let pool = fork {
+                    run_pure_onnx_infer_stage_pooled(
+                        ".deps/models/mobilenetv2-12.onnx", 2u32, 1u32, 50u32, false, false, ready, free,
+                    )?
+                }
+                let static_frame = pure_onnx_make_solid_frame(320, 180, 128u8, 0)
+                for i in 0u64..30 {
+                    static_frame.pts_us = (i * 33333).to_i64()
+                    assert FrameEdge.dispatch(ready, free, static_frame)
+                }
+                FrameEdge.close_ready(ready)
+                let (stats, _metrics, rows) = match move std.tasks.Task.join(move pool) {
+                    .Ok(r) => r,
+                    .Err(e) => fail e,
+                }
+                assert stats.frames == 1
+                assert rows.len() == 0
+                true
+            }
+        } catch {
+            StreamError {} => false
+        }
+        assert ok4
+    }
+}
+
+test "pure_onnx_infer SqueezeNet 1.1 matches AOT squeezenet1.1.veinsw top-1 and score_milli <= 5" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let probe_onnx = try { std.sys.Fs.read(".deps/models/squeezenet1.1-7.onnx")? } catch {
+            std.sys.IoError { .. } => { return }
+        }
+        let probe_aot = try { std.sys.Fs.read(".deps/models/squeezenet1.1.veinsw")? } catch {
+            std.sys.IoError { .. } => { return }
+        }
+        assert probe_onnx.len() > 0 && probe_aot.len() > 0
+
+        let frame = pure_onnx_make_pattern_frame(640, 360, 11, 33333)
+
+        // Reference: Pure-Blood AOT SqueezeNetWeights.load(".deps/models/squeezenet1.1.veinsw")
+        let ok = try {
+            let weights = SqueezeNetWeights.load(".deps/models/squeezenet1.1.veinsw")?
+            let sc = SqueezeNetScratch.new()
+            let tables = NormTables.imagenet()
+            let x_lut = build_resize_lut(frame.width, 224)
+            let y_lut = build_resize_lut(frame.height, 224)
+            preprocess_gray8_224(
+                frame, x_lut.view_of(), y_lut.view_of(), tables,
+                mut sc.img_gray.slice_mut(0, 224 * 224),
+            )
+            squeezenet_forward(
+                weights.data.view_of(),
+                weights.w_off,
+                weights.b_off,
+                mut sc.img_gray.slice_mut(0, 224 * 224),
+                mut sc.buf_a.slice_mut(0, 111 * 111 * 64),
+                mut sc.buf_b.slice_mut(0, 55 * 55 * 128),
+                mut sc.im2col.slice_mut(0, 111 * 9),
+                mut sc.wino_v.slice_mut(0, 16 * (49 * 64 + 16)),
+                mut sc.wino_m.slice_mut(0, 16 * (49 * 256 + 16)),
+                mut sc.logits.slice_mut(0, 1008),
+            )
+            let (aot_cls, aot_score_milli) = argmax_f32(sc.logits.view_of()[0..1000])
+
+            // Pure-Blood ONNX stage on squeezenet1.1-7.onnx
+            let (ready, free) = FrameEdge.open<Gray8>(2)
+            defer FrameEdge.release(move ready, move free)
+            scope {
+                let worker = fork {
+                    run_pure_onnx_infer_stage(
+                        ".deps/models/squeezenet1.1-7.onnx", 2u32, 0u32, true, true, ready, free,
+                    )?
+                }
+                assert FrameEdge.dispatch(ready, free, frame)
+                FrameEdge.close_ready(ready)
+                let (stats, metrics, rows) = match move std.tasks.Task.join(move worker) {
+                    .Ok(r) => r,
+                    .Err(e) => fail e,
+                }
+                assert stats.frames == 1
+                assert metrics.count == 1
+                assert rows.len() == 1
+                assert pure_onnx_str_contains(rows[0].line, "\"top1\":${aot_cls}")
+                assert stats.last_class == aot_cls
+                assert pure_onnx_abs_i64(stats.last_score_milli - aot_score_milli) <= 5
+                true
+            }
+        } catch {
+            StreamError {} => false
+        }
+        assert ok
+    }
+}
+
+test "pure_onnx_infer YOLOv8n 640x640 detects person and matches yolov8n.veinsy <= 5 milli-score" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let probe_onnx = try { std.sys.Fs.read(".deps/models/yolov8n_640.onnx")? } catch {
+            std.sys.IoError { .. } => { return }
+        }
+        let probe_aot = try { std.sys.Fs.read(".deps/models/yolov8n.veinsy")? } catch {
+            std.sys.IoError { .. } => { return }
+        }
+        assert probe_onnx.len() > 0 && probe_aot.len() > 0
+
+        let .Some(frame) = pure_onnx_decode_mp4_gray_frame(".deps/samples/person-bicycle-car-detection.mp4", 25) else {
+            return
+        }
+
+        let ok = try {
+            // 1. Run Pure-Blood ONNX stage on yolov8n_640.onnx
+            let (ready1, free1) = FrameEdge.open<Gray8>(2)
+            defer FrameEdge.release(move ready1, move free1)
+            let (onnx_stats, onnx_rows) = scope {
+                let worker = fork {
+                    run_pure_onnx_infer_stage(
+                        ".deps/models/yolov8n_640.onnx", 4u32, 0u32, true, true, ready1, free1,
+                    )?
+                }
+                assert FrameEdge.dispatch(ready1, free1, frame)
+                FrameEdge.close_ready(ready1)
+                let (st, m, rows) = match move std.tasks.Task.join(move worker) {
+                    .Ok(r) => r,
+                    .Err(e) => fail e,
+                }
+                assert m.count == 1
+                (st, rows)
+            }
+            assert onnx_stats.frames == 1
+            assert onnx_stats.last_class == 0
+            assert onnx_stats.last_score_milli >= 280
+            assert onnx_rows.len() == 1
+            assert pure_onnx_str_contains(onnx_rows[0].line, "\"dets\":[{\"cls\":0,\"score_milli\":")
+
+            // 2. Compare against Pure-Blood AOT yolov8n.veinsy at 640x640
+            let (ready2, free2) = FrameEdge.open<Gray8>(2)
+            defer FrameEdge.release(move ready2, move free2)
+            let aot_stats = scope {
+                let worker = fork {
+                    run_aot_yolo_pool(
+                        ".deps/models/yolov8n.veinsy", "", 640, 1u32, 4u32, false, ready2, free2,
+                    )?
+                }
+                assert FrameEdge.dispatch(ready2, free2, frame)
+                FrameEdge.close_ready(ready2)
+                let (st, _m) = match move std.tasks.Task.join(move worker) {
+                    .Ok(r) => r,
+                    .Err(e) => fail e,
+                }
+                st
+            }
+            assert aot_stats.frames == 1
+            assert aot_stats.last_class == 0
+            assert pure_onnx_abs_i64(onnx_stats.last_score_milli - aot_stats.last_score_milli) <= 5
+
+            // 3. Also verify run_pure_onnx_det_pool ordered detector path
+            let det_ready = std.sync.Channel.new<InferJob>(4)
+            defer std.sync.Channel.release(move det_ready)
+            let post_ready = std.sync.Channel.new<DetResult>(4)
+            defer std.sync.Channel.release(move post_ready)
+            scope {
+                let det_w = fork {
+                    run_pure_onnx_det_pool(".deps/models/yolov8n_640.onnx", 1u32, 4u32, det_ready, post_ready)?
+                }
+                assert det_ready.send(InferJob { seq: 0, frame }) is .Ok(_)
+                std.sync.Channel.close(det_ready)
+                let recv_res = try post_ready.recv()
+                let det_join = std.tasks.Task.join(move det_w)
+                match move det_join {
+                    .Ok(_) => {}
+                    .Err(e) => fail e,
+                }
+                let got_res = match move recv_res {
+                    .Ok(r) => r,
+                    .Err(_) => fail StreamError {},
+                }
+                assert got_res.seq == 0 && got_res.has_dets && got_res.dets.len() >= 1
+                assert got_res.dets[0].cls == 0
+                assert pure_onnx_abs_i64(got_res.dets[0].score_milli - aot_stats.last_score_milli) <= 5
+            }
+            true
+        } catch {
+            StreamError {} => false
+        }
+        assert ok
+    }
+}
+
+test "pure_onnx_infer run_pure_onnx_pool writes JSONL log and fails cleanly on missing model" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Missing model path returns StreamError and closes channels cleanly
+        let failed = false
+        let (ready_err, free_err) = FrameEdge.open<Gray8>(2)
+        defer FrameEdge.release(move ready_err, move free_err)
+        provide { std.sys.Stdio.Null } {
+            try {
+                let _ = run_pure_onnx_infer_stage(
+                    "/nonexistent/missing_model.onnx", 1u32, 0u32, false, false, ready_err, free_err,
+                )?
+            } catch {
+                StreamError {} => { failed = true }
+            }
+        }
+        assert failed
+
+        // run_pure_onnx_pool writes sorted JSONL log
+        let probe = try { std.sys.Fs.read(".deps/models/squeezenet1.1-7.onnx")? } catch {
+            std.sys.IoError { .. } => { return }
+        }
+        assert probe.len() > 0
+        let tmp_log = "/tmp/bloodstream_pure_onnx_pool_test.jsonl"
+        let ok = try {
+            let (ready, free) = FrameEdge.open<Gray8>(2)
+            defer FrameEdge.release(move ready, move free)
+            scope {
+                let worker = fork {
+                    run_pure_onnx_pool(
+                        ".deps/models/squeezenet1.1-7.onnx", tmp_log, 1u32, 2u32, true, ready, free,
+                    )?
+                }
+                let f0 = pure_onnx_make_pattern_frame(160, 120, 3, 66666)
+                assert FrameEdge.dispatch(ready, free, f0)
+                FrameEdge.close_ready(ready)
+                let (st, m) = match move std.tasks.Task.join(move worker) {
+                    .Ok(r) => r,
+                    .Err(e) => fail e,
+                }
+                assert st.frames == 1 && st.last_class < 1000 && m.count == 1
+            }
+            let log_bytes = try { std.sys.Fs.read(tmp_log)? } catch {
+                std.sys.IoError { .. } => fail StreamError {}
+            }
+            let log_str = std.bytes.to_str(log_bytes.view_of()) ?? ""
+            let _ = try { std.sys.Fs.remove(tmp_log)?; true } catch { std.sys.IoError { .. } => false }
+            assert pure_onnx_str_contains(log_str, "\"pts_us\":66666")
+            assert pure_onnx_str_contains(log_str, "\"top1\":")
+            true
+        } catch {
+            StreamError {} => false
+        }
+        assert ok
+    }
+}

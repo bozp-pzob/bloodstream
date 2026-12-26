@@ -372,7 +372,7 @@ pub fn simd_yuv420p_to_rgb24(
 
 // --- 2. Semi-planar NV12 -> RGB24 ---
 
-pub fn simd_nv12_to_rgb24(
+priv fn simd_nv12_to_rgb24(
     y_plane: [u8],
     y_stride: u64,
     uv_plane: [u8],
@@ -490,7 +490,7 @@ pub fn simd_nv12_to_rgb24(
 
 // --- 3. Planar YUV422P -> RGB24 ---
 
-pub fn simd_yuv422p_to_rgb24(
+priv fn simd_yuv422p_to_rgb24(
     y_plane: [u8],
     y_stride: u64,
     u_plane: [u8],
@@ -558,7 +558,7 @@ pub fn simd_yuv422p_to_rgb24(
 
 // --- 4. Planar YUV444P -> RGB24 ---
 
-pub fn simd_yuv444p_to_rgb24(
+priv fn simd_yuv444p_to_rgb24(
     y_plane: [u8],
     y_stride: u64,
     u_plane: [u8],
@@ -1238,112 +1238,6 @@ pub fn simd_packed_to_rgb24(
             cs_gray8_to_rgb24_row(src, y * src_stride, width, mut dst, y * dst_row_bytes)
         }
     }
-}
-
-// --- C-ABI `@c_fn` exports for decoder.c and rtsp_sink.c ---
-
-@c_fn("bloodstream_simd_yuv420p_to_rgb24")
-pub fn bloodstream_simd_yuv420p_to_rgb24(
-    y_plane: [u8],
-    y_stride: u64,
-    u_plane: [u8],
-    u_stride: u64,
-    v_plane: [u8],
-    v_stride: u64,
-    width: u64,
-    height: u64,
-    full_range: u32,
-    mut dst: [u8],
-) {
-    simd_yuv420p_to_rgb24(y_plane, y_stride, u_plane, u_stride, v_plane, v_stride, width, height, full_range, mut dst)
-}
-
-@c_fn("bloodstream_simd_nv12_to_rgb24")
-pub fn bloodstream_simd_nv12_to_rgb24(
-    y_plane: [u8],
-    y_stride: u64,
-    uv_plane: [u8],
-    uv_stride: u64,
-    width: u64,
-    height: u64,
-    full_range: u32,
-    mut dst: [u8],
-) {
-    simd_nv12_to_rgb24(y_plane, y_stride, uv_plane, uv_stride, width, height, full_range, mut dst)
-}
-
-@c_fn("bloodstream_simd_yuv422p_to_rgb24")
-pub fn bloodstream_simd_yuv422p_to_rgb24(
-    y_plane: [u8],
-    y_stride: u64,
-    u_plane: [u8],
-    u_stride: u64,
-    v_plane: [u8],
-    v_stride: u64,
-    width: u64,
-    height: u64,
-    full_range: u32,
-    mut dst: [u8],
-) {
-    simd_yuv422p_to_rgb24(y_plane, y_stride, u_plane, u_stride, v_plane, v_stride, width, height, full_range, mut dst)
-}
-
-@c_fn("bloodstream_simd_yuv444p_to_rgb24")
-pub fn bloodstream_simd_yuv444p_to_rgb24(
-    y_plane: [u8],
-    y_stride: u64,
-    u_plane: [u8],
-    u_stride: u64,
-    v_plane: [u8],
-    v_stride: u64,
-    width: u64,
-    height: u64,
-    full_range: u32,
-    mut dst: [u8],
-) {
-    simd_yuv444p_to_rgb24(y_plane, y_stride, u_plane, u_stride, v_plane, v_stride, width, height, full_range, mut dst)
-}
-
-@c_fn("bloodstream_simd_rgb24_to_yuv420p")
-pub fn bloodstream_simd_rgb24_to_yuv420p(
-    rgb: [u8],
-    src_w: u64,
-    src_h: u64,
-    enc_w: u64,
-    enc_h: u64,
-    mut y_plane: [u8],
-    y_stride: u64,
-    mut u_plane: [u8],
-    u_stride: u64,
-    mut v_plane: [u8],
-    v_stride: u64,
-) {
-    simd_rgb24_to_yuv420p(rgb, src_w, src_h, enc_w, enc_h, mut y_plane, y_stride, mut u_plane, u_stride, mut v_plane, v_stride)
-}
-
-@c_fn("bloodstream_simd_packed_to_gray8")
-pub fn bloodstream_simd_packed_to_gray8(
-    src: [u8],
-    src_stride: u64,
-    width: u64,
-    height: u64,
-    fmt_code: u32,
-    mut dst: [u8],
-    dst_stride: u64,
-) {
-    simd_packed_to_gray8(src, src_stride, width, height, fmt_code, mut dst, dst_stride)
-}
-
-@c_fn("bloodstream_simd_packed_to_rgb24")
-pub fn bloodstream_simd_packed_to_rgb24(
-    src: [u8],
-    src_stride: u64,
-    width: u64,
-    height: u64,
-    fmt_code: u32,
-    mut dst: [u8],
-) {
-    simd_packed_to_rgb24(src, src_stride, width, height, fmt_code, mut dst)
 }
 
 // --- Unit Tests ---

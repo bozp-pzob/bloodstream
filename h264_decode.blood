@@ -4295,11 +4295,11 @@ test "h264_decode round-trips Pure-Blood H264Encoder with 0 mismatched bytes" {
             return
         }
         assert frame.width == w && frame.height == h
-        let rec_y = enc.reconstructed_y()
-        let rec_u = enc.reconstructed_u()
-        let rec_v = enc.reconstructed_v()
-        let enc_sy = enc.padded_stride_y()
-        let enc_suv = enc.padded_stride_uv()
+        let rec_y = enc.ref_y.view_of()
+        let rec_u = enc.ref_u.view_of()
+        let rec_v = enc.ref_v.view_of()
+        let enc_sy = enc.padded_w
+        let enc_suv = enc.chroma_w
 
         for r in 0u64..h.to_u64() {
             for c in 0u64..w.to_u64() {
@@ -4344,8 +4344,8 @@ test "h264_decode handles mid-stream Annex-B resolution switch with 0 mismatched
         assert q == 1i32
         let .Some(f) = dec.pop_frame() else { assert false; return }
         assert f.width == 194u32 && f.height == 130u32
-        let rec_y = enc1.reconstructed_y()
-        let sy = enc1.padded_stride_y()
+        let rec_y = enc1.ref_y.view_of()
+        let sy = enc1.padded_w
         for r in 0u64..130u64 {
             for c in 0u64..194u64 {
                 assert f.y[r * 194u64 + c] == rec_y[r * sy + c]
@@ -4367,8 +4367,8 @@ test "h264_decode handles mid-stream Annex-B resolution switch with 0 mismatched
         assert q == 1i32
         let .Some(f) = dec.pop_frame() else { assert false; return }
         assert f.width == 98u32 && f.height == 66u32
-        let rec_y = enc2.reconstructed_y()
-        let sy = enc2.padded_stride_y()
+        let rec_y = enc2.ref_y.view_of()
+        let sy = enc2.padded_w
         for r in 0u64..66u64 {
             for c in 0u64..98u64 {
                 assert f.y[r * 98u64 + c] == rec_y[r * sy + c]

@@ -53,25 +53,27 @@ pub fn acquire_pooled_rgb24(
 }
 
 priv fn decode_session_rgb24_into_mux(
-    ctx: std.ffi.MutPtr<u8>,
+    move dec: PureDecoder,
     stream_id: u32,
     mut seq: u64,
     limit: u64,
+    cancel_flag: std.sync.Atomic<bool>,
     in_ready: std.sync.Channel<MuxItem<Rgb24>>,
     in_free: std.sync.Channel<Video<Rgb24>>,
-) -> i32 needs { Decoder } {
-    defer Decoder.close(ctx)
-    let width = Decoder.width(ctx)
-    let height = Decoder.height(ctx)
+) -> i32 needs { std.os.Libc, std.sys.ProcSys, std.sys.Stdio } {
+    defer dec.close()
+    let width = dec.width()
+    let height = dec.height()
     let frame_bytes = Rgb24.frame_bytes(width, height)
+    let audio_pts = std.sync.Atomic.new<i64>(PTS_UNKNOWN)
 
     while seq < limit {
-        let rc = Decoder.next(ctx, 0u32)
+        let (rc, frame_opt) = dec.next_frame(cancel_flag, audio_pts)
         if rc == 0 { return 1i32 }
         if rc < 0 { return -1i32 }
-        let stamp = Decoder.pts(ctx, 0u32)
-        let target = acquire_pooled_rgb24(in_free, width, height, stamp)
-        if Decoder.render_rgb24(ctx, 0u32, mut target.data.slice_mut(0, frame_bytes)) < 0 {
+        let .Some(dframe) = move frame_opt else { return -1i32 }
+        let target = acquire_pooled_rgb24(in_free, width, height, dframe.pts_us)
+        if !dframe.render_rgb24(mut target.data.slice_mut(0, frame_bytes)) {
             let _ = in_free.try_send(move target)
             return -1i32
         }
@@ -96,17 +98,18 @@ priv fn decode_one_stream_rgb24_into_mux(
     retries: u64,
     in_ready: std.sync.Channel<MuxItem<Rgb24>>,
     in_free: std.sync.Channel<Video<Rgb24>>,
-) -> StreamHealth needs { Decoder, std.sys.Clock, std.sys.Stdio } {
+) -> StreamHealth needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } {
     let is_rtsp = url.starts_with("rtsp://") || url.starts_with("rtsps://")
     let seq = 0u64
     let reconnects = 0u64
     let delay_ms = 250i64
     let failed = false
+    let cancel_flag = std.sync.Atomic.new<bool>(false)
 
     loop {
-        if Decoder.open(url, 0u32) is .Some(ctx) {
+        if PureDecoder.open(url, 0u32, cancel_flag) is .Some(dec) {
             let before_seq = seq
-            let status = decode_session_rgb24_into_mux(ctx, stream_id, mut seq, limit, in_ready, in_free)
+            let status = decode_session_rgb24_into_mux(move dec, stream_id, mut seq, limit, cancel_flag, in_ready, in_free)
             if status == 0 {
                 break
             }
@@ -153,7 +156,7 @@ priv fn spawn_mux_decoders_rgb24_from(
     retries: u64,
     in_ready: std.sync.Channel<MuxItem<Rgb24>>,
     in_free: std.sync.Channel<Video<Rgb24>>,
-) -> Vec<StreamHealth> needs { Decoder, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+) -> Vec<StreamHealth> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     if idx >= urls.len() {
         return []
     }
@@ -177,7 +180,7 @@ priv fn spawn_mux_decoders_rgb24_from(
 }
 
 /// Decodes `N` concurrent RTSP or file streams directly into recycled
-/// `Video<Rgb24>` buffers (`Decoder.render_rgb24`) with per-stream fault
+/// `Video<Rgb24>` buffers (`PureDecodedFrame.render_rgb24`) with per-stream fault
 /// isolation and exponential backoff reconnects, closing `in_ready` only
 /// after all `N` streams finish (zero frame loss).
 pub fn run_multi_stream_decoders_rgb24(
@@ -186,7 +189,7 @@ pub fn run_multi_stream_decoders_rgb24(
     retries: u64,
     in_ready: std.sync.Channel<MuxItem<Rgb24>>,
     in_free: std.sync.Channel<Video<Rgb24>>,
-) -> Vec<StreamHealth> needs { Decoder, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+) -> Vec<StreamHealth> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     defer std.sync.Channel.close(in_ready)
     spawn_mux_decoders_rgb24_from(urls, 0, limit_per_stream, retries, in_ready, in_free)
 }
@@ -1374,7 +1377,7 @@ priv fn run_multi_color_pipeline(
     tile_h: u64,
     zones: [ZoneRule],
     lines: [LineRule],
-) needs { Decoder, RtspOut, Mp4Out, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+) needs { std.sys.Net, std.sys.Dns, std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
     fails { StreamError, std.sys.IoError } {
     let has_analytics = zones.len() > 0 || lines.len() > 0
     if has_output && !tile_enabled {
@@ -1661,7 +1664,7 @@ priv fn run_multi_gray8_mp4_pipeline(
     tile_h: u64,
     zones: [ZoneRule],
     lines: [LineRule],
-) needs { Decoder, Mp4Out, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+) needs { std.sys.Net, std.sys.Dns, std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
     fails { StreamError, std.sys.IoError } {
     let has_analytics = zones.len() > 0 || lines.len() > 0
     if !tile_enabled {

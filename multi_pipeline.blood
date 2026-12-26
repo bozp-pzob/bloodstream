@@ -927,7 +927,7 @@ priv fn run_multi_stream_pipeline(
     tile_h: u64,
     zones: [ZoneRule],
     lines: [LineRule],
-) needs { Decoder, RtspOut, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+) needs { std.sys.Net, std.sys.Dns, std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
     fails { StreamError, std.sys.IoError } {
     let has_analytics = zones.len() > 0 || lines.len() > 0
     if has_output && !tile_enabled {

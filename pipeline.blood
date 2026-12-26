@@ -12,16 +12,16 @@ pub linear struct Slot<F> {
     pub fmt: F
 }
 
-pub fn Slot.new<F: Copy>(index: u32, number: u64, fmt: F) -> Slot<F> {
+priv fn Slot.new<F: Copy>(index: u32, number: u64, fmt: F) -> Slot<F> {
     Slot<F> { index, number, fmt }
 }
 
-pub fn Slot.stamp<F>(move s: Slot<F>, number: u64) -> Slot<F> {
+priv fn Slot.stamp<F>(move s: Slot<F>, number: u64) -> Slot<F> {
     let Slot { index, number: _, fmt } = s
     Slot<F> { index, number, fmt }
 }
 
-pub fn Slot.retire<F>(move s: Slot<F>) {
+priv fn Slot.retire<F>(move s: Slot<F>) {
     let Slot { index: _, number: _, fmt: _ } = s
 }
 
@@ -37,7 +37,7 @@ priv fn retire_send_err<F: std.Portable>(move err: std.sync.SendError<Slot<F>>) 
 @derive(Copy)
 pub struct SlotEdge {}
 
-pub fn SlotEdge.open<F: Copy + std.Portable>(fmt: F, slots: u32)
+priv fn SlotEdge.open<F: Copy + std.Portable>(fmt: F, slots: u32)
     -> (std.sync.Channel<Slot<F>>, std.sync.Channel<Slot<F>>) fails { StreamError } {
     let free = std.sync.Channel.new<Slot<F>>(slots.to_u64())
     let ready = std.sync.Channel.new<Slot<F>>(2)
@@ -57,7 +57,7 @@ pub fn SlotEdge.open<F: Copy + std.Portable>(fmt: F, slots: u32)
 }
 
 /// Producer acquires the next free slot, or `.None` if the edge closed.
-pub fn SlotEdge.acquire<F: std.Portable>(free: std.sync.Channel<Slot<F>>) -> Option<Slot<F>> {
+priv fn SlotEdge.acquire<F: std.Portable>(free: std.sync.Channel<Slot<F>>) -> Option<Slot<F>> {
     match move (try free.recv()) {
         .Ok(slot) => .Some(slot),
         .Err(_) => .None,
@@ -67,7 +67,7 @@ pub fn SlotEdge.acquire<F: std.Portable>(free: std.sync.Channel<Slot<F>>) -> Opt
 /// Producer publishes a filled slot downstream.
 /// In `latest` mode, a waiting unconsumed slot is reclaimed back into `free`
 /// without disturbing any slot currently owned by the consumer.
-pub fn SlotEdge.publish<F: std.Portable>(
+priv fn SlotEdge.publish<F: std.Portable>(
     latest: bool,
     free: std.sync.Channel<Slot<F>>,
     ready: std.sync.Channel<Slot<F>>,
@@ -98,7 +98,7 @@ pub fn SlotEdge.publish<F: std.Portable>(
 }
 
 /// Consumer receives the next filled slot, or `.None` on producer EOF/close.
-pub fn SlotEdge.next_ready<F: std.Portable>(ready: std.sync.Channel<Slot<F>>) -> Option<Slot<F>> {
+priv fn SlotEdge.next_ready<F: std.Portable>(ready: std.sync.Channel<Slot<F>>) -> Option<Slot<F>> {
     match move (try ready.recv()) {
         .Ok(slot) => .Some(slot),
         .Err(_) => .None,
@@ -106,7 +106,7 @@ pub fn SlotEdge.next_ready<F: std.Portable>(ready: std.sync.Channel<Slot<F>>) ->
 }
 
 /// Consumer returns a processed slot back to the producer's free queue.
-pub fn SlotEdge.recycle<F: std.Portable>(free: std.sync.Channel<Slot<F>>, move slot: Slot<F>) -> bool {
+priv fn SlotEdge.recycle<F: std.Portable>(free: std.sync.Channel<Slot<F>>, move slot: Slot<F>) -> bool {
     match move free.send(move slot) {
         .Ok(_) => true,
         .Err(err) => {
@@ -117,18 +117,18 @@ pub fn SlotEdge.recycle<F: std.Portable>(free: std.sync.Channel<Slot<F>>, move s
 }
 
 /// Signals producer completion so the consumer drains queued slots and exits.
-pub fn SlotEdge.close_ready<F: std.Portable>(ready: std.sync.Channel<Slot<F>>) {
+priv fn SlotEdge.close_ready<F: std.Portable>(ready: std.sync.Channel<Slot<F>>) {
     std.sync.Channel.close(ready)
 }
 
 /// Closes both directions to wake blocked stages during teardown or error.
-pub fn SlotEdge.close_all<F: std.Portable>(free: std.sync.Channel<Slot<F>>, ready: std.sync.Channel<Slot<F>>) {
+priv fn SlotEdge.close_all<F: std.Portable>(free: std.sync.Channel<Slot<F>>, ready: std.sync.Channel<Slot<F>>) {
     std.sync.Channel.close(free)
     std.sync.Channel.close(ready)
 }
 
 /// Consumes both edge channels and drains/retires all remaining linear slots.
-pub fn SlotEdge.release<F: std.Portable>(move free: std.sync.Channel<Slot<F>>, move ready: std.sync.Channel<Slot<F>>) {
+priv fn SlotEdge.release<F: std.Portable>(move free: std.sync.Channel<Slot<F>>, move ready: std.sync.Channel<Slot<F>>) {
     std.sync.Channel.close_drain(move free) { move s => Slot.retire(move s) }
     std.sync.Channel.close_drain(move ready) { move s => Slot.retire(move s) }
 }
