@@ -494,7 +494,8 @@ test "preview sink rgb24 renders true 24-bit color half-blocks with zero steady-
 }
 
 test "mp4 sink records playable gray8 and rgb24 h264 mp4 files with ftyp header" {
-    provide { std.sys.Host, Mp4Out, std.tasks.PoolTasks } {
+    provide { std.sys.Host, Mp4Out, MediaSymbols, std.tasks.PoolTasks } {
+        anchor_pure_blood_media()
         let gray_path = "/tmp/bloodstream_unit_test_gray8.mp4"
         let (gr_ready, gr_free) = FrameEdge.open<Gray8>(2)
         defer FrameEdge.release(move gr_ready, move gr_free)

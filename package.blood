@@ -8,7 +8,7 @@ Package {
             c_sources: ["decoder.c", "cuda_filter.c", "rtsp_sink.c", "onnx_infer.c"]
             include_dirs: [".deps/include"]
             lib_dirs: [".deps/lib"]
-            libs: ["avformat", "avcodec", "avutil", "swscale", "dl"]
+            libs: ["avcodec", "avutil", "dl"]
         }
     }
 }

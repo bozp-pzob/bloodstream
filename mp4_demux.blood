@@ -1,0 +1,2183 @@
+namespace bloodstream
+
+// Pure-Blood Container & Elementary-Stream Demuxer (`mp4_demux.blood`).
+//
+// Zero libavformat dependency for reading local media files:
+//   - ISOBMFF containers: `.mp4`, `.mov`, `.m4v` (32-bit & 64-bit box sizes,
+//     `moov` before or after `mdat`, interleaved video + audio tracks,
+//     `avc1`/`avc3` (`avcC`), `hvc1`/`hev1` (`hvcC`), `mp4v` (`esds`),
+//     `mjpa`/`mjpb`/`jpeg`, `stts` + `ctts` v0/v1 B-frame PTS/DTS, `stco`/`co64`,
+//     `stsc`, `stsz`, `stss`).
+//   - Raw Annex-B elementary streams: `.h264`/`.264` and `.hevc`/`.265` access
+//     unit (AU) framing across multi-slice pictures and mid-stream SPS/PPS
+//     resolution changes.
+//   - Uncompressed raw images: 24-bit/32-bit Windows `.bmp` (bottom-up and
+//     top-down with 4-byte row padding), binary `P5` `.pgm`, and binary `P6` `.ppm`.
+//
+// All `@c_fn` exports are pure, thread-safe, bounds-checked, and never panic on
+// malformed or truncated input.
+
+// --- Shared Codec ID Constants (C-ABI Contract) ---
+
+pub const DEMUX_CODEC_NONE: u32 = 0u32
+pub const DEMUX_CODEC_H264: u32 = 1u32
+pub const DEMUX_CODEC_HEVC: u32 = 2u32
+pub const DEMUX_CODEC_MPEG4: u32 = 3u32
+pub const DEMUX_CODEC_MJPEG: u32 = 4u32
+pub const DEMUX_CODEC_RAW_BGR24: u32 = 10u32
+pub const DEMUX_CODEC_RAW_RGB24: u32 = 11u32
+pub const DEMUX_CODEC_RAW_GRAY8: u32 = 12u32
+
+// --- Sample Flag Bitmask Constants ---
+
+pub const SAMPLE_FLAG_KEYFRAME: u32 = 1u32
+pub const SAMPLE_FLAG_AUDIO: u32 = 2u32
+pub const SAMPLE_FLAG_ANNEXB: u32 = 4u32
+
+// --- Probe Format Kinds ---
+
+pub const DEMUX_FMT_UNKNOWN: u32 = 0u32
+pub const DEMUX_FMT_MP4: u32 = 1u32
+pub const DEMUX_FMT_BMP: u32 = 2u32
+pub const DEMUX_FMT_PGM: u32 = 3u32
+pub const DEMUX_FMT_PPM: u32 = 4u32
+pub const DEMUX_FMT_ANNEXB: u32 = 5u32
+
+// --- Error Codes (negative i32 / i64) ---
+
+pub const DEMUX_ERR_TRUNCATED: i32 = -1i32
+pub const DEMUX_ERR_INVALID: i32 = -2i32
+pub const DEMUX_ERR_UNSUPPORTED: i32 = -3i32
+pub const DEMUX_ERR_BUFFER_TOO_SMALL: i32 = -4i32
+pub const DEMUX_ERR_OVERFLOW: i32 = -5i32
+
+// --- FourCC Constants ---
+
+const FOURCC_FTYP: u32 = 0x66747970u32 // 'ftyp'
+const FOURCC_MOOV: u32 = 0x6D6F6F76u32 // 'moov'
+const FOURCC_MDAT: u32 = 0x6D646174u32 // 'mdat'
+const FOURCC_FREE: u32 = 0x66726565u32 // 'free'
+const FOURCC_SKIP: u32 = 0x736B6970u32 // 'skip'
+const FOURCC_WIDE: u32 = 0x77696465u32 // 'wide'
+const FOURCC_PNOT: u32 = 0x706E6F74u32 // 'pnot'
+const FOURCC_STYP: u32 = 0x73747970u32 // 'styp'
+const FOURCC_MOOF: u32 = 0x6D6F6F66u32 // 'moof'
+
+const FOURCC_TRAK: u32 = 0x7472616Bu32 // 'trak'
+const FOURCC_MDIA: u32 = 0x6D646961u32 // 'mdia'
+const FOURCC_MDHD: u32 = 0x6D646864u32 // 'mdhd'
+const FOURCC_HDLR: u32 = 0x68646C72u32 // 'hdlr'
+const FOURCC_MINF: u32 = 0x6D696E66u32 // 'minf'
+const FOURCC_STBL: u32 = 0x7374626Cu32 // 'stbl'
+const FOURCC_STSD: u32 = 0x73747364u32 // 'stsd'
+const FOURCC_STTS: u32 = 0x73747473u32 // 'stts'
+const FOURCC_CTTS: u32 = 0x63747473u32 // 'ctts'
+const FOURCC_STSC: u32 = 0x73747363u32 // 'stsc'
+const FOURCC_STSZ: u32 = 0x7374737Au32 // 'stsz'
+const FOURCC_STCO: u32 = 0x7374636Fu32 // 'stco'
+const FOURCC_CO64: u32 = 0x636F3634u32 // 'co64'
+const FOURCC_STSS: u32 = 0x73747373u32 // 'stss'
+
+const FOURCC_VIDE: u32 = 0x76696465u32 // 'vide'
+const FOURCC_SOUN: u32 = 0x736F756Eu32 // 'soun'
+
+const FOURCC_AVC1: u32 = 0x61766331u32 // 'avc1'
+const FOURCC_AVC3: u32 = 0x61766333u32 // 'avc3'
+const FOURCC_AVCC: u32 = 0x61766343u32 // 'avcC'
+const FOURCC_HVC1: u32 = 0x68766331u32 // 'hvc1'
+const FOURCC_HEV1: u32 = 0x68657631u32 // 'hev1'
+const FOURCC_HVCC: u32 = 0x68766343u32 // 'hvcC'
+const FOURCC_MP4V: u32 = 0x6D703476u32 // 'mp4v'
+const FOURCC_ESDS: u32 = 0x65736473u32 // 'esds'
+const FOURCC_MJPA: u32 = 0x6D6A7061u32 // 'mjpa'
+const FOURCC_MJPB: u32 = 0x6D6A7062u32 // 'mjpb'
+const FOURCC_JPEG: u32 = 0x6A706567u32 // 'jpeg'
+const FOURCC_MJPG: u32 = 0x4D4A5047u32 // 'MJPG'
+
+const MAX_RAW_DIM: u64 = 16384u64
+
+// --- Pure-Blood Data Structures ---
+
+/// Decoded ISOBMFF box header boundaries.
+@derive(Copy, Eq)
+pub struct Mp4Box {
+    pub box_type: u32
+    pub header_start: u64
+    pub payload_start: u64
+    pub box_end: u64
+}
+
+/// Byte span `(start, end)` within a container buffer.
+@derive(Copy, Eq)
+pub struct ByteSpan {
+    pub start: u64
+    pub end: u64
+    pub present: bool
+}
+
+priv fn span_empty() -> ByteSpan {
+    ByteSpan { start: 0u64, end: 0u64, present: false }
+}
+
+priv fn span_of(start: u64, end: u64) -> ByteSpan {
+    ByteSpan { start, end, present: true }
+}
+
+/// Parsed sample-table references for a single MP4/MOV track (`vide` or `soun`).
+@derive(Eq)
+pub struct Mp4TrackTables {
+    pub valid: bool
+    pub handler_type: u32
+    pub timescale: u64
+    pub codec_id: u32
+    pub width: u64
+    pub height: u64
+    pub extra_start: u64
+    pub extra_len: u64
+    pub sample_count: u64
+    pub stts: ByteSpan
+    pub ctts: ByteSpan
+    pub stsc: ByteSpan
+    pub stsz: ByteSpan
+    pub stco: ByteSpan
+    pub co64: ByteSpan
+    pub stss: ByteSpan
+}
+
+priv fn track_empty() -> Mp4TrackTables {
+    Mp4TrackTables {
+        valid: false,
+        handler_type: 0u32,
+        timescale: 0u64,
+        codec_id: DEMUX_CODEC_NONE,
+        width: 0u64,
+        height: 0u64,
+        extra_start: 0u64,
+        extra_len: 0u64,
+        sample_count: 0u64,
+        stts: span_empty(),
+        ctts: span_empty(),
+        stsc: span_empty(),
+        stsz: span_empty(),
+        stco: span_empty(),
+        co64: span_empty(),
+        stss: span_empty(),
+    }
+}
+
+/// Single demuxed sample (video frame or audio packet) with microsecond timestamps.
+@derive(Copy, Eq)
+pub struct Mp4Sample {
+    pub offset: u64
+    pub size: u32
+    pub flags: u32
+    pub pts_us: i64
+    pub dts_us: i64
+}
+
+/// Parsed raw image header (BMP / PGM / PPM).
+@derive(Copy, Eq)
+pub struct RawImageInfo {
+    pub codec_id: u32
+    pub width: u64
+    pub height: u64
+    pub pixel_offset: u64
+    pub src_row_stride: u64
+    pub bpp: u32
+    pub top_down: bool
+    pub channels: u64
+}
+
+priv fn raw_image_empty() -> RawImageInfo {
+    RawImageInfo {
+        codec_id: DEMUX_CODEC_NONE,
+        width: 0u64,
+        height: 0u64,
+        pixel_offset: 0u64,
+        src_row_stride: 0u64,
+        bpp: 0u32,
+        top_down: true,
+        channels: 0u64,
+    }
+}
+
+// --- Endian-Safe Primitive Readers (Caller Guarantees Bounds) ---
+
+priv fn be_u16(data: [u8], pos: u64) -> u16 {
+    (data[pos].to_u16() << 8) | data[pos + 1].to_u16()
+}
+
+priv fn be_u32(data: [u8], pos: u64) -> u32 {
+    (data[pos].to_u32() << 24)
+        | (data[pos + 1].to_u32() << 16)
+        | (data[pos + 2].to_u32() << 8)
+        | data[pos + 3].to_u32()
+}
+
+priv fn be_u64(data: [u8], pos: u64) -> u64 {
+    (be_u32(data, pos).to_u64() << 32) | be_u32(data, pos + 4).to_u64()
+}
+
+priv fn le_u16(data: [u8], pos: u64) -> u16 {
+    data[pos].to_u16() | (data[pos + 1].to_u16() << 8)
+}
+
+priv fn le_u32(data: [u8], pos: u64) -> u32 {
+    data[pos].to_u32()
+        | (data[pos + 1].to_u32() << 8)
+        | (data[pos + 2].to_u32() << 16)
+        | (data[pos + 3].to_u32() << 24)
+}
+
+/// Converts a two's-complement 32-bit pattern into a signed `i64` without overflow.
+priv fn u32_to_i64_signed(v: u32) -> i64 {
+    if v >= 0x8000_0000u32 {
+        0i64 - (0x1_0000_0000u64 - v.to_u64()).to_i64()
+    } else {
+        v.to_i64()
+    }
+}
+
+/// Converts media ticks into microseconds without `i64` overflow for any 32-bit timescale.
+pub fn ticks_to_us(ticks: i64, timescale: u64) -> i64 {
+    if timescale == 0u64 { return 0i64 }
+    let ts = timescale.to_i64()
+    if ts <= 0i64 { return 0i64 }
+    let q = ticks / ts
+    let r = ticks % ts
+    let num = r * 1_000_000i64
+    let frac = if num >= 0i64 {
+        (num + ts / 2i64) / ts
+    } else {
+        (num - ts / 2i64) / ts
+    }
+    q * 1_000_000i64 + frac
+}
+
+// --- Format Probing ---
+
+priv fn is_pnm_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn is_top_level_mp4_fourcc(t: u32) -> bool {
+    t == FOURCC_FTYP
+        || t == FOURCC_MOOV
+        || t == FOURCC_MDAT
+        || t == FOURCC_FREE
+        || t == FOURCC_SKIP
+        || t == FOURCC_WIDE
+        || t == FOURCC_PNOT
+        || t == FOURCC_STYP
+        || t == FOURCC_MOOF
+}
+
+/// Detects the container or raw-media format from leading file bytes.
+pub fn demux_probe(data: [u8]) -> u32 {
+    let n = data.len()
+    if n >= 14u64 && data[0] == 66u8 && data[1] == 77u8 {
+        return DEMUX_FMT_BMP
+    }
+    if n >= 7u64 && data[0] == 80u8 && is_pnm_ws(data[2]) {
+        if data[1] == 53u8 { return DEMUX_FMT_PGM }
+        if data[1] == 54u8 { return DEMUX_FMT_PPM }
+    }
+    if n >= 8u64 {
+        let size32 = be_u32(data, 0)
+        let box_type = be_u32(data, 4)
+        if is_top_level_mp4_fourcc(box_type) {
+            if size32 == 0u32 {
+                return DEMUX_FMT_MP4
+            } else if size32 == 1u32 {
+                if n >= 16u64 {
+                    let size64 = be_u64(data, 8)
+                    if size64 >= 16u64 && size64 <= n {
+                        return DEMUX_FMT_MP4
+                    }
+                }
+                return DEMUX_FMT_UNKNOWN
+            } else if size32 >= 8u32 && size32.to_u64() <= n {
+                return DEMUX_FMT_MP4
+            }
+        }
+    }
+    if n >= 4u64 {
+        if data[0] == 0u8 && data[1] == 0u8 && data[2] == 1u8 && (data[3] & 0x80u8) == 0u8 {
+            return DEMUX_FMT_ANNEXB
+        }
+        if n >= 5u64
+            && data[0] == 0u8
+            && data[1] == 0u8
+            && data[2] == 0u8
+            && data[3] == 1u8
+            && (data[4] & 0x80u8) == 0u8 {
+            return DEMUX_FMT_ANNEXB
+        }
+    }
+    DEMUX_FMT_UNKNOWN
+}
+
+// --- ISOBMFF / MP4 Box & Sample-Table Parser ---
+
+/// Reads one ISOBMFF box header at `pos` inside `[pos, end)`.
+/// Returns `(status, box)` where `status == 0` on success.
+priv fn read_mp4_box(data: [u8], pos: u64, end: u64) -> (i32, Mp4Box) {
+    let empty = Mp4Box { box_type: 0u32, header_start: pos, payload_start: pos, box_end: pos }
+    if pos > end || end > data.len() || end - pos < 8u64 {
+        return (DEMUX_ERR_TRUNCATED, empty)
+    }
+    let size32 = be_u32(data, pos)
+    let box_type = be_u32(data, pos + 4)
+    if size32 == 0u32 {
+        return (0i32, Mp4Box {
+            box_type,
+            header_start: pos,
+            payload_start: pos + 8,
+            box_end: end,
+        })
+    }
+    if size32 == 1u32 {
+        if end - pos < 16u64 {
+            return (DEMUX_ERR_TRUNCATED, empty)
+        }
+        let size64 = be_u64(data, pos + 8)
+        if size64 < 16u64 || size64 > end - pos {
+            return (DEMUX_ERR_TRUNCATED, empty)
+        }
+        return (0i32, Mp4Box {
+            box_type,
+            header_start: pos,
+            payload_start: pos + 16,
+            box_end: pos + size64,
+        })
+    }
+    let sz = size32.to_u64()
+    if sz < 8u64 || sz > end - pos {
+        return (DEMUX_ERR_TRUNCATED, empty)
+    }
+    (0i32, Mp4Box {
+        box_type,
+        header_start: pos,
+        payload_start: pos + 8,
+        box_end: pos + sz,
+    })
+}
+
+/// Reads an ISO 14496-1 base-128 descriptor length starting at `pos < end`.
+/// Returns `(ok, next_pos, length)`.
+priv fn read_esds_len(data: [u8], pos: u64, end: u64) -> (bool, u64, u64) {
+    let cur = pos
+    let acc = 0u64
+    let count = 0u64
+    while cur < end && count < 4u64 {
+        let b = data[cur]
+        cur += 1
+        count += 1
+        acc = (acc << 7) | (b & 0x7Fu8).to_u64()
+        if (b & 0x80u8) == 0u8 {
+            return (true, cur, acc)
+        }
+    }
+    (false, cur, 0u64)
+}
+
+/// Extracts `DecoderSpecificInfo` (tag `0x05`) payload bounds from an `esds` FullBox.
+priv fn parse_esds_extradata(data: [u8], payload_start: u64, box_end: u64) -> (u64, u64) {
+    if box_end - payload_start < 6u64 { return (0u64, 0u64) }
+    let pos = payload_start + 4 // skip version + flags
+    while pos < box_end {
+        let tag = data[pos]
+        pos += 1
+        let (ok, body_start, desc_len) = read_esds_len(data, pos, box_end)
+        if !ok || desc_len > box_end - body_start { return (0u64, 0u64) }
+        let body_end = body_start + desc_len
+        if tag == 0x03u8 {
+            // ES_Descriptor: 2-byte ES_ID + 1-byte flags
+            if desc_len < 3u64 { return (0u64, 0u64) }
+            let flags = data[body_start + 2]
+            let sub = body_start + 3
+            if (flags & 0x80u8) != 0u8 {
+                if body_end - sub < 2u64 { return (0u64, 0u64) }
+                sub += 2
+            }
+            if (flags & 0x40u8) != 0u8 {
+                if sub >= body_end { return (0u64, 0u64) }
+                let ulen = data[sub].to_u64()
+                sub += 1
+                if ulen > body_end - sub { return (0u64, 0u64) }
+                sub += ulen
+            }
+            if (flags & 0x20u8) != 0u8 {
+                if body_end - sub < 2u64 { return (0u64, 0u64) }
+                sub += 2
+            }
+            pos = sub
+        } else if tag == 0x04u8 {
+            // DecoderConfigDescriptor: 13-byte fixed header before child descriptors
+            if desc_len < 13u64 { return (0u64, 0u64) }
+            pos = body_start + 13
+        } else if tag == 0x05u8 {
+            return (body_start, desc_len)
+        } else {
+            pos = body_end
+        }
+    }
+    (0u64, 0u64)
+}
+
+/// Parses a video `stsd` box into `(status, codec_id, width, height, extra_start, extra_len)`.
+priv fn parse_video_stsd(data: [u8], payload_start: u64, box_end: u64) -> (i32, u32, u64, u64, u64, u64) {
+    if box_end - payload_start < 8u64 {
+        return (DEMUX_ERR_TRUNCATED, DEMUX_CODEC_NONE, 0u64, 0u64, 0u64, 0u64)
+    }
+    let entry_count = be_u32(data, payload_start + 4)
+    if entry_count == 0u32 {
+        return (DEMUX_ERR_INVALID, DEMUX_CODEC_NONE, 0u64, 0u64, 0u64, 0u64)
+    }
+    let (rc, entry) = read_mp4_box(data, payload_start + 8, box_end)
+    if rc < 0 {
+        return (rc, DEMUX_CODEC_NONE, 0u64, 0u64, 0u64, 0u64)
+    }
+    // VisualSampleEntry has 78 bytes of fixed fields after its box header.
+    if entry.box_end - entry.payload_start < 78u64 {
+        return (DEMUX_ERR_TRUNCATED, DEMUX_CODEC_NONE, 0u64, 0u64, 0u64, 0u64)
+    }
+    let width = be_u16(data, entry.payload_start + 24).to_u64()
+    let height = be_u16(data, entry.payload_start + 26).to_u64()
+    if width == 0u64 || height == 0u64 {
+        return (DEMUX_ERR_INVALID, DEMUX_CODEC_NONE, 0u64, 0u64, 0u64, 0u64)
+    }
+    let fmt = entry.box_type
+    let codec_id = if fmt == FOURCC_AVC1 || fmt == FOURCC_AVC3 {
+        DEMUX_CODEC_H264
+    } else if fmt == FOURCC_HVC1 || fmt == FOURCC_HEV1 {
+        DEMUX_CODEC_HEVC
+    } else if fmt == FOURCC_MP4V {
+        DEMUX_CODEC_MPEG4
+    } else if fmt == FOURCC_MJPA || fmt == FOURCC_MJPB || fmt == FOURCC_JPEG || fmt == FOURCC_MJPG {
+        DEMUX_CODEC_MJPEG
+    } else {
+        DEMUX_CODEC_NONE
+    }
+    if codec_id == DEMUX_CODEC_NONE {
+        return (DEMUX_ERR_UNSUPPORTED, DEMUX_CODEC_NONE, 0u64, 0u64, 0u64, 0u64)
+    }
+
+    let extra_start = 0u64
+    let extra_len = 0u64
+    let cpos = entry.payload_start + 78
+    while cpos + 8u64 <= entry.box_end {
+        let (crc, child) = read_mp4_box(data, cpos, entry.box_end)
+        if crc < 0 { break }
+        if codec_id == DEMUX_CODEC_H264 && child.box_type == FOURCC_AVCC {
+            extra_start = child.payload_start
+            extra_len = child.box_end - child.payload_start
+            break
+        } else if codec_id == DEMUX_CODEC_HEVC && child.box_type == FOURCC_HVCC {
+            extra_start = child.payload_start
+            extra_len = child.box_end - child.payload_start
+            break
+        } else if codec_id == DEMUX_CODEC_MPEG4 && child.box_type == FOURCC_ESDS {
+            let (es_start, es_len) = parse_esds_extradata(data, child.payload_start, child.box_end)
+            extra_start = es_start
+            extra_len = es_len
+            break
+        }
+        cpos = child.box_end
+    }
+    (0i32, codec_id, width, height, extra_start, extra_len)
+}
+
+/// Validates a track's sample tables and extracts `sample_count` from `stsz`.
+priv fn validate_track_tables(data: [u8], mut trk: Mp4TrackTables) -> i32 {
+    if trk.timescale == 0u64 { return DEMUX_ERR_INVALID }
+    if !trk.stts.present || !trk.stsc.present || !trk.stsz.present {
+        return DEMUX_ERR_INVALID
+    }
+    if !trk.stco.present && !trk.co64.present {
+        return DEMUX_ERR_INVALID
+    }
+
+    // Validate stsz and bound sample_count against file size to prevent OOM.
+    let stsz_len = trk.stsz.end - trk.stsz.start
+    if stsz_len < 12u64 { return DEMUX_ERR_TRUNCATED }
+    let fixed_size = be_u32(data, trk.stsz.start + 4).to_u64()
+    let sample_count = be_u32(data, trk.stsz.start + 8).to_u64()
+    if fixed_size == 0u64 {
+        if sample_count > (stsz_len - 12u64) / 4u64 {
+            return DEMUX_ERR_TRUNCATED
+        }
+    } else if sample_count > data.len() / fixed_size {
+        return DEMUX_ERR_TRUNCATED
+    }
+
+    // Validate stts
+    let stts_len = trk.stts.end - trk.stts.start
+    if stts_len < 8u64 { return DEMUX_ERR_TRUNCATED }
+    let stts_cnt = be_u32(data, trk.stts.start + 4).to_u64()
+    if stts_cnt > (stts_len - 8u64) / 8u64 { return DEMUX_ERR_TRUNCATED }
+
+    // Validate optional ctts
+    if trk.ctts.present {
+        let ctts_len = trk.ctts.end - trk.ctts.start
+        if ctts_len < 8u64 { return DEMUX_ERR_TRUNCATED }
+        let ctts_ver = data[trk.ctts.start]
+        if ctts_ver != 0u8 && ctts_ver != 1u8 { return DEMUX_ERR_UNSUPPORTED }
+        let ctts_cnt = be_u32(data, trk.ctts.start + 4).to_u64()
+        if ctts_cnt > (ctts_len - 8u64) / 8u64 { return DEMUX_ERR_TRUNCATED }
+    }
+
+    // Validate stsc
+    let stsc_len = trk.stsc.end - trk.stsc.start
+    if stsc_len < 8u64 { return DEMUX_ERR_TRUNCATED }
+    let stsc_cnt = be_u32(data, trk.stsc.start + 4).to_u64()
+    if stsc_cnt > (stsc_len - 8u64) / 12u64 { return DEMUX_ERR_TRUNCATED }
+
+    // Validate stco / co64
+    if trk.co64.present {
+        let co_len = trk.co64.end - trk.co64.start
+        if co_len < 8u64 { return DEMUX_ERR_TRUNCATED }
+        let chunks = be_u32(data, trk.co64.start + 4).to_u64()
+        if chunks > (co_len - 8u64) / 8u64 { return DEMUX_ERR_TRUNCATED }
+    } else {
+        let co_len = trk.stco.end - trk.stco.start
+        if co_len < 8u64 { return DEMUX_ERR_TRUNCATED }
+        let chunks = be_u32(data, trk.stco.start + 4).to_u64()
+        if chunks > (co_len - 8u64) / 4u64 { return DEMUX_ERR_TRUNCATED }
+    }
+
+    // Validate optional stss
+    if trk.stss.present {
+        let stss_len = trk.stss.end - trk.stss.start
+        if stss_len < 8u64 { return DEMUX_ERR_TRUNCATED }
+        let sync_cnt = be_u32(data, trk.stss.start + 4).to_u64()
+        if sync_cnt > (stss_len - 8u64) / 4u64 { return DEMUX_ERR_TRUNCATED }
+    }
+
+    trk.sample_count = sample_count
+    trk.valid = true
+    0i32
+}
+
+/// Parses a single `trak` container box.
+priv fn parse_trak_box(data: [u8], payload_start: u64, box_end: u64) -> (i32, Mp4TrackTables) {
+    let trk = track_empty()
+    let mdia = span_empty()
+    let pos = payload_start
+    while pos < box_end {
+        let (rc, child) = read_mp4_box(data, pos, box_end)
+        if rc < 0 { return (rc, trk) }
+        if child.box_type == FOURCC_MDIA {
+            mdia = span_of(child.payload_start, child.box_end)
+        }
+        pos = child.box_end
+    }
+    if !mdia.present { return (0i32, trk) }
+
+    let minf = span_empty()
+    pos = mdia.start
+    while pos < mdia.end {
+        let (rc, child) = read_mp4_box(data, pos, mdia.end)
+        if rc < 0 { return (rc, trk) }
+        if child.box_type == FOURCC_MDHD {
+            let plen = child.box_end - child.payload_start
+            if plen < 24u64 { return (DEMUX_ERR_TRUNCATED, trk) }
+            let ver = data[child.payload_start]
+            if ver == 0u8 {
+                trk.timescale = be_u32(data, child.payload_start + 12).to_u64()
+            } else if ver == 1u8 {
+                if plen < 36u64 { return (DEMUX_ERR_TRUNCATED, trk) }
+                trk.timescale = be_u32(data, child.payload_start + 20).to_u64()
+            } else {
+                return (DEMUX_ERR_UNSUPPORTED, trk)
+            }
+        } else if child.box_type == FOURCC_HDLR {
+            if child.box_end - child.payload_start < 12u64 {
+                return (DEMUX_ERR_TRUNCATED, trk)
+            }
+            trk.handler_type = be_u32(data, child.payload_start + 8)
+        } else if child.box_type == FOURCC_MINF {
+            minf = span_of(child.payload_start, child.box_end)
+        }
+        pos = child.box_end
+    }
+
+    if trk.handler_type != FOURCC_VIDE && trk.handler_type != FOURCC_SOUN {
+        return (0i32, trk)
+    }
+    if !minf.present { return (DEMUX_ERR_INVALID, trk) }
+
+    let stbl = span_empty()
+    pos = minf.start
+    while pos < minf.end {
+        let (rc, child) = read_mp4_box(data, pos, minf.end)
+        if rc < 0 { return (rc, trk) }
+        if child.box_type == FOURCC_STBL {
+            stbl = span_of(child.payload_start, child.box_end)
+        }
+        pos = child.box_end
+    }
+    if !stbl.present { return (DEMUX_ERR_INVALID, trk) }
+
+    let stsd_span = span_empty()
+    pos = stbl.start
+    while pos < stbl.end {
+        let (rc, child) = read_mp4_box(data, pos, stbl.end)
+        if rc < 0 { return (rc, trk) }
+        if child.box_type == FOURCC_STSD {
+            stsd_span = span_of(child.payload_start, child.box_end)
+        } else if child.box_type == FOURCC_STTS {
+            trk.stts = span_of(child.payload_start, child.box_end)
+        } else if child.box_type == FOURCC_CTTS {
+            trk.ctts = span_of(child.payload_start, child.box_end)
+        } else if child.box_type == FOURCC_STSC {
+            trk.stsc = span_of(child.payload_start, child.box_end)
+        } else if child.box_type == FOURCC_STSZ {
+            trk.stsz = span_of(child.payload_start, child.box_end)
+        } else if child.box_type == FOURCC_STCO {
+            trk.stco = span_of(child.payload_start, child.box_end)
+        } else if child.box_type == FOURCC_CO64 {
+            trk.co64 = span_of(child.payload_start, child.box_end)
+        } else if child.box_type == FOURCC_STSS {
+            trk.stss = span_of(child.payload_start, child.box_end)
+        }
+        pos = child.box_end
+    }
+
+    if trk.handler_type == FOURCC_VIDE {
+        if !stsd_span.present { return (DEMUX_ERR_INVALID, trk) }
+        let (src, codec_id, w, h, ex_s, ex_l) = parse_video_stsd(data, stsd_span.start, stsd_span.end)
+        if src < 0 { return (src, trk) }
+        trk.codec_id = codec_id
+        trk.width = w
+        trk.height = h
+        trk.extra_start = ex_s
+        trk.extra_len = ex_l
+    }
+
+    let vrc = validate_track_tables(data, mut trk)
+    if vrc < 0 { return (vrc, trk) }
+    (0i32, trk)
+}
+
+/// Parses top-level ISOBMFF boxes to locate `moov` and extract the primary
+/// video (`vide`) and optional audio (`soun`) track sample-table spans.
+pub fn mp4_parse_tracks(data: [u8]) -> (i32, Mp4TrackTables, Mp4TrackTables) {
+    let vid = track_empty()
+    let aud = track_empty()
+    let n = data.len()
+    if n < 8u64 { return (DEMUX_ERR_TRUNCATED, vid, aud) }
+
+    let moov = span_empty()
+    let pos = 0u64
+    while pos < n {
+        let (rc, b) = read_mp4_box(data, pos, n)
+        if rc < 0 { return (rc, vid, aud) }
+        if b.box_type == FOURCC_MOOV && !moov.present {
+            moov = span_of(b.payload_start, b.box_end)
+        }
+        pos = b.box_end
+    }
+    if !moov.present { return (DEMUX_ERR_INVALID, vid, aud) }
+
+    pos = moov.start
+    while pos < moov.end {
+        let (rc, child) = read_mp4_box(data, pos, moov.end)
+        if rc < 0 { return (rc, vid, aud) }
+        if child.box_type == FOURCC_TRAK {
+            let (trc, trk) = parse_trak_box(data, child.payload_start, child.box_end)
+            if trc < 0 {
+                // Fail immediately if a video track is malformed; skip broken auxiliary tracks.
+                if trk.handler_type == FOURCC_VIDE {
+                    return (trc, vid, aud)
+                }
+            } else if trk.valid {
+                if trk.handler_type == FOURCC_VIDE && !vid.valid {
+                    vid = trk
+                } else if trk.handler_type == FOURCC_SOUN && !aud.valid {
+                    aud = trk
+                }
+            }
+        }
+        pos = child.box_end
+    }
+    if !vid.valid { return (DEMUX_ERR_INVALID, vid, aud) }
+    (0i32, vid, aud)
+}
+
+priv fn read_sample_size(data: [u8], stsz: ByteSpan, fixed_size: u32, idx: u64) -> u32 {
+    if fixed_size != 0u32 {
+        fixed_size
+    } else {
+        be_u32(data, stsz.start + 12 + idx * 4)
+    }
+}
+
+priv fn read_chunk_offset(data: [u8], trk: Mp4TrackTables, chunk_idx: u64) -> u64 {
+    if trk.co64.present {
+        be_u64(data, trk.co64.start + 8 + chunk_idx * 8)
+    } else {
+        be_u32(data, trk.stco.start + 8 + chunk_idx * 4).to_u64()
+    }
+}
+
+/// Materializes all samples for a validated track (offsets, sizes, flags, PTS/DTS in us).
+priv fn mp4_build_track_samples(
+    data: [u8],
+    trk: Mp4TrackTables,
+    is_audio: bool,
+    mut out: Vec<Mp4Sample>,
+) -> i32 {
+    let scount = trk.sample_count
+    if scount == 0u64 { return 0i32 }
+
+    let fixed_size = be_u32(data, trk.stsz.start + 4)
+    let chunk_count = if trk.co64.present {
+        be_u32(data, trk.co64.start + 4).to_u64()
+    } else {
+        be_u32(data, trk.stco.start + 4).to_u64()
+    }
+    let stsc_cnt = be_u32(data, trk.stsc.start + 4).to_u64()
+    if chunk_count == 0u64 || stsc_cnt == 0u64 {
+        return DEMUX_ERR_INVALID
+    }
+
+    let base_flags = if is_audio {
+        SAMPLE_FLAG_AUDIO
+    } else if !trk.stss.present {
+        SAMPLE_FLAG_KEYFRAME
+    } else {
+        0u32
+    }
+
+    // 1. Expand chunk offsets and sample sizes via stsc + stco/co64 + stsz.
+    let sidx = 0u64
+    let prev_first = 0u64
+    for e in 0u64..stsc_cnt {
+        let eoff = trk.stsc.start + 8 + e * 12
+        let first_chunk = be_u32(data, eoff).to_u64()
+        let spc = be_u32(data, eoff + 4).to_u64()
+        if first_chunk == 0u64 || first_chunk < prev_first || first_chunk > chunk_count {
+            return DEMUX_ERR_INVALID
+        }
+        prev_first = first_chunk
+        let chunk_start = first_chunk - 1
+        let chunk_end = if e + 1 < stsc_cnt {
+            let next_first = be_u32(data, trk.stsc.start + 8 + (e + 1) * 12).to_u64()
+            if next_first < first_chunk { return DEMUX_ERR_INVALID }
+            let nf0 = next_first - 1
+            if nf0 > chunk_count { chunk_count } else { nf0 }
+        } else {
+            chunk_count
+        }
+        for c in chunk_start..chunk_end {
+            if sidx >= scount { break }
+            let file_off = read_chunk_offset(data, trk, c)
+            for _ in 0u64..spc {
+                if sidx >= scount { break }
+                let sz = read_sample_size(data, trk.stsz, fixed_size, sidx)
+                if file_off > data.len() || sz.to_u64() > data.len() - file_off {
+                    return DEMUX_ERR_TRUNCATED
+                }
+                out.push(Mp4Sample {
+                    offset: file_off,
+                    size: sz,
+                    flags: base_flags,
+                    pts_us: 0i64,
+                    dts_us: 0i64,
+                })
+                file_off += sz.to_u64()
+                sidx += 1
+            }
+        }
+    }
+    if sidx != scount {
+        return DEMUX_ERR_INVALID
+    }
+
+    // 2. Compute DTS ticks from stts.
+    let dts_ticks = Vec.with_capacity<i64>(scount)
+    let stts_cnt = be_u32(data, trk.stts.start + 4).to_u64()
+    let cur_dts = 0i64
+    let ts_idx = 0u64
+    for e in 0u64..stts_cnt {
+        let eoff = trk.stts.start + 8 + e * 8
+        let run_cnt = be_u32(data, eoff).to_u64()
+        let delta = be_u32(data, eoff + 4).to_i64()
+        for _ in 0u64..run_cnt {
+            if ts_idx >= scount { break }
+            dts_ticks.push(cur_dts)
+            cur_dts += delta
+            ts_idx += 1
+        }
+        if ts_idx >= scount { break }
+    }
+    if ts_idx < scount {
+        for _ in ts_idx..scount {
+            dts_ticks.push(cur_dts)
+        }
+    }
+
+    // 3. Apply optional ctts (v0 unsigned or v1 signed) to compute PTS ticks,
+    //    then convert both PTS and DTS to microseconds without overflow.
+    if trk.ctts.present {
+        let ctts_ver = data[trk.ctts.start]
+        let ctts_cnt = be_u32(data, trk.ctts.start + 4).to_u64()
+        let c_idx = 0u64
+        for e in 0u64..ctts_cnt {
+            let eoff = trk.ctts.start + 8 + e * 8
+            let run_cnt = be_u32(data, eoff).to_u64()
+            let raw_off = be_u32(data, eoff + 4)
+            let c_off = if ctts_ver == 0u8 {
+                raw_off.to_i64()
+            } else {
+                u32_to_i64_signed(raw_off)
+            }
+            for _ in 0u64..run_cnt {
+                if c_idx >= scount { break }
+                let d_tick = dts_ticks[c_idx]
+                let p_tick = d_tick + c_off
+                out[c_idx].dts_us = ticks_to_us(d_tick, trk.timescale)
+                out[c_idx].pts_us = ticks_to_us(p_tick, trk.timescale)
+                c_idx += 1
+            }
+            if c_idx >= scount { break }
+        }
+        while c_idx < scount {
+            let d_tick = dts_ticks[c_idx]
+            let us = ticks_to_us(d_tick, trk.timescale)
+            out[c_idx].dts_us = us
+            out[c_idx].pts_us = us
+            c_idx += 1
+        }
+    } else {
+        for i in 0u64..scount {
+            let us = ticks_to_us(dts_ticks[i], trk.timescale)
+            out[i].dts_us = us
+            out[i].pts_us = us
+        }
+    }
+
+    // 4. Mark video keyframes from stss when present.
+    if !is_audio && trk.stss.present {
+        let sync_cnt = be_u32(data, trk.stss.start + 4).to_u64()
+        for i in 0u64..sync_cnt {
+            let sample_num = be_u32(data, trk.stss.start + 8 + i * 4).to_u64()
+            if sample_num >= 1u64 && sample_num <= scount {
+                out[sample_num - 1].flags = out[sample_num - 1].flags | SAMPLE_FLAG_KEYFRAME
+            }
+        }
+    }
+
+    0i32
+}
+
+/// Iterative in-place heapsort by ascending `offset` (only runs if a track's
+/// chunks are not already stored monotonically on disk).
+priv fn sort_samples_by_offset(mut arr: Vec<Mp4Sample>) {
+    let n = arr.len()
+    if n < 2u64 { return }
+    let sorted = for i in 1u64..n {
+        if arr[i].offset < arr[i - 1].offset {
+            break false
+        }
+    } else {
+        true
+    }
+    if sorted { return }
+
+    // Build max-heap.
+    let start = n / 2
+    while start > 0u64 {
+        start -= 1
+        let root = start
+        loop {
+            let child = root * 2 + 1
+            if child >= n { break }
+            let swap_idx = root
+            if arr[swap_idx].offset < arr[child].offset {
+                swap_idx = child
+            }
+            if child + 1 < n && arr[swap_idx].offset < arr[child + 1].offset {
+                swap_idx = child + 1
+            }
+            if swap_idx == root { break }
+            let tmp = arr[root]
+            arr[root] = arr[swap_idx]
+            arr[swap_idx] = tmp
+            root = swap_idx
+        }
+    }
+
+    // Drain max-heap into ascending order.
+    let end = n
+    while end > 1u64 {
+        end -= 1
+        let tmp = arr[end]
+        arr[end] = arr[0]
+        arr[0] = tmp
+        let root = 0u64
+        loop {
+            let child = root * 2 + 1
+            if child >= end { break }
+            let swap_idx = root
+            if arr[swap_idx].offset < arr[child].offset {
+                swap_idx = child
+            }
+            if child + 1 < end && arr[swap_idx].offset < arr[child + 1].offset {
+                swap_idx = child + 1
+            }
+            if swap_idx == root { break }
+            let t2 = arr[root]
+            arr[root] = arr[swap_idx]
+            arr[swap_idx] = t2
+            root = swap_idx
+        }
+    }
+}
+
+// --- Annex-B H.264 / HEVC Elementary-Stream Access Unit Framer ---
+
+priv fn h264_is_vcl(nt: u8) -> bool {
+    nt >= 1u8 && nt <= 5u8
+}
+
+priv fn h264_starts_au_after_vcl(nt: u8) -> bool {
+    nt == 6u8 || nt == 7u8 || nt == 8u8 || nt == 9u8
+        || (nt >= 14u8 && nt <= 18u8)
+}
+
+priv fn hevc_is_vcl(nt: u8) -> bool {
+    nt <= 31u8
+}
+
+priv fn hevc_is_irap(nt: u8) -> bool {
+    nt >= 16u8 && nt <= 23u8
+}
+
+priv fn hevc_starts_au_after_vcl(nt: u8) -> bool {
+    nt == 32u8 || nt == 33u8 || nt == 34u8 || nt == 35u8 || nt == 39u8
+        || (nt >= 41u8 && nt <= 44u8) || (nt >= 48u8 && nt <= 55u8)
+}
+
+/// Scans an Annex-B H.264 or HEVC byte stream into access units (AUs).
+/// When `write_out == false`, returns the AU count without touching output buffers.
+priv fn annexb_scan_aus(
+    data: [u8],
+    is_hevc: bool,
+    write_out: bool,
+    mut offsets: [u64],
+    mut sizes: [u32],
+    mut flags: [u32],
+) -> i64 {
+    let n = data.len()
+    if n < 4u64 { return DEMUX_ERR_TRUNCATED.to_i64() }
+
+    let out_cap = if write_out {
+        let m1 = if offsets.len() < sizes.len() { offsets.len() } else { sizes.len() }
+        if m1 < flags.len() { m1 } else { flags.len() }
+    } else {
+        0u64
+    }
+
+    let in_au = false
+    let au_start = 0u64
+    let have_vcl = false
+    let is_key = false
+    let au_count = 0u64
+    let found_sc = false
+
+    let i = 0u64
+    while i + 2u64 < n {
+        let sc_len = 0u64
+        if data[i] == 0u8 && data[i + 1] == 0u8 {
+            if data[i + 2] == 1u8 {
+                sc_len = 3u64
+            } else if i + 3u64 < n && data[i + 2] == 0u8 && data[i + 3] == 1u8 {
+                sc_len = 4u64
+            }
+        }
+        if sc_len == 0u64 {
+            i += 1
+            continue
+        }
+
+        let sc_off = i
+        let nal_start = sc_off + sc_len
+        i = nal_start
+        if nal_start >= n { break }
+        found_sc = true
+
+        let is_vcl = false
+        let is_first_slice = false
+        let is_kf = false
+        let non_vcl_new_au = false
+
+        if is_hevc {
+            if nal_start + 1u64 >= n { break }
+            let nt = (data[nal_start] >> 1) & 0x3Fu8
+            if hevc_is_vcl(nt) {
+                is_vcl = true
+                if hevc_is_irap(nt) { is_kf = true }
+                if nal_start + 2u64 < n && (data[nal_start + 2] & 0x80u8) != 0u8 {
+                    is_first_slice = true
+                }
+            } else if hevc_starts_au_after_vcl(nt) {
+                non_vcl_new_au = true
+            }
+        } else {
+            let nt = data[nal_start] & 0x1Fu8
+            if h264_is_vcl(nt) {
+                is_vcl = true
+                if nt == 5u8 { is_kf = true }
+                if nal_start + 1u64 < n && (data[nal_start + 1] & 0x80u8) != 0u8 {
+                    is_first_slice = true
+                }
+            } else if h264_starts_au_after_vcl(nt) {
+                non_vcl_new_au = true
+            }
+        }
+
+        if !in_au {
+            in_au = true
+            au_start = sc_off
+            have_vcl = false
+            is_key = false
+        } else if have_vcl && (non_vcl_new_au || (is_vcl && is_first_slice)) {
+            let au_size = sc_off - au_start
+            if au_size > 0xFFFF_FFFFu64 {
+                return DEMUX_ERR_OVERFLOW.to_i64()
+            }
+            if write_out {
+                if au_count >= out_cap {
+                    return DEMUX_ERR_BUFFER_TOO_SMALL.to_i64()
+                }
+                offsets[au_count] = au_start
+                sizes[au_count] = au_size.to_u32()
+                flags[au_count] = (if is_key { SAMPLE_FLAG_KEYFRAME } else { 0u32 }) | SAMPLE_FLAG_ANNEXB
+            }
+            au_count += 1
+            au_start = sc_off
+            have_vcl = false
+            is_key = false
+        }
+
+        if is_vcl {
+            have_vcl = true
+            if is_kf { is_key = true }
+        }
+    }
+
+    if !found_sc {
+        return DEMUX_ERR_INVALID.to_i64()
+    }
+
+    if in_au && have_vcl {
+        let au_size = n - au_start
+        if au_size > 0xFFFF_FFFFu64 {
+            return DEMUX_ERR_OVERFLOW.to_i64()
+        }
+        if write_out {
+            if au_count >= out_cap {
+                return DEMUX_ERR_BUFFER_TOO_SMALL.to_i64()
+            }
+            offsets[au_count] = au_start
+            sizes[au_count] = au_size.to_u32()
+            flags[au_count] = (if is_key { SAMPLE_FLAG_KEYFRAME } else { 0u32 }) | SAMPLE_FLAG_ANNEXB
+        }
+        au_count += 1
+    }
+
+    au_count.to_i64()
+}
+
+// --- Raw Image Demuxer (BMP / P5 PGM / P6 PPM) ---
+
+/// Parses a Windows 24-bit or 32-bit uncompressed `.bmp` header.
+priv fn parse_bmp_info(data: [u8]) -> (i32, RawImageInfo) {
+    let info = raw_image_empty()
+    let n = data.len()
+    if n < 54u64 { return (DEMUX_ERR_TRUNCATED, info) }
+    if data[0] != 66u8 || data[1] != 77u8 { return (DEMUX_ERR_INVALID, info) }
+
+    let pixel_offset = le_u32(data, 10).to_u64()
+    let dib_size = le_u32(data, 14).to_u64()
+    if dib_size < 40u64 || dib_size > n - 14u64 {
+        return (DEMUX_ERR_INVALID, info)
+    }
+    let raw_w = u32_to_i64_signed(le_u32(data, 18))
+    let raw_h = u32_to_i64_signed(le_u32(data, 22))
+    let planes = le_u16(data, 26)
+    let bpp = le_u16(data, 28)
+    let compression = le_u32(data, 30)
+
+    if planes != 1u16 { return (DEMUX_ERR_INVALID, info) }
+    if bpp != 24u16 && bpp != 32u16 { return (DEMUX_ERR_UNSUPPORTED, info) }
+    if compression != 0u32 { return (DEMUX_ERR_UNSUPPORTED, info) }
+    if raw_w <= 0i64 || raw_h == 0i64 { return (DEMUX_ERR_INVALID, info) }
+
+    let top_down = raw_h < 0i64
+    let abs_h = if top_down { 0i64 - raw_h } else { raw_h }
+    let w = raw_w.to_u64()
+    let h = abs_h.to_u64()
+    if w > MAX_RAW_DIM || h > MAX_RAW_DIM { return (DEMUX_ERR_OVERFLOW, info) }
+
+    let row_stride = if bpp == 24u16 {
+        ((w * 3u64 + 3u64) / 4u64) * 4u64
+    } else {
+        w * 4u64
+    }
+    if pixel_offset < 54u64 || pixel_offset > n {
+        return (DEMUX_ERR_TRUNCATED, info)
+    }
+    let needed = row_stride * h
+    if needed > n - pixel_offset {
+        return (DEMUX_ERR_TRUNCATED, info)
+    }
+
+    info.codec_id = DEMUX_CODEC_RAW_BGR24
+    info.width = w
+    info.height = h
+    info.pixel_offset = pixel_offset
+    info.src_row_stride = row_stride
+    info.bpp = bpp.to_u32()
+    info.top_down = top_down
+    info.channels = 3u64
+    (0i32, info)
+}
+
+/// Skips PNM whitespace and `# ... \n` comments, then parses an unsigned decimal token.
+priv fn pnm_next_u64(data: [u8], start: u64) -> (bool, u64, u64) {
+    let n = data.len()
+    let pos = start
+    while pos < n {
+        let b = data[pos]
+        if is_pnm_ws(b) {
+            pos += 1
+        } else if b == 35u8 {
+            // '#' comment runs until '\n'
+            pos += 1
+            while pos < n && data[pos] != 10u8 {
+                pos += 1
+            }
+        } else {
+            break
+        }
+    }
+    if pos >= n || data[pos] < 48u8 || data[pos] > 57u8 {
+        return (false, pos, 0u64)
+    }
+    let val = 0u64
+    while pos < n && data[pos] >= 48u8 && data[pos] <= 57u8 {
+        let digit = (data[pos] - 48u8).to_u64()
+        if val > 1000000u64 { return (false, pos, 0u64) }
+        val = val * 10u64 + digit
+        pos += 1
+    }
+    (true, pos, val)
+}
+
+/// Parses a binary `P5` PGM or `P6` PPM header.
+priv fn parse_pnm_info(data: [u8]) -> (i32, RawImageInfo) {
+    let info = raw_image_empty()
+    let n = data.len()
+    if n < 7u64 || data[0] != 80u8 || !is_pnm_ws(data[2]) {
+        return (DEMUX_ERR_INVALID, info)
+    }
+    let is_pgm = data[1] == 53u8
+    let is_ppm = data[1] == 54u8
+    if !is_pgm && !is_ppm { return (DEMUX_ERR_UNSUPPORTED, info) }
+
+    let (ok_w, pos1, w) = pnm_next_u64(data, 2u64)
+    if !ok_w || w == 0u64 || w > MAX_RAW_DIM { return (DEMUX_ERR_INVALID, info) }
+    let (ok_h, pos2, h) = pnm_next_u64(data, pos1)
+    if !ok_h || h == 0u64 || h > MAX_RAW_DIM { return (DEMUX_ERR_INVALID, info) }
+    let (ok_m, pos3, maxval) = pnm_next_u64(data, pos2)
+    if !ok_m { return (DEMUX_ERR_INVALID, info) }
+    if maxval == 0u64 || maxval > 255u64 { return (DEMUX_ERR_UNSUPPORTED, info) }
+
+    // Per Netpbm spec, exactly one whitespace byte separates maxval from raw raster data.
+    if pos3 >= n || !is_pnm_ws(data[pos3]) { return (DEMUX_ERR_TRUNCATED, info) }
+    let pixel_offset = pos3 + 1u64
+    let channels = if is_pgm { 1u64 } else { 3u64 }
+    let needed = w * h * channels
+    if pixel_offset > n || needed > n - pixel_offset {
+        return (DEMUX_ERR_TRUNCATED, info)
+    }
+
+    info.codec_id = if is_pgm { DEMUX_CODEC_RAW_GRAY8 } else { DEMUX_CODEC_RAW_RGB24 }
+    info.width = w
+    info.height = h
+    info.pixel_offset = pixel_offset
+    info.src_row_stride = w * channels
+    info.bpp = (channels * 8u64).to_u32()
+    info.top_down = true
+    info.channels = channels
+    (0i32, info)
+}
+
+/// Parses metadata for any supported raw image (BMP / PGM / PPM).
+pub fn raw_image_parse_info(data: [u8]) -> (i32, RawImageInfo) {
+    let kind = demux_probe(data)
+    if kind == DEMUX_FMT_BMP {
+        return parse_bmp_info(data)
+    }
+    if kind == DEMUX_FMT_PGM || kind == DEMUX_FMT_PPM {
+        return parse_pnm_info(data)
+    }
+    (DEMUX_ERR_INVALID, raw_image_empty())
+}
+
+/// Decodes a validated raw image into tightly packed top-down bytes in `dst`.
+pub fn raw_image_decode_into(data: [u8], info: RawImageInfo, mut dst: [u8]) -> i32 {
+    let row_bytes = info.width * info.channels
+    let total_bytes = row_bytes * info.height
+    if dst.len() < total_bytes { return DEMUX_ERR_BUFFER_TOO_SMALL }
+
+    if info.codec_id == DEMUX_CODEC_RAW_BGR24 && info.bpp == 32u32 {
+        for y in 0u64..info.height {
+            let src_y = if info.top_down { y } else { info.height - 1u64 - y }
+            let srow = info.pixel_offset + src_y * info.src_row_stride
+            let drow = y * row_bytes
+            for x in 0u64..info.width {
+                let sp = srow + x * 4u64
+                let dp = drow + x * 3u64
+                dst[dp] = data[sp]
+                dst[dp + 1] = data[sp + 1]
+                dst[dp + 2] = data[sp + 2]
+            }
+        }
+        return 0i32
+    }
+
+    if info.top_down && info.src_row_stride == row_bytes {
+        for i in 0u64..total_bytes {
+            dst[i] = data[info.pixel_offset + i]
+        }
+        return 0i32
+    }
+
+    for y in 0u64..info.height {
+        let src_y = if info.top_down { y } else { info.height - 1u64 - y }
+        let srow = info.pixel_offset + src_y * info.src_row_stride
+        let drow = y * row_bytes
+        for x in 0u64..row_bytes {
+            dst[drow + x] = data[srow + x]
+        }
+    }
+    0i32
+}
+
+// --- Pure, Thread-Safe C-ABI Exports for `decoder.c` ---
+
+/// Probes local file bytes and returns format kind:
+/// `1`=MP4/MOV, `2`=BMP, `3`=PGM, `4`=PPM, `5`=Annex-B H.264/HEVC, `0`=unknown.
+@c_fn("bloodstream_demux_probe")
+pub fn bloodstream_demux_probe(data: [u8]) -> u32 {
+    demux_probe(data)
+}
+
+/// Parses ISOBMFF MP4/MOV container metadata and copies codec extradata (`avcC`/`hvcC`/`esds`).
+@c_fn("bloodstream_mp4_parse_meta")
+pub fn bloodstream_mp4_parse_meta(data: [u8], mut meta_out: [u64], mut extra_out: [u8]) -> i32 {
+    if meta_out.len() < 8u64 { return DEMUX_ERR_BUFFER_TOO_SMALL }
+    let (rc, vid, aud) = mp4_parse_tracks(data)
+    if rc < 0 { return rc }
+
+    let aud_count = if aud.valid { aud.sample_count } else { 0u64 }
+    let total_count = vid.sample_count + aud_count
+
+    meta_out[0] = vid.codec_id.to_u64()
+    meta_out[1] = vid.width
+    meta_out[2] = vid.height
+    meta_out[3] = vid.timescale
+    meta_out[4] = vid.extra_len
+    meta_out[5] = total_count
+    meta_out[6] = vid.sample_count
+    meta_out[7] = aud_count
+
+    if vid.extra_len > 0u64 && vid.extra_len <= extra_out.len() {
+        for i in 0u64..vid.extra_len {
+            extra_out[i] = data[vid.extra_start + i]
+        }
+    }
+    0i32
+}
+
+/// Parses every video and audio sample in an MP4/MOV file, interleaved in ascending
+/// file-offset order with exact B-frame `pts_us` and `dts_us`.
+@c_fn("bloodstream_mp4_parse_samples")
+pub fn bloodstream_mp4_parse_samples(
+    data: [u8],
+    mut offsets: [u64],
+    mut sizes: [u32],
+    mut flags: [u32],
+    mut pts_us: [i64],
+    mut dts_us: [i64],
+) -> i64 {
+    let (rc, vid, aud) = mp4_parse_tracks(data)
+    if rc < 0 { return rc.to_i64() }
+
+    let aud_count = if aud.valid { aud.sample_count } else { 0u64 }
+    let total = vid.sample_count + aud_count
+    if offsets.len() < total
+        || sizes.len() < total
+        || flags.len() < total
+        || pts_us.len() < total
+        || dts_us.len() < total {
+        return DEMUX_ERR_BUFFER_TOO_SMALL.to_i64()
+    }
+
+    let vsamples = Vec.with_capacity<Mp4Sample>(vid.sample_count)
+    let vrc = mp4_build_track_samples(data, vid, false, mut vsamples)
+    if vrc < 0 { return vrc.to_i64() }
+    sort_samples_by_offset(mut vsamples)
+
+    let asamples = Vec.with_capacity<Mp4Sample>(aud_count)
+    if aud.valid && aud_count > 0u64 {
+        let arc = mp4_build_track_samples(data, aud, true, mut asamples)
+        if arc < 0 { return arc.to_i64() }
+        sort_samples_by_offset(mut asamples)
+    }
+
+    // Merge video and audio samples in ascending file-offset order.
+    let vi = 0u64
+    let ai = 0u64
+    let out_i = 0u64
+    let vn = vsamples.len()
+    let an = asamples.len()
+    while vi < vn && ai < an {
+        if vsamples[vi].offset <= asamples[ai].offset {
+            let s = vsamples[vi]
+            offsets[out_i] = s.offset
+            sizes[out_i] = s.size
+            flags[out_i] = s.flags
+            pts_us[out_i] = s.pts_us
+            dts_us[out_i] = s.dts_us
+            vi += 1
+        } else {
+            let s = asamples[ai]
+            offsets[out_i] = s.offset
+            sizes[out_i] = s.size
+            flags[out_i] = s.flags
+            pts_us[out_i] = s.pts_us
+            dts_us[out_i] = s.dts_us
+            ai += 1
+        }
+        out_i += 1
+    }
+    while vi < vn {
+        let s = vsamples[vi]
+        offsets[out_i] = s.offset
+        sizes[out_i] = s.size
+        flags[out_i] = s.flags
+        pts_us[out_i] = s.pts_us
+        dts_us[out_i] = s.dts_us
+        vi += 1
+        out_i += 1
+    }
+    while ai < an {
+        let s = asamples[ai]
+        offsets[out_i] = s.offset
+        sizes[out_i] = s.size
+        flags[out_i] = s.flags
+        pts_us[out_i] = s.pts_us
+        dts_us[out_i] = s.dts_us
+        ai += 1
+        out_i += 1
+    }
+
+    out_i.to_i64()
+}
+
+/// Counts access units (AUs) in a raw Annex-B H.264 (`is_hevc == 0`) or HEVC (`is_hevc != 0`) stream.
+@c_fn("bloodstream_annexb_count_aus")
+pub fn bloodstream_annexb_count_aus(data: [u8], is_hevc: u32) -> i64 {
+    let dummy_off = [0u64; 1]
+    let dummy_sz = [0u32; 1]
+    let dummy_fl = [0u32; 1]
+    annexb_scan_aus(data, is_hevc != 0u32, false, mut dummy_off[0..0], mut dummy_sz[0..0], mut dummy_fl[0..0])
+}
+
+/// Splits a raw Annex-B H.264/HEVC stream into access units `(offsets, sizes, flags)`.
+@c_fn("bloodstream_annexb_parse_aus")
+pub fn bloodstream_annexb_parse_aus(
+    data: [u8],
+    is_hevc: u32,
+    mut offsets: [u64],
+    mut sizes: [u32],
+    mut flags: [u32],
+) -> i64 {
+    annexb_scan_aus(data, is_hevc != 0u32, true, mut offsets, mut sizes, mut flags)
+}
+
+/// Parses raw image metadata (`meta_out[0]=codec_id`, `meta_out[1]=width`, `meta_out[2]=height`).
+@c_fn("bloodstream_raw_image_parse_meta")
+pub fn bloodstream_raw_image_parse_meta(data: [u8], mut meta_out: [u64]) -> i32 {
+    if meta_out.len() < 3u64 { return DEMUX_ERR_BUFFER_TOO_SMALL }
+    let (rc, info) = raw_image_parse_info(data)
+    if rc < 0 { return rc }
+    meta_out[0] = info.codec_id.to_u64()
+    meta_out[1] = info.width
+    meta_out[2] = info.height
+    0i32
+}
+
+/// Decodes a raw BMP, P5 PGM, or P6 PPM image into tightly packed top-down pixels in `dst`.
+@c_fn("bloodstream_raw_image_decode")
+pub fn bloodstream_raw_image_decode(data: [u8], mut dst: [u8]) -> i32 {
+    let (rc, info) = raw_image_parse_info(data)
+    if rc < 0 { return rc }
+    raw_image_decode_into(data, info, mut dst)
+}
+
+// --- Unit Tests ---
+
+priv fn test_push_be16(mut buf: Vec<u8>, v: u16) {
+    buf.push(((v >> 8) & 0xFFu16).to_u8())
+    buf.push((v & 0xFFu16).to_u8())
+}
+
+priv fn test_push_be32(mut buf: Vec<u8>, v: u32) {
+    buf.push(((v >> 24) & 0xFFu32).to_u8())
+    buf.push(((v >> 16) & 0xFFu32).to_u8())
+    buf.push(((v >> 8) & 0xFFu32).to_u8())
+    buf.push((v & 0xFFu32).to_u8())
+}
+
+priv fn test_push_be64(mut buf: Vec<u8>, v: u64) {
+    test_push_be32(mut buf, ((v >> 32) & 0xFFFF_FFFFu64).to_u32())
+    test_push_be32(mut buf, (v & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn test_push_le16(mut buf: Vec<u8>, v: u16) {
+    buf.push((v & 0xFFu16).to_u8())
+    buf.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+priv fn test_push_le32(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xFFu32).to_u8())
+    buf.push(((v >> 8) & 0xFFu32).to_u8())
+    buf.push(((v >> 16) & 0xFFu32).to_u8())
+    buf.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn test_push_bytes(mut buf: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() { buf.push(src[i]) }
+}
+
+priv fn test_wrap_box(box_type: u32, payload: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(8u64 + payload.len())
+    test_push_be32(mut out, (8u64 + payload.len()).to_u32())
+    test_push_be32(mut out, box_type)
+    test_push_bytes(mut out, payload)
+    out
+}
+
+priv fn test_wrap_box64(box_type: u32, payload: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(16u64 + payload.len())
+    test_push_be32(mut out, 1u32)
+    test_push_be32(mut out, box_type)
+    test_push_be64(mut out, 16u64 + payload.len())
+    test_push_bytes(mut out, payload)
+    out
+}
+
+priv fn test_build_synthetic_mp4(ctts_v1: bool, use_co64: bool, moov_after_mdat: bool) -> Vec<u8> {
+    // Layout:
+    //   ftyp (20 bytes)
+    //   mdat (16-byte 64-bit header + interleaved payload: V0[10], A0[6], V1[8], V2[12], A1[5], V3[9])
+    //   moov (video trak: 4 samples w/ B-frame ctts, 322x182 avc1/avcC; audio trak: 2 samples)
+    let ftyp_body = [0x69u8, 0x73, 0x6F, 0x6D, 0, 0, 2, 0, 0x69, 0x73, 0x6F, 0x6D]
+    let ftyp = test_wrap_box(FOURCC_FTYP, ftyp_body) // 20 bytes
+
+    // Interleaved mdat payload: total 50 bytes.
+    // Relative offsets inside mdat payload:
+    //   V0: +0  (len 10)
+    //   A0: +10 (len 6)
+    //   V1: +16 (len 8)
+    //   V2: +24 (len 12)
+    //   A1: +36 (len 5)
+    //   V3: +41 (len 9)
+    let mdat_payload = Vec.with_capacity_u8(50u64)
+    for i in 0u64..50u64 { mdat_payload.push((i + 1u64).to_u8()) }
+    let mdat = test_wrap_box64(FOURCC_MDAT, mdat_payload) // 16 + 50 = 66 bytes
+
+    // Build avcC extradata: 7 bytes.
+    let avcc_payload = [0x01u8, 0x64, 0x00, 0x1F, 0xFF, 0xE1, 0x00]
+    let avcc_box = test_wrap_box(FOURCC_AVCC, avcc_payload)
+
+    // VisualSampleEntry 'avc1': 78 fixed bytes + avcC box.
+    let avc1_payload = Vec.with_capacity_u8(78u64 + avcc_box.len())
+    for _ in 0u64..24u64 { avc1_payload.push(0u8) }
+    test_push_be16(mut avc1_payload, 322u16) // width
+    test_push_be16(mut avc1_payload, 182u16) // height
+    for _ in 0u64..50u64 { avc1_payload.push(0u8) }
+    test_push_bytes(mut avc1_payload, avcc_box)
+    let avc1_box = test_wrap_box(FOURCC_AVC1, avc1_payload)
+
+    let v_stsd_body = Vec.with_capacity_u8(8u64 + avc1_box.len())
+    test_push_be32(mut v_stsd_body, 0u32) // version/flags
+    test_push_be32(mut v_stsd_body, 1u32) // entry_count
+    test_push_bytes(mut v_stsd_body, avc1_box)
+    let v_stsd = test_wrap_box(FOURCC_STSD, v_stsd_body)
+
+    // Video mdhd: timescale = 15360 (30 fps -> delta 512 ticks = 33333 us).
+    let v_mdhd_body = Vec.with_capacity_u8(24u64)
+    test_push_be32(mut v_mdhd_body, 0u32) // ver 0
+    test_push_be32(mut v_mdhd_body, 0u32) // ctime
+    test_push_be32(mut v_mdhd_body, 0u32) // mtime
+    test_push_be32(mut v_mdhd_body, 15360u32) // timescale
+    test_push_be32(mut v_mdhd_body, 2048u32) // duration
+    test_push_be32(mut v_mdhd_body, 0u32) // lang + predef
+    let v_mdhd = test_wrap_box(FOURCC_MDHD, v_mdhd_body)
+
+    let v_hdlr_body = Vec.with_capacity_u8(24u64)
+    test_push_be32(mut v_hdlr_body, 0u32)
+    test_push_be32(mut v_hdlr_body, 0u32)
+    test_push_be32(mut v_hdlr_body, FOURCC_VIDE)
+    for _ in 0u64..12u64 { v_hdlr_body.push(0u8) }
+    let v_hdlr = test_wrap_box(FOURCC_HDLR, v_hdlr_body)
+
+    // Video stts: 4 samples, delta 512 -> DTS ticks = [0, 512, 1024, 1536].
+    let v_stts_body = Vec.with_capacity_u8(16u64)
+    test_push_be32(mut v_stts_body, 0u32)
+    test_push_be32(mut v_stts_body, 1u32)
+    test_push_be32(mut v_stts_body, 4u32)
+    test_push_be32(mut v_stts_body, 512u32)
+    let v_stts = test_wrap_box(FOURCC_STTS, v_stts_body)
+
+    // Video ctts:
+    //   v0 (unsigned): offsets [+1024, +1536, 0, +512] -> PTS ticks [1024, 2048, 1024, 2048]
+    //   v1 (signed):   offsets [0, +1024, -512, -512]  -> PTS ticks [0, 1536, 512, 1024]
+    let v_ctts_body = Vec.with_capacity_u8(40u64)
+    test_push_be32(mut v_ctts_body, if ctts_v1 { 0x0100_0000u32 } else { 0u32 })
+    test_push_be32(mut v_ctts_body, 4u32)
+    if ctts_v1 {
+        test_push_be32(mut v_ctts_body, 1u32)
+        test_push_be32(mut v_ctts_body, 0u32)            // 0
+        test_push_be32(mut v_ctts_body, 1u32)
+        test_push_be32(mut v_ctts_body, 1024u32)         // +1024
+        test_push_be32(mut v_ctts_body, 1u32)
+        test_push_be32(mut v_ctts_body, 0xFFFF_FE00u32)  // -512
+        test_push_be32(mut v_ctts_body, 1u32)
+        test_push_be32(mut v_ctts_body, 0xFFFF_FE00u32)  // -512
+    } else {
+        test_push_be32(mut v_ctts_body, 1u32)
+        test_push_be32(mut v_ctts_body, 1024u32)
+        test_push_be32(mut v_ctts_body, 1u32)
+        test_push_be32(mut v_ctts_body, 1536u32)
+        test_push_be32(mut v_ctts_body, 1u32)
+        test_push_be32(mut v_ctts_body, 0u32)
+        test_push_be32(mut v_ctts_body, 1u32)
+        test_push_be32(mut v_ctts_body, 512u32)
+    }
+    let v_ctts = test_wrap_box(FOURCC_CTTS, v_ctts_body)
+
+    // Video stsc: chunk 1 -> 1 sample (V0), chunk 2 -> 2 samples (V1, V2), chunk 3 -> 1 sample (V3).
+    let v_stsc_body = Vec.with_capacity_u8(44u64)
+    test_push_be32(mut v_stsc_body, 0u32)
+    test_push_be32(mut v_stsc_body, 3u32)
+    test_push_be32(mut v_stsc_body, 1u32)
+    test_push_be32(mut v_stsc_body, 1u32)
+    test_push_be32(mut v_stsc_body, 1u32)
+    test_push_be32(mut v_stsc_body, 2u32)
+    test_push_be32(mut v_stsc_body, 2u32)
+    test_push_be32(mut v_stsc_body, 1u32)
+    test_push_be32(mut v_stsc_body, 3u32)
+    test_push_be32(mut v_stsc_body, 1u32)
+    test_push_be32(mut v_stsc_body, 1u32)
+    let v_stsc = test_wrap_box(FOURCC_STSC, v_stsc_body)
+
+    // Video stsz: variable sizes [10, 8, 12, 9].
+    let v_stsz_body = Vec.with_capacity_u8(28u64)
+    test_push_be32(mut v_stsz_body, 0u32)
+    test_push_be32(mut v_stsz_body, 0u32) // fixed_size = 0
+    test_push_be32(mut v_stsz_body, 4u32)
+    test_push_be32(mut v_stsz_body, 10u32)
+    test_push_be32(mut v_stsz_body, 8u32)
+    test_push_be32(mut v_stsz_body, 12u32)
+    test_push_be32(mut v_stsz_body, 9u32)
+    let v_stsz = test_wrap_box(FOURCC_STSZ, v_stsz_body)
+
+    // Video stss: samples 1 and 4 are keyframes (1-based).
+    let v_stss_body = Vec.with_capacity_u8(16u64)
+    test_push_be32(mut v_stss_body, 0u32)
+    test_push_be32(mut v_stss_body, 2u32)
+    test_push_be32(mut v_stss_body, 1u32)
+    test_push_be32(mut v_stss_body, 4u32)
+    let v_stss = test_wrap_box(FOURCC_STSS, v_stss_body)
+
+    // Audio mdhd: timescale = 48000.
+    let a_mdhd_body = Vec.with_capacity_u8(24u64)
+    test_push_be32(mut a_mdhd_body, 0u32)
+    test_push_be32(mut a_mdhd_body, 0u32)
+    test_push_be32(mut a_mdhd_body, 0u32)
+    test_push_be32(mut a_mdhd_body, 48000u32)
+    test_push_be32(mut a_mdhd_body, 2048u32)
+    test_push_be32(mut a_mdhd_body, 0u32)
+    let a_mdhd = test_wrap_box(FOURCC_MDHD, a_mdhd_body)
+
+    let a_hdlr_body = Vec.with_capacity_u8(24u64)
+    test_push_be32(mut a_hdlr_body, 0u32)
+    test_push_be32(mut a_hdlr_body, 0u32)
+    test_push_be32(mut a_hdlr_body, FOURCC_SOUN)
+    for _ in 0u64..12u64 { a_hdlr_body.push(0u8) }
+    let a_hdlr = test_wrap_box(FOURCC_HDLR, a_hdlr_body)
+
+    // Audio stts: 2 samples, delta 1024 -> DTS/PTS = 0 us, 21333 us.
+    let a_stts_body = Vec.with_capacity_u8(16u64)
+    test_push_be32(mut a_stts_body, 0u32)
+    test_push_be32(mut a_stts_body, 1u32)
+    test_push_be32(mut a_stts_body, 2u32)
+    test_push_be32(mut a_stts_body, 1024u32)
+    let a_stts = test_wrap_box(FOURCC_STTS, a_stts_body)
+
+    // Audio stsc: 1 sample per chunk across 2 chunks.
+    let a_stsc_body = Vec.with_capacity_u8(20u64)
+    test_push_be32(mut a_stsc_body, 0u32)
+    test_push_be32(mut a_stsc_body, 1u32)
+    test_push_be32(mut a_stsc_body, 1u32)
+    test_push_be32(mut a_stsc_body, 1u32)
+    test_push_be32(mut a_stsc_body, 1u32)
+    let a_stsc = test_wrap_box(FOURCC_STSC, a_stsc_body)
+
+    // Audio stsz: sizes [6, 5].
+    let a_stsz_body = Vec.with_capacity_u8(20u64)
+    test_push_be32(mut a_stsz_body, 0u32)
+    test_push_be32(mut a_stsz_body, 0u32)
+    test_push_be32(mut a_stsz_body, 2u32)
+    test_push_be32(mut a_stsz_body, 6u32)
+    test_push_be32(mut a_stsz_body, 5u32)
+    let a_stsz = test_wrap_box(FOURCC_STSZ, a_stsz_body)
+
+    // Compute exact mdat payload base offset depending on moov placement.
+    // First compute moov size with placeholder chunk offsets of identical width.
+    let v_co_size = if use_co64 { 8u64 + 8u64 + 3u64 * 8u64 } else { 8u64 + 8u64 + 3u64 * 4u64 }
+    let a_co_size = if use_co64 { 8u64 + 8u64 + 2u64 * 8u64 } else { 8u64 + 8u64 + 2u64 * 4u64 }
+    let v_stbl_len = 8u64 + v_stsd.len() + v_stts.len() + v_ctts.len() + v_stsc.len() + v_stsz.len() + v_stss.len() + v_co_size
+    let v_trak_len = 8u64 + 8u64 + v_mdhd.len() + v_hdlr.len() + 8u64 + v_stbl_len
+    let a_stbl_len = 8u64 + a_stts.len() + a_stsc.len() + a_stsz.len() + a_co_size
+    let a_trak_len = 8u64 + 8u64 + a_mdhd.len() + a_hdlr.len() + 8u64 + a_stbl_len
+    let moov_total_len = 8u64 + v_trak_len + a_trak_len
+
+    let mdat_base = if moov_after_mdat {
+        ftyp.len() + 16u64
+    } else {
+        ftyp.len() + moov_total_len + 16u64
+    }
+
+    // Video chunk offsets: chunk0 = +0 (V0), chunk1 = +16 (V1,V2), chunk2 = +41 (V3).
+    let v_co_body = Vec.with_capacity_u8(32u64)
+    test_push_be32(mut v_co_body, 0u32)
+    test_push_be32(mut v_co_body, 3u32)
+    if use_co64 {
+        test_push_be64(mut v_co_body, mdat_base + 0u64)
+        test_push_be64(mut v_co_body, mdat_base + 16u64)
+        test_push_be64(mut v_co_body, mdat_base + 41u64)
+    } else {
+        test_push_be32(mut v_co_body, (mdat_base + 0u64).to_u32())
+        test_push_be32(mut v_co_body, (mdat_base + 16u64).to_u32())
+        test_push_be32(mut v_co_body, (mdat_base + 41u64).to_u32())
+    }
+    let v_co = test_wrap_box(if use_co64 { FOURCC_CO64 } else { FOURCC_STCO }, v_co_body)
+
+    // Audio chunk offsets: chunk0 = +10 (A0), chunk1 = +36 (A1).
+    let a_co_body = Vec.with_capacity_u8(24u64)
+    test_push_be32(mut a_co_body, 0u32)
+    test_push_be32(mut a_co_body, 2u32)
+    if use_co64 {
+        test_push_be64(mut a_co_body, mdat_base + 10u64)
+        test_push_be64(mut a_co_body, mdat_base + 36u64)
+    } else {
+        test_push_be32(mut a_co_body, (mdat_base + 10u64).to_u32())
+        test_push_be32(mut a_co_body, (mdat_base + 36u64).to_u32())
+    }
+    let a_co = test_wrap_box(if use_co64 { FOURCC_CO64 } else { FOURCC_STCO }, a_co_body)
+
+    let v_stbl_payload = Vec.with_capacity_u8(v_stbl_len)
+    test_push_bytes(mut v_stbl_payload, v_stsd)
+    test_push_bytes(mut v_stbl_payload, v_stts)
+    test_push_bytes(mut v_stbl_payload, v_ctts)
+    test_push_bytes(mut v_stbl_payload, v_stsc)
+    test_push_bytes(mut v_stbl_payload, v_stsz)
+    test_push_bytes(mut v_stbl_payload, v_stss)
+    test_push_bytes(mut v_stbl_payload, v_co)
+    let v_stbl = test_wrap_box(FOURCC_STBL, v_stbl_payload)
+    let v_minf = test_wrap_box(FOURCC_MINF, v_stbl)
+    let v_mdia_payload = Vec.with_capacity_u8(v_mdhd.len() + v_hdlr.len() + v_minf.len())
+    test_push_bytes(mut v_mdia_payload, v_mdhd)
+    test_push_bytes(mut v_mdia_payload, v_hdlr)
+    test_push_bytes(mut v_mdia_payload, v_minf)
+    let v_mdia = test_wrap_box(FOURCC_MDIA, v_mdia_payload)
+    let v_trak = test_wrap_box(FOURCC_TRAK, v_mdia)
+
+    let a_stbl_payload = Vec.with_capacity_u8(a_stbl_len)
+    test_push_bytes(mut a_stbl_payload, a_stts)
+    test_push_bytes(mut a_stbl_payload, a_stsc)
+    test_push_bytes(mut a_stbl_payload, a_stsz)
+    test_push_bytes(mut a_stbl_payload, a_co)
+    let a_stbl = test_wrap_box(FOURCC_STBL, a_stbl_payload)
+    let a_minf = test_wrap_box(FOURCC_MINF, a_stbl)
+    let a_mdia_payload = Vec.with_capacity_u8(a_mdhd.len() + a_hdlr.len() + a_minf.len())
+    test_push_bytes(mut a_mdia_payload, a_mdhd)
+    test_push_bytes(mut a_mdia_payload, a_hdlr)
+    test_push_bytes(mut a_mdia_payload, a_minf)
+    let a_mdia = test_wrap_box(FOURCC_MDIA, a_mdia_payload)
+    let a_trak = test_wrap_box(FOURCC_TRAK, a_mdia)
+
+    let moov_payload = Vec.with_capacity_u8(v_trak.len() + a_trak.len())
+    test_push_bytes(mut moov_payload, v_trak)
+    test_push_bytes(mut moov_payload, a_trak)
+    let moov = test_wrap_box(FOURCC_MOOV, moov_payload)
+
+    let file = Vec.with_capacity_u8(ftyp.len() + mdat.len() + moov.len())
+    test_push_bytes(mut file, ftyp)
+    if moov_after_mdat {
+        test_push_bytes(mut file, mdat)
+        test_push_bytes(mut file, moov)
+    } else {
+        test_push_bytes(mut file, moov)
+        test_push_bytes(mut file, mdat)
+    }
+    file
+}
+
+test "synthetic MP4 demuxes meta, avcC, interleaved video+audio, B-frame ctts v0/v1, and co64" {
+    // Case 1: ctts v0 (unsigned), stco, moov after mdat + 64-bit mdat box.
+    let mp4_v0 = test_build_synthetic_mp4(false, false, true)
+    assert bloodstream_demux_probe(mp4_v0) == DEMUX_FMT_MP4
+
+    let meta = [0u64; 8]
+    let extra = [0u8; 32]
+    assert bloodstream_mp4_parse_meta(mp4_v0, mut meta, mut extra) == 0i32
+    assert meta[0] == DEMUX_CODEC_H264.to_u64()
+    assert meta[1] == 322u64
+    assert meta[2] == 182u64
+    assert meta[3] == 15360u64
+    assert meta[4] == 7u64
+    assert meta[5] == 6u64 // 4 video + 2 audio
+    assert meta[6] == 4u64
+    assert meta[7] == 2u64
+    assert extra[0] == 0x01u8 && extra[1] == 0x64u8 && extra[4] == 0xFFu8 && extra[5] == 0xE1u8
+
+    let offs = [0u64; 6]
+    let szs = [0u32; 6]
+    let fls = [0u32; 6]
+    let pts = [0i64; 6]
+    let dts = [0i64; 6]
+    let cnt = bloodstream_mp4_parse_samples(mp4_v0, mut offs, mut szs, mut fls, mut pts, mut dts)
+    assert cnt == 6i64
+
+    // Expected interleaved order: V0(+0,10), A0(+10,6), V1(+16,8), V2(+24,12), A1(+36,5), V3(+41,9)
+    let base = 20u64 + 16u64
+    assert offs[0] == base && szs[0] == 10u32 && fls[0] == SAMPLE_FLAG_KEYFRAME
+    assert offs[1] == base + 10u64 && szs[1] == 6u32 && fls[1] == SAMPLE_FLAG_AUDIO
+    assert offs[2] == base + 16u64 && szs[2] == 8u32 && fls[2] == 0u32
+    assert offs[3] == base + 24u64 && szs[3] == 12u32 && fls[3] == 0u32
+    assert offs[4] == base + 36u64 && szs[4] == 5u32 && fls[4] == SAMPLE_FLAG_AUDIO
+    assert offs[5] == base + 41u64 && szs[5] == 9u32 && fls[5] == SAMPLE_FLAG_KEYFRAME
+
+    // Check v0 ctts PTS/DTS in microseconds (rounded to nearest, matching av_rescale_q):
+    //   V0: dts=0, pts=1024/15360 = 66667 us
+    //   A0: dts=0, pts=0
+    //   V1: dts=512/15360 = 33333 us, pts=2048/15360 = 133333 us
+    //   V2: dts=1024/15360 = 66667 us, pts=1024/15360 = 66667 us
+    //   A1: dts=1024/48000 = 21333 us, pts=21333 us
+    //   V3: dts=1536/15360 = 100000 us, pts=2048/15360 = 133333 us
+    assert dts[0] == 0i64 && pts[0] == 66667i64
+    assert dts[1] == 0i64 && pts[1] == 0i64
+    assert dts[2] == 33333i64 && pts[2] == 133333i64
+    assert dts[3] == 66667i64 && pts[3] == 66667i64
+    assert dts[4] == 21333i64 && pts[4] == 21333i64
+    assert dts[5] == 100000i64 && pts[5] == 133333i64
+
+    // Case 2: ctts v1 (signed negative B-frame offsets), co64, moov before mdat.
+    let mp4_v1 = test_build_synthetic_mp4(true, true, false)
+    assert bloodstream_mp4_parse_meta(mp4_v1, mut meta, mut extra) == 0i32
+    assert meta[5] == 6u64
+    assert bloodstream_mp4_parse_samples(mp4_v1, mut offs, mut szs, mut fls, mut pts, mut dts) == 6i64
+    // V0: dts=0, pts=0; V1: dts=33333, pts=100000 (1536/15360); V2: dts=66667, pts=33333 (512/15360); V3: dts=100000, pts=66667 (1024/15360)
+    assert dts[0] == 0i64 && pts[0] == 0i64
+    assert dts[2] == 33333i64 && pts[2] == 100000i64
+    assert dts[3] == 66667i64 && pts[3] == 33333i64
+    assert dts[5] == 100000i64 && pts[5] == 66667i64
+    // Verify ascending file offsets across all interleaved samples.
+    for i in 1u64..6u64 {
+        assert offs[i] > offs[i - 1]
+    }
+
+    // Overflow-safe large tick conversion check (100 hours at 90kHz).
+    let ticks_100h = 100i64 * 3600i64 * 90000i64
+    assert ticks_to_us(ticks_100h, 90000u64) == 360_000_000_000i64
+    assert ticks_to_us(0i64 - 512i64, 15360u64) == 0i64 - 33333i64
+}
+
+test "MP4 supports hvc1/hvcC, mp4v/esds, and absent stss keyframe default" {
+    // Build a minimal single-frame mp4v + esds MP4 without stss.
+    let ftyp = test_wrap_box(FOURCC_FTYP, [0x69u8, 0x73, 0x6F, 0x6D, 0, 0, 0, 0])
+    let mdat = test_wrap_box(FOURCC_MDAT, [0xAAu8, 0xBB, 0xCC, 0xDD])
+
+    // esds: ver/flags(4) + tag 0x03 len 21 [ES_ID(2), flags=0(1), tag 0x04 len 16 [13 bytes, tag 0x05 len 3 [0x11, 0x22, 0x33]]]
+    let esds_payload = [
+        0u8, 0, 0, 0,
+        0x03u8, 23u8, 0u8, 1u8, 0u8,
+        0x04u8, 18u8, 0x20u8, 0x11u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x05u8, 3u8, 0x11u8, 0x22u8, 0x33u8,
+    ]
+    let esds_box = test_wrap_box(FOURCC_ESDS, esds_payload)
+    let mp4v_payload = Vec.with_capacity_u8(78u64 + esds_box.len())
+    for _ in 0u64..24u64 { mp4v_payload.push(0u8) }
+    test_push_be16(mut mp4v_payload, 160u16)
+    test_push_be16(mut mp4v_payload, 120u16)
+    for _ in 0u64..50u64 { mp4v_payload.push(0u8) }
+    test_push_bytes(mut mp4v_payload, esds_box)
+    let mp4v_box = test_wrap_box(FOURCC_MP4V, mp4v_payload)
+
+    let stsd_body = Vec.with_capacity_u8(8u64 + mp4v_box.len())
+    test_push_be32(mut stsd_body, 0u32)
+    test_push_be32(mut stsd_body, 1u32)
+    test_push_bytes(mut stsd_body, mp4v_box)
+    let stsd = test_wrap_box(FOURCC_STSD, stsd_body)
+
+    let mdhd_body = Vec.with_capacity_u8(24u64)
+    test_push_be32(mut mdhd_body, 0u32)
+    test_push_be32(mut mdhd_body, 0u32)
+    test_push_be32(mut mdhd_body, 0u32)
+    test_push_be32(mut mdhd_body, 1000u32)
+    test_push_be32(mut mdhd_body, 100u32)
+    test_push_be32(mut mdhd_body, 0u32)
+    let mdhd = test_wrap_box(FOURCC_MDHD, mdhd_body)
+
+    let hdlr_body = Vec.with_capacity_u8(24u64)
+    test_push_be32(mut hdlr_body, 0u32)
+    test_push_be32(mut hdlr_body, 0u32)
+    test_push_be32(mut hdlr_body, FOURCC_VIDE)
+    for _ in 0u64..12u64 { hdlr_body.push(0u8) }
+    let hdlr = test_wrap_box(FOURCC_HDLR, hdlr_body)
+
+    let stts = test_wrap_box(FOURCC_STTS, [0u8, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 33])
+    let stsc = test_wrap_box(FOURCC_STSC, [0u8, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1])
+    // Fixed sample size = 4, count = 1.
+    let stsz = test_wrap_box(FOURCC_STSZ, [0u8, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 1])
+    let mdat_off = (ftyp.len() + 8u64).to_u32()
+    let stco_body = Vec.with_capacity_u8(12u64)
+    test_push_be32(mut stco_body, 0u32)
+    test_push_be32(mut stco_body, 1u32)
+    test_push_be32(mut stco_body, mdat_off)
+    let stco = test_wrap_box(FOURCC_STCO, stco_body)
+
+    let stbl_p = Vec.with_capacity_u8(256u64)
+    test_push_bytes(mut stbl_p, stsd)
+    test_push_bytes(mut stbl_p, stts)
+    test_push_bytes(mut stbl_p, stsc)
+    test_push_bytes(mut stbl_p, stsz)
+    test_push_bytes(mut stbl_p, stco)
+    let minf = test_wrap_box(FOURCC_MINF, test_wrap_box(FOURCC_STBL, stbl_p))
+    let mdia_p = Vec.with_capacity_u8(256u64)
+    test_push_bytes(mut mdia_p, mdhd)
+    test_push_bytes(mut mdia_p, hdlr)
+    test_push_bytes(mut mdia_p, minf)
+    let moov = test_wrap_box(FOURCC_MOOV, test_wrap_box(FOURCC_TRAK, test_wrap_box(FOURCC_MDIA, mdia_p)))
+
+    let file = Vec.with_capacity_u8(ftyp.len() + mdat.len() + moov.len())
+    test_push_bytes(mut file, ftyp)
+    test_push_bytes(mut file, mdat)
+    test_push_bytes(mut file, moov)
+
+    let meta = [0u64; 8]
+    let extra = [0u8; 16]
+    assert bloodstream_mp4_parse_meta(file, mut meta, mut extra) == 0i32
+    assert meta[0] == DEMUX_CODEC_MPEG4.to_u64()
+    assert meta[1] == 160u64 && meta[2] == 120u64
+    assert meta[4] == 3u64
+    assert extra[0] == 0x11u8 && extra[1] == 0x22u8 && extra[2] == 0x33u8
+
+    let offs = [0u64; 1]
+    let szs = [0u32; 1]
+    let fls = [0u32; 1]
+    let pts = [0i64; 1]
+    let dts = [0i64; 1]
+    assert bloodstream_mp4_parse_samples(file, mut offs, mut szs, mut fls, mut pts, mut dts) == 1i64
+    // Absent stss means all video frames are sync samples.
+    assert fls[0] == SAMPLE_FLAG_KEYFRAME && szs[0] == 4u32 && offs[0] == ftyp.len() + 8u64
+
+    // Also verify hvc1/hvcC (HEVC) and mjpa (MJPEG) sample entries.
+    let hvcc_data = [0x01u8, 0x01, 0x60, 0x00, 0x00]
+    let hvcc_box = test_wrap_box(FOURCC_HVCC, hvcc_data)
+    let hvc1_p = Vec.with_capacity_u8(78u64 + hvcc_box.len())
+    for _ in 0u64..24u64 { hvc1_p.push(0u8) }
+    test_push_be16(mut hvc1_p, 1920u16)
+    test_push_be16(mut hvc1_p, 1080u16)
+    for _ in 0u64..50u64 { hvc1_p.push(0u8) }
+    test_push_bytes(mut hvc1_p, hvcc_box)
+    let hvc1_stsd_b = Vec.with_capacity_u8(128u64)
+    test_push_be32(mut hvc1_stsd_b, 0u32)
+    test_push_be32(mut hvc1_stsd_b, 1u32)
+    test_push_bytes(mut hvc1_stsd_b, test_wrap_box(FOURCC_HVC1, hvc1_p))
+    let (hrc, hcid, hw, hh, hex_s, hex_l) = parse_video_stsd(hvc1_stsd_b, 0u64, hvc1_stsd_b.len())
+    assert hrc == 0i32 && hcid == DEMUX_CODEC_HEVC && hw == 1920u64 && hh == 1080u64 && hex_l == 5u64
+    assert hvc1_stsd_b[hex_s] == 0x01u8 && hvc1_stsd_b[hex_s + 2u64] == 0x60u8
+
+    let mjpa_p = Vec.with_capacity_u8(78u64)
+    for _ in 0u64..24u64 { mjpa_p.push(0u8) }
+    test_push_be16(mut mjpa_p, 640u16)
+    test_push_be16(mut mjpa_p, 480u16)
+    for _ in 0u64..50u64 { mjpa_p.push(0u8) }
+    let mjpa_stsd_b = Vec.with_capacity_u8(128u64)
+    test_push_be32(mut mjpa_stsd_b, 0u32)
+    test_push_be32(mut mjpa_stsd_b, 1u32)
+    test_push_bytes(mut mjpa_stsd_b, test_wrap_box(FOURCC_MJPA, mjpa_p))
+    let (mrc, mcid, mw, mh, _, mex_l) = parse_video_stsd(mjpa_stsd_b, 0u64, mjpa_stsd_b.len())
+    assert mrc == 0i32 && mcid == DEMUX_CODEC_MJPEG && mw == 640u64 && mh == 480u64 && mex_l == 0u64
+
+    // Verify out-of-order sample sorting via heapsort.
+    let unordered = Vec.with_capacity<Mp4Sample>(4u64)
+    unordered.push(Mp4Sample { offset: 300u64, size: 1u32, flags: 0u32, pts_us: 30i64, dts_us: 30i64 })
+    unordered.push(Mp4Sample { offset: 100u64, size: 2u32, flags: 1u32, pts_us: 10i64, dts_us: 10i64 })
+    unordered.push(Mp4Sample { offset: 400u64, size: 3u32, flags: 0u32, pts_us: 40i64, dts_us: 40i64 })
+    unordered.push(Mp4Sample { offset: 200u64, size: 4u32, flags: 0u32, pts_us: 20i64, dts_us: 20i64 })
+    sort_samples_by_offset(mut unordered)
+    assert unordered[0].offset == 100u64 && unordered[1].offset == 200u64
+    assert unordered[2].offset == 300u64 && unordered[3].offset == 400u64
+}
+
+test "Annex-B H.264 AU splitting handles multi-slice pictures and mid-stream resolution changes" {
+    // AU 0 (320x180 IDR): SPS(7) + PPS(8) + SEI(6) + IDR slice0(5, 0x88) + IDR slice1(5, 0x02)
+    // AU 1 (320x180 P):   P slice0(1, 0x9A) + P slice1(1, 0x02)
+    // AU 2 (160x90 IDR):  SPS(7) + PPS(8) + IDR slice0(5, 0x88)
+    // AU 3 (160x90 P):    P slice0(1, 0x9B)
+    let s = Vec.with_capacity_u8(128u64)
+    let au0_off = s.len()
+    test_push_bytes(mut s, [0u8, 0, 0, 1, 0x67, 0x64, 0x00, 0x1F]) // SPS
+    test_push_bytes(mut s, [0u8, 0, 0, 1, 0x68, 0xEB, 0xE3])       // PPS
+    test_push_bytes(mut s, [0u8, 0, 1, 0x06, 0x05, 0x01])          // SEI
+    test_push_bytes(mut s, [0u8, 0, 1, 0x65, 0x88, 0x80])          // IDR slice 0 (first_mb=0)
+    test_push_bytes(mut s, [0u8, 0, 1, 0x65, 0x02, 0x11])          // IDR slice 1 (continuation)
+
+    let au1_off = s.len()
+    test_push_bytes(mut s, [0u8, 0, 0, 1, 0x41, 0x9A, 0x22])       // P slice 0 (first_mb=0)
+    test_push_bytes(mut s, [0u8, 0, 1, 0x41, 0x02, 0x33])          // P slice 1 (continuation)
+
+    let au2_off = s.len()
+    test_push_bytes(mut s, [0u8, 0, 0, 1, 0x67, 0x64, 0x00, 0x0D]) // New SPS (new resolution!)
+    test_push_bytes(mut s, [0u8, 0, 0, 1, 0x68, 0xEB, 0xE3])       // New PPS
+    test_push_bytes(mut s, [0u8, 0, 1, 0x65, 0x88, 0x99])          // New IDR
+
+    let au3_off = s.len()
+    test_push_bytes(mut s, [0u8, 0, 0, 1, 0x41, 0x9B, 0x44])       // P frame
+
+    assert bloodstream_demux_probe(s) == DEMUX_FMT_ANNEXB
+    assert bloodstream_annexb_count_aus(s, 0u32) == 4i64
+
+    let offs = [0u64; 4]
+    let szs = [0u32; 4]
+    let fls = [0u32; 4]
+    assert bloodstream_annexb_parse_aus(s, 0u32, mut offs, mut szs, mut fls) == 4i64
+    assert offs[0] == au0_off && szs[0] == (au1_off - au0_off).to_u32()
+    assert offs[1] == au1_off && szs[1] == (au2_off - au1_off).to_u32()
+    assert offs[2] == au2_off && szs[2] == (au3_off - au2_off).to_u32()
+    assert offs[3] == au3_off && szs[3] == (s.len() - au3_off).to_u32()
+    assert fls[0] == (SAMPLE_FLAG_KEYFRAME | SAMPLE_FLAG_ANNEXB)
+    assert fls[1] == SAMPLE_FLAG_ANNEXB
+    assert fls[2] == (SAMPLE_FLAG_KEYFRAME | SAMPLE_FLAG_ANNEXB)
+    assert fls[3] == SAMPLE_FLAG_ANNEXB
+
+    // HEVC Annex-B check: VPS(32) + SPS(33) + PPS(34) + IDR_W_RADL(19) + continuation + TRAIL_R(1).
+    let hevc = Vec.with_capacity_u8(64u64)
+    test_push_bytes(mut hevc, [0u8, 0, 0, 1, 0x40, 0x01, 0x0C])          // VPS (type 32)
+    test_push_bytes(mut hevc, [0u8, 0, 0, 1, 0x42, 0x01, 0x01])          // SPS (type 33)
+    test_push_bytes(mut hevc, [0u8, 0, 0, 1, 0x44, 0x01, 0xC1])          // PPS (type 34)
+    test_push_bytes(mut hevc, [0u8, 0, 1, 0x26, 0x01, 0xAF, 0x00])       // IDR_W_RADL (type 19, first_slice=1)
+    test_push_bytes(mut hevc, [0u8, 0, 1, 0x26, 0x01, 0x10, 0x00])       // IDR slice 2 (first_slice=0)
+    let h_au1 = hevc.len()
+    test_push_bytes(mut hevc, [0u8, 0, 0, 1, 0x02, 0x01, 0xD0, 0x00])    // TRAIL_R (type 1, first_slice=1)
+    assert bloodstream_annexb_count_aus(hevc, 1u32) == 2i64
+    let h_offs = [0u64; 2]
+    let h_szs = [0u32; 2]
+    let h_fls = [0u32; 2]
+    assert bloodstream_annexb_parse_aus(hevc, 1u32, mut h_offs, mut h_szs, mut h_fls) == 2i64
+    assert h_offs[0] == 0u64 && h_szs[0] == h_au1.to_u32() && h_fls[0] == (SAMPLE_FLAG_KEYFRAME | SAMPLE_FLAG_ANNEXB)
+    assert h_offs[1] == h_au1 && h_fls[1] == SAMPLE_FLAG_ANNEXB
+}
+
+priv fn test_build_bmp24(w: u64, h: u64, top_down: bool, fill_b: u8, fill_g: u8, fill_r: u8) -> Vec<u8> {
+    let stride = ((w * 3u64 + 3u64) / 4u64) * 4u64
+    let img_sz = stride * h
+    let file_sz = 54u64 + img_sz
+    let buf = Vec.with_capacity_u8(file_sz)
+    buf.push(66u8) // 'B'
+    buf.push(77u8) // 'M'
+    test_push_le32(mut buf, file_sz.to_u32())
+    test_push_le32(mut buf, 0u32)
+    test_push_le32(mut buf, 54u32) // pixel offset
+    test_push_le32(mut buf, 40u32) // BITMAPINFOHEADER
+    test_push_le32(mut buf, w.to_u32())
+    let h_field = if top_down { (0x1_0000_0000u64 - h).to_u32() } else { h.to_u32() }
+    test_push_le32(mut buf, h_field)
+    test_push_le16(mut buf, 1u16)
+    test_push_le16(mut buf, 24u16)
+    test_push_le32(mut buf, 0u32) // BI_RGB
+    test_push_le32(mut buf, img_sz.to_u32())
+    test_push_le32(mut buf, 2835u32)
+    test_push_le32(mut buf, 2835u32)
+    test_push_le32(mut buf, 0u32)
+    test_push_le32(mut buf, 0u32)
+    for _ in 0u64..h {
+        for _ in 0u64..w {
+            buf.push(fill_b)
+            buf.push(fill_g)
+            buf.push(fill_r)
+        }
+        for _ in (w * 3u64)..stride {
+            buf.push(0u8)
+        }
+    }
+    buf
+}
+
+test "raw image demux decodes 64x48 white bottom-up BMP, padded BMP, top-down BMP, P5 PGM, and P6 PPM" {
+    // 64x48 white 24-bit bottom-up BMP (matching tests/pipeline.py rgb.bmp).
+    let bmp64 = test_build_bmp24(64u64, 48u64, false, 255u8, 255u8, 255u8)
+    assert bloodstream_demux_probe(bmp64) == DEMUX_FMT_BMP
+    let meta = [0u64; 3]
+    assert bloodstream_raw_image_parse_meta(bmp64, mut meta) == 0i32
+    assert meta[0] == DEMUX_CODEC_RAW_BGR24.to_u64() && meta[1] == 64u64 && meta[2] == 48u64
+    let dst64 = Vec.with_capacity_u8(64u64 * 48u64 * 3u64)
+    for _ in 0u64..(64u64 * 48u64 * 3u64) { dst64.push(0u8) }
+    assert bloodstream_raw_image_decode(bmp64, mut dst64) == 0i32
+    for i in 0u64..dst64.len() { assert dst64[i] == 255u8 }
+
+    // 3x2 bottom-up BMP with 3 bytes row padding (stride = 12, row_bytes = 9) + distinct top/bottom rows.
+    let bmp3 = test_build_bmp24(3u64, 2u64, false, 0u8, 0u8, 0u8)
+    // Stored row 0 = visual bottom row (y=1): set to (10, 20, 30).
+    for x in 0u64..3u64 {
+        bmp3[54u64 + x * 3u64] = 10u8
+        bmp3[54u64 + x * 3u64 + 1u64] = 20u8
+        bmp3[54u64 + x * 3u64 + 2u64] = 30u8
+    }
+    // Stored row 1 = visual top row (y=0): set to (40, 50, 60).
+    for x in 0u64..3u64 {
+        bmp3[54u64 + 12u64 + x * 3u64] = 40u8
+        bmp3[54u64 + 12u64 + x * 3u64 + 1u64] = 50u8
+        bmp3[54u64 + 12u64 + x * 3u64 + 2u64] = 60u8
+    }
+    let dst3 = [0u8; 18]
+    assert bloodstream_raw_image_decode(bmp3, mut dst3) == 0i32
+    assert dst3[0] == 40u8 && dst3[1] == 50u8 && dst3[2] == 60u8
+    assert dst3[9] == 10u8 && dst3[10] == 20u8 && dst3[11] == 30u8
+
+    // Top-down BMP (negative height).
+    let bmp_td = test_build_bmp24(2u64, 2u64, true, 1u8, 2u8, 3u8)
+    assert bloodstream_raw_image_parse_meta(bmp_td, mut meta) == 0i32
+    assert meta[1] == 2u64 && meta[2] == 2u64
+    let dst_td = [0u8; 12]
+    assert bloodstream_raw_image_decode(bmp_td, mut dst_td) == 0i32
+    assert dst_td[0] == 1u8 && dst_td[1] == 2u8 && dst_td[2] == 3u8
+
+    // 32-bit bottom-up BGRA BMP -> tightly packed top-down BGR24 (2x2).
+    let bmp32 = Vec.with_capacity_u8(54u64 + 16u64)
+    bmp32.push(66u8)
+    bmp32.push(77u8)
+    test_push_le32(mut bmp32, 70u32)
+    test_push_le32(mut bmp32, 0u32)
+    test_push_le32(mut bmp32, 54u32)
+    test_push_le32(mut bmp32, 40u32)
+    test_push_le32(mut bmp32, 2u32)
+    test_push_le32(mut bmp32, 2u32)
+    test_push_le16(mut bmp32, 1u16)
+    test_push_le16(mut bmp32, 32u16)
+    test_push_le32(mut bmp32, 0u32)
+    test_push_le32(mut bmp32, 16u32)
+    test_push_le32(mut bmp32, 0u32)
+    test_push_le32(mut bmp32, 0u32)
+    test_push_le32(mut bmp32, 0u32)
+    test_push_le32(mut bmp32, 0u32)
+    // Stored row 0 = visual bottom row (y=1): [1,2,3,255], [4,5,6,255]
+    test_push_bytes(mut bmp32, [1u8, 2, 3, 255, 4, 5, 6, 255])
+    // Stored row 1 = visual top row (y=0): [7,8,9,255], [10,11,12,255]
+    test_push_bytes(mut bmp32, [7u8, 8, 9, 255, 10, 11, 12, 255])
+    assert bloodstream_raw_image_parse_meta(bmp32, mut meta) == 0i32
+    assert meta[0] == DEMUX_CODEC_RAW_BGR24.to_u64() && meta[1] == 2u64 && meta[2] == 2u64
+    let dst32 = [0u8; 12]
+    assert bloodstream_raw_image_decode(bmp32, mut dst32) == 0i32
+    assert dst32 == [7u8, 8, 9, 10, 11, 12, 1, 2, 3, 4, 5, 6]
+
+    // Binary P5 PGM with comment and a 0x0A first pixel byte immediately after single '\n'.
+    // "P5\n# test\n2 2\n255\n" + [10, 20, 30, 40]
+    let pgm = [
+        80u8, 53, 10, 35, 32, 116, 101, 115, 116, 10,
+        50, 32, 50, 10, 50, 53, 53, 10,
+        10, 20, 30, 40,
+    ]
+    assert bloodstream_demux_probe(pgm) == DEMUX_FMT_PGM
+    assert bloodstream_raw_image_parse_meta(pgm, mut meta) == 0i32
+    assert meta[0] == DEMUX_CODEC_RAW_GRAY8.to_u64() && meta[1] == 2u64 && meta[2] == 2u64
+    let dst_pgm = [0u8; 4]
+    assert bloodstream_raw_image_decode(pgm, mut dst_pgm) == 0i32
+    assert dst_pgm == [10u8, 20, 30, 40]
+
+    // Binary P6 PPM: "P6\n2 1\n255\n" + [1,2,3, 4,5,6]
+    let ppm = [80u8, 54, 10, 50, 32, 49, 10, 50, 53, 53, 10, 1, 2, 3, 4, 5, 6]
+    assert bloodstream_demux_probe(ppm) == DEMUX_FMT_PPM
+    assert bloodstream_raw_image_parse_meta(ppm, mut meta) == 0i32
+    assert meta[0] == DEMUX_CODEC_RAW_RGB24.to_u64() && meta[1] == 2u64 && meta[2] == 1u64
+    let dst_ppm = [0u8; 6]
+    assert bloodstream_raw_image_decode(ppm, mut dst_ppm) == 0i32
+    assert dst_ppm == [1u8, 2, 3, 4, 5, 6]
+}
+
+test "malformed and truncated inputs return clean negative errors without panicking" {
+    let empty_buf = [0u8; 1]
+    let empty = empty_buf[0..0]
+    let tiny = [0x12u8, 0x34, 0x56]
+    let meta8 = [0u64; 8]
+    let meta2 = [0u64; 2]
+    let extra = [0u8; 16]
+    let offs = [0u64; 4]
+    let szs = [0u32; 4]
+    let fls = [0u32; 4]
+    let pts = [0i64; 4]
+    let dts = [0i64; 4]
+    let dst = [0u8; 16]
+
+    assert bloodstream_demux_probe(empty) == DEMUX_FMT_UNKNOWN
+    assert bloodstream_demux_probe(tiny) == DEMUX_FMT_UNKNOWN
+
+    // Truncated / empty MP4.
+    assert bloodstream_mp4_parse_meta(empty, mut meta8, mut extra) < 0i32
+    assert bloodstream_mp4_parse_meta(tiny, mut meta8, mut extra) < 0i32
+    assert bloodstream_mp4_parse_samples(empty, mut offs, mut szs, mut fls, mut pts, mut dts) < 0i64
+
+    // Truncate a valid synthetic MP4 at every prefix length: must never panic and must error.
+    let valid_mp4 = test_build_synthetic_mp4(false, false, true)
+    assert bloodstream_mp4_parse_meta(valid_mp4[0..25], mut meta8, mut extra) < 0i32
+    assert bloodstream_mp4_parse_meta(valid_mp4[0..(valid_mp4.len() - 10)], mut meta8, mut extra) < 0i32
+    // Output buffer too small.
+    assert bloodstream_mp4_parse_meta(valid_mp4, mut meta2, mut extra) == DEMUX_ERR_BUFFER_TOO_SMALL
+    assert bloodstream_mp4_parse_samples(valid_mp4, mut offs, mut szs, mut fls, mut pts, mut dts) == DEMUX_ERR_BUFFER_TOO_SMALL.to_i64()
+
+    // Invalid 64-bit box header with size64 < 16.
+    let bad64 = [0u8, 0, 0, 1, 0x66, 0x74, 0x79, 0x70, 0, 0, 0, 0, 0, 0, 0, 8]
+    assert bloodstream_demux_probe(bad64) == DEMUX_FMT_UNKNOWN
+    assert bloodstream_mp4_parse_meta(bad64, mut meta8, mut extra) < 0i32
+
+    // Invalid / truncated Annex-B.
+    assert bloodstream_annexb_count_aus(empty, 0u32) < 0i64
+    assert bloodstream_annexb_count_aus(tiny, 0u32) < 0i64
+    assert bloodstream_annexb_count_aus([1u8, 2, 3, 4, 5, 6], 0u32) < 0i64
+    assert bloodstream_annexb_parse_aus([0u8, 0, 1, 0x65, 0x88], 0u32, mut offs[0..0], mut szs[0..0], mut fls[0..0]) == DEMUX_ERR_BUFFER_TOO_SMALL.to_i64()
+
+    // Truncated / malformed BMP and PNM.
+    let trunc_bmp = [66u8, 77, 100, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0]
+    assert bloodstream_raw_image_parse_meta(trunc_bmp, mut meta8) < 0i32
+    assert bloodstream_raw_image_decode(trunc_bmp, mut dst) < 0i32
+    assert bloodstream_raw_image_parse_meta(empty, mut meta8) < 0i32
+    assert bloodstream_raw_image_parse_meta(trunc_bmp, mut meta2) == DEMUX_ERR_BUFFER_TOO_SMALL
+
+    // Truncated P5 PGM payload and unsupported 16-bit maxval=65535.
+    let trunc_pgm = [80u8, 53, 10, 52, 32, 52, 10, 50, 53, 53, 10, 1, 2]
+    assert bloodstream_raw_image_parse_meta(trunc_pgm, mut meta8) < 0i32
+    let pnm16 = [80u8, 53, 10, 49, 32, 49, 10, 54, 53, 53, 51, 53, 10, 0, 0]
+    assert bloodstream_raw_image_parse_meta(pnm16, mut meta8) == DEMUX_ERR_UNSUPPORTED
+}

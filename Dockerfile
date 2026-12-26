@@ -11,10 +11,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     lld-18 \
     make \
     pkg-config \
-    libavformat-dev \
     libavcodec-dev \
     libavutil-dev \
-    libswscale-dev \
     && ln -sf /usr/bin/clang-18 /usr/local/bin/clang \
     && rm -rf /var/lib/apt/lists/*
 

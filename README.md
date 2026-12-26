@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  Zero GC &bull; Zero <code>libonnxruntime</code> for AOT &bull; Zero C inference wrappers &bull; AVX2 <code>vpmaddwd</code> / FMA &bull; Native H.264 MP4 &amp; RTSP
+  Zero GC &bull; Zero <code>libonnxruntime</code> for AOT &bull; Zero <code>libavformat</code> / <code>libswscale</code> &bull; Pure-Blood MP4, RTSP/RTP &amp; AVX2 SIMD
 </p>
 
 ---
@@ -19,9 +19,10 @@ Bloodstream is a general-purpose, real-time video processing and AI inference pi
 - **100% Pure-Blood AOT Inference Engines** — Offline-compile stock ONNX models (YOLOv8, MobileNetV2, SqueezeNet, QDQ/INT8 quantized networks, Vision Transformer / attention blocks) into standalone `.bsy` / `.bsm` binaries and execute them in Pure Blood AVX2 FMA + 256-bit `vpmaddwd` with **no ONNX Runtime, no PyTorch, and no C inference code**.
 - **Full-Color Multi-Camera DeepStream Orchestration** — Concurrent RTSP/file decoding, lockstep `StreamMux` micro-batching with per-camera fault-isolated reconnect, true `B`-frame batched inference, optional `PGIE → SGIE` ROI classification cascades, per-stream ByteTrack + Kalman tracking (`--infer-interval N`), AVX2 `StreamTiler` grid composition, and native-resolution zero-alloc SIMD OSD.
 - **Pure-Blood Spatial Analytics (`nvdsanalytics`-style)** — Zero-allocation polygon/rectangle occupancy & dwell zones (`--zone`) and oriented debounced IN/OUT virtual tripwires (`--line`) with live OSD overlays and PTS-sorted JSONL telemetry.
-- **Direct Production Sinks** — Record playable H.264 `yuv420p` `.mp4` (`+faststart`) directly without spawning FFmpeg CLI, republish live H.264 over RTSP/TCP, inspect live 24-bit truecolor terminal previews, or benchmark cleanly with `--fakesink`.
+- **Direct Production Sinks** — Record playable H.264 `yuv420p` `.mp4` (`+faststart`) via Pure-Blood ISOBMFF muxing (`mp4_mux.blood`), republish live H.264 over RTSP/TCP via Pure-Blood RTSP/SDP/RFC 6184 (`rtsp_proto.blood`), inspect live 24-bit truecolor terminal previews, or benchmark cleanly with `--fakesink`.
+- **Pure-Blood Media Stack (Zero `libavformat`, Zero `libswscale`)** — ISOBMFF MP4/MOV demuxer (`ctts` v0/v1 B-frames, interleaved audio, `co64`), Annex-B H.264/HEVC & BMP/PGM/PPM parsing (`mp4_demux.blood`), `+faststart` MP4 muxer (`mp4_mux.blood`), RTSP/1.0 + SDP + RFC 6184 H.264 RTP packetizer/depacketizer (`rtsp_proto.blood`), and zero-alloc AVX2 `vpmaddwd` YUV↔RGB color conversion (`color_simd.blood`).
 
-> **Architecture boundary:** Thin C FFI is strictly limited to FFmpeg (`libavformat`/`libavcodec`/`libswscale`) demux/decode/H.264 muxing and optional `dlopen` hooks (`--cuda`, `--onnx`). All pixel transforms, neural network kernels, tracking, OSD, tiling, muxing, and spatial analytics are 100% Pure Blood.
+> **Architecture boundary:** Direct ELF dependencies are strictly **3 shared libraries** (`libavcodec`, `libavutil`, `libc`). Thin C FFI is limited to `libavcodec` raw codec frames, POSIX sockets/`mmap`, and optional `dlopen` hooks (`--cuda`, `--onnx`). All MP4/RTSP/RTP/SDP container & protocol handling, YUV↔RGB SIMD color conversion, neural network kernels, tracking, OSD, tiling, muxing, and spatial analytics are 100% Pure Blood.
 
 ---
 
@@ -76,7 +77,7 @@ All benchmarks below were measured on a **2014 4-core Haswell Intel i7-4790K** (
 ### Requirements
 - **Linux x86-64** CPU with **AVX2 + FMA + F16C** (`x86-64-v3`, Intel Haswell 2013+ / AMD Excavator+)
 - [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) & Clang 18
-- FFmpeg libraries & CLI: `sudo apt install make ffmpeg libavformat-dev libavcodec-dev libavutil-dev libswscale-dev`
+- Codec libraries (`libavcodec`/`libavutil` only — no `libavformat` or `libswscale` needed): `sudo apt install make libavcodec-dev libavutil-dev` (optional `ffmpeg` CLI for `scripts/demo.sh` & integration tests)
 - Python 3 + NumPy (`pip install -r tools/requirements.txt`) for offline ONNX → `.bsm`/`.bsy` model compilation
 
 ### Build from Source
@@ -156,7 +157,7 @@ Run `./bloodstream --help` for the full flag list.
 ## Testing & Benchmarks
 
 ```sh
-make test        # blood build --release + blood lint (0 findings) + 90 release unit tests + file pipeline suite
+make test        # blood build --release + blood lint (0 findings) + 110 release unit tests + file pipeline suite
 make onnx        # ONNX Runtime parity, AOT engines, PGIE->SGIE cascade, multi-cam tiler & QDQ checks
 make rtsp        # Live RTSP/TCP ingest against MediaMTX
 make rtspsink    # Live RTSP-in -> SIMD -> H.264 RTSP-out relay

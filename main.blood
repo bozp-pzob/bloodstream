@@ -2952,8 +2952,92 @@ priv fn run_color_pipeline(move opts: Options)
     }
 }
 
+shareable extern service MediaSymbols {
+    @c_symbol("bloodstream_simd_yuv420p_to_rgb24")
+    fn simd_yuv420p_to_rgb24() -> std.ffi.CFn<fn([u8], u64, [u8], u64, [u8], u64, u64, u64, u32, mut [u8]) -> ()>
+    @c_symbol("bloodstream_simd_nv12_to_rgb24")
+    fn simd_nv12_to_rgb24() -> std.ffi.CFn<fn([u8], u64, [u8], u64, u64, u64, u32, mut [u8]) -> ()>
+    @c_symbol("bloodstream_simd_yuv422p_to_rgb24")
+    fn simd_yuv422p_to_rgb24() -> std.ffi.CFn<fn([u8], u64, [u8], u64, [u8], u64, u64, u64, u32, mut [u8]) -> ()>
+    @c_symbol("bloodstream_simd_yuv444p_to_rgb24")
+    fn simd_yuv444p_to_rgb24() -> std.ffi.CFn<fn([u8], u64, [u8], u64, [u8], u64, u64, u64, u32, mut [u8]) -> ()>
+    @c_symbol("bloodstream_simd_rgb24_to_yuv420p")
+    fn simd_rgb24_to_yuv420p() -> std.ffi.CFn<fn([u8], u64, u64, u64, u64, mut [u8], u64, mut [u8], u64, mut [u8], u64) -> ()>
+    @c_symbol("bloodstream_simd_packed_to_gray8")
+    fn simd_packed_to_gray8() -> std.ffi.CFn<fn([u8], u64, u64, u64, u32, mut [u8], u64) -> ()>
+    @c_symbol("bloodstream_simd_packed_to_rgb24")
+    fn simd_packed_to_rgb24() -> std.ffi.CFn<fn([u8], u64, u64, u64, u32, mut [u8]) -> ()>
+    @c_symbol("bloodstream_demux_probe")
+    fn demux_probe() -> std.ffi.CFn<fn([u8]) -> u32>
+    @c_symbol("bloodstream_mp4_parse_meta")
+    fn mp4_parse_meta() -> std.ffi.CFn<fn([u8], mut [u64], mut [u8]) -> i32>
+    @c_symbol("bloodstream_mp4_parse_samples")
+    fn mp4_parse_samples() -> std.ffi.CFn<fn([u8], mut [u64], mut [u32], mut [u32], mut [i64], mut [i64]) -> i64>
+    @c_symbol("bloodstream_annexb_count_aus")
+    fn annexb_count_aus() -> std.ffi.CFn<fn([u8], u32) -> i64>
+    @c_symbol("bloodstream_annexb_parse_aus")
+    fn annexb_parse_aus() -> std.ffi.CFn<fn([u8], u32, mut [u64], mut [u32], mut [u32]) -> i64>
+    @c_symbol("bloodstream_raw_image_parse_meta")
+    fn raw_image_parse_meta() -> std.ffi.CFn<fn([u8], mut [u64]) -> i32>
+    @c_symbol("bloodstream_raw_image_decode")
+    fn raw_image_decode() -> std.ffi.CFn<fn([u8], mut [u8]) -> i32>
+    @c_symbol("bloodstream_h264_build_avcc")
+    fn h264_build_avcc() -> std.ffi.CFn<fn([u8], mut [u8]) -> i64>
+    @c_symbol("bloodstream_h264_packet_to_avcc")
+    fn h264_packet_to_avcc() -> std.ffi.CFn<fn([u8], mut [u8]) -> i64>
+    @c_symbol("bloodstream_mp4_header_size")
+    fn mp4_header_size() -> std.ffi.CFn<fn(u64, u64, u64, u32) -> u64>
+    @c_symbol("bloodstream_mp4_build_faststart_prefix")
+    fn mp4_build_faststart_prefix() -> std.ffi.CFn<fn(u32, u32, u32, [u8], [u32], [u32], [u32], u64, mut [u8]) -> i64>
+    @c_symbol("bloodstream_rtsp_parse_url")
+    fn rtsp_parse_url() -> std.ffi.CFn<fn([u8], mut [u8], mut [u8], mut [u8], mut [u64]) -> i32>
+    @c_symbol("bloodstream_rtsp_build_request")
+    fn rtsp_build_request() -> std.ffi.CFn<fn(u32, [u8], u32, [u8], [u8], [u8], [u8], mut [u8]) -> i64>
+    @c_symbol("bloodstream_rtsp_parse_response")
+    fn rtsp_parse_response() -> std.ffi.CFn<fn([u8], mut [u8], mut [u8], mut [u64]) -> i32>
+    @c_symbol("bloodstream_sdp_parse_video")
+    fn sdp_parse_video() -> std.ffi.CFn<fn([u8], mut [u8], mut [u8], mut [u64]) -> i32>
+    @c_symbol("bloodstream_sdp_build_h264")
+    fn sdp_build_h264() -> std.ffi.CFn<fn([u8], u32, u32, mut [u8]) -> i64>
+    @c_symbol("bloodstream_rtp_h264_depacketize")
+    fn rtp_h264_depacketize() -> std.ffi.CFn<fn([u8], u32, mut [u8], mut [u64]) -> i32>
+    @c_symbol("bloodstream_rtp_h264_packetize_interleaved")
+    fn rtp_h264_packetize_interleaved() -> std.ffi.CFn<fn([u8], u32, u32, u32, u32, u32, mut [u32], mut [u8]) -> i64>
+}
+
+// Keep all Pure-Blood `@c_fn` media entry points (color SIMD, MP4 demux/mux,
+// RTSP/SDP/RTP) reachable from `bloodstream.main` for C-ABI linking.
+pub fn anchor_pure_blood_media() needs { MediaSymbols } {
+    let _ = MediaSymbols.simd_yuv420p_to_rgb24()
+    let _ = MediaSymbols.simd_nv12_to_rgb24()
+    let _ = MediaSymbols.simd_yuv422p_to_rgb24()
+    let _ = MediaSymbols.simd_yuv444p_to_rgb24()
+    let _ = MediaSymbols.simd_rgb24_to_yuv420p()
+    let _ = MediaSymbols.simd_packed_to_gray8()
+    let _ = MediaSymbols.simd_packed_to_rgb24()
+    let _ = MediaSymbols.demux_probe()
+    let _ = MediaSymbols.mp4_parse_meta()
+    let _ = MediaSymbols.mp4_parse_samples()
+    let _ = MediaSymbols.annexb_count_aus()
+    let _ = MediaSymbols.annexb_parse_aus()
+    let _ = MediaSymbols.raw_image_parse_meta()
+    let _ = MediaSymbols.raw_image_decode()
+    let _ = MediaSymbols.h264_build_avcc()
+    let _ = MediaSymbols.h264_packet_to_avcc()
+    let _ = MediaSymbols.mp4_header_size()
+    let _ = MediaSymbols.mp4_build_faststart_prefix()
+    let _ = MediaSymbols.rtsp_parse_url()
+    let _ = MediaSymbols.rtsp_build_request()
+    let _ = MediaSymbols.rtsp_parse_response()
+    let _ = MediaSymbols.sdp_parse_video()
+    let _ = MediaSymbols.sdp_build_h264()
+    let _ = MediaSymbols.rtp_h264_depacketize()
+    let _ = MediaSymbols.rtp_h264_packetize_interleaved()
+}
+
 pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host, Decoder, RtspOut, Mp4Out, OnnxInfer, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, Decoder, RtspOut, Mp4Out, OnnxInfer, MediaSymbols, std.os.Libc, std.tasks.PoolTasks } {
+        anchor_pure_blood_media()
         try { run(std.os.args())? } catch {
             StreamError { .. } => std.os.exit(1),
             _ => ?

@@ -1,0 +1,1877 @@
+namespace bloodstream
+
+// Pure-Blood RTSP 1.0 (RFC 2326), SDP (RFC 4566), and H.264/RTP (RFC 3550 + RFC 6184)
+// protocol engine for Bloodstream's zero-libavformat RTSP client (PLAY) and
+// RTSP publisher (ANNOUNCE/RECORD) over TCP interleaved transport.
+
+const RTSP_METHOD_OPTIONS: u32 = 1
+const RTSP_METHOD_DESCRIBE: u32 = 2
+const RTSP_METHOD_SETUP: u32 = 3
+const RTSP_METHOD_PLAY: u32 = 4
+const RTSP_METHOD_ANNOUNCE: u32 = 5
+const RTSP_METHOD_RECORD: u32 = 6
+const RTSP_METHOD_TEARDOWN: u32 = 7
+
+const SDP_CODEC_H264: u64 = 1
+const SDP_CODEC_H265: u64 = 2
+
+const RTP_HEADER_LEN: u64 = 12
+const RTP_INTERLEAVED_HDR_LEN: u64 = 4
+const RTP_MIN_MTU: u32 = 20
+
+// --- Low-level byte slice and ASCII helpers ---
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn is_ctrl_or_space(b: u8) -> bool {
+    b == 0u8 || b == 10u8 || b == 13u8 || b == 32u8
+}
+
+priv fn has_crlf_or_nul(s: [u8]) -> bool {
+    for i in 0u64..s.len() {
+        let b = s[i]
+        if b == 0u8 || b == 10u8 || b == 13u8 { return true }
+    }
+    false
+}
+
+priv fn slice_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) { return false }
+    }
+    true
+}
+
+priv fn slice_starts_with_ci(buf: [u8], start: u64, pat: [u8]) -> bool {
+    if pat.len() > buf.len() || start > buf.len() - pat.len() { return false }
+    for i in 0u64..pat.len() {
+        if ascii_lower(buf[start + i]) != ascii_lower(pat[i]) { return false }
+    }
+    true
+}
+
+priv fn find_byte(buf: [u8], start: u64, end: u64, target: u8) -> i64 {
+    let i = start
+    while i < end {
+        if buf[i] == target { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+priv fn find_last_byte(buf: [u8], start: u64, end: u64, target: u8) -> i64 {
+    let found = -1i64
+    let i = start
+    while i < end {
+        if buf[i] == target { found = i.to_i64() }
+        i += 1
+    }
+    found
+}
+
+priv fn find_subslice_ci(buf: [u8], start: u64, end: u64, pat: [u8]) -> i64 {
+    if pat.len() == 0 { return start.to_i64() }
+    if end < start || end - start < pat.len() { return -1 }
+    let limit = end - pat.len() + 1
+    let i = start
+    while i < limit {
+        let ok = for j in 0u64..pat.len() {
+            if ascii_lower(buf[i + j]) != ascii_lower(pat[j]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+priv fn trim_ws_start(buf: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && is_ws(buf[i]) {
+        i += 1
+    }
+    i
+}
+
+priv fn trim_ws_end(buf: [u8], start: u64, end: u64) -> u64 {
+    let i = end
+    while i > start {
+        let b = buf[i - 1]
+        if is_ws(b) || b == 13u8 || b == 10u8 {
+            i -= 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn parse_u64_range(buf: [u8], start: u64, end: u64) -> i64 {
+    if start >= end { return -1 }
+    let val = 0u64
+    let i = start
+    while i < end {
+        let b = buf[i]
+        if !is_ascii_digit(b) { return -1 }
+        let digit = (b - 48u8).to_u64()
+        if val > 922337203685477580u64 { return -1 }
+        val = val * 10 + digit
+        i += 1
+    }
+    val.to_i64()
+}
+
+priv fn parse_u64_prefix(buf: [u8], start: u64, end: u64) -> (i64, u64) {
+    let i = start
+    let val = 0u64
+    let count = 0u64
+    while i < end && is_ascii_digit(buf[i]) {
+        let digit = (buf[i] - 48u8).to_u64()
+        if val > 922337203685477580u64 { return (-1, i) }
+        val = val * 10 + digit
+        count += 1
+        i += 1
+    }
+    if count == 0 { return (-1, start) }
+    (val.to_i64(), i)
+}
+
+// --- Buffer write helpers ---
+
+priv fn buf_write_byte(mut dst: [u8], pos: u64, b: u8) -> i64 {
+    if pos >= dst.len() { return -1 }
+    dst[pos] = b
+    (pos + 1).to_i64()
+}
+
+priv fn buf_write_slice(mut dst: [u8], pos: u64, src: [u8]) -> i64 {
+    if src.len() > dst.len() || pos > dst.len() - src.len() { return -1 }
+    for i in 0u64..src.len() {
+        dst[pos + i] = src[i]
+    }
+    (pos + src.len()).to_i64()
+}
+
+priv fn buf_write_u64_dec(mut dst: [u8], pos: u64, val: u64) -> i64 {
+    let tmp = [0u8; 24]
+    let n = 0u64
+    let v = val
+    if v == 0 {
+        tmp[0] = 48u8
+        n = 1
+    } else {
+        while v > 0 {
+            tmp[n] = (48u64 + (v % 10)).to_u8()
+            v /= 10
+            n += 1
+        }
+    }
+    if n > dst.len() || pos > dst.len() - n { return -1 }
+    for i in 0u64..n {
+        dst[pos + i] = tmp[n - 1 - i]
+    }
+    (pos + n).to_i64()
+}
+
+priv fn hex_nibble_upper(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 55u8 + v }
+}
+
+priv fn buf_write_hex_byte(mut dst: [u8], pos: u64, b: u8) -> i64 {
+    if dst.len() < 2 || pos > dst.len() - 2 { return -1 }
+    dst[pos] = hex_nibble_upper((b >> 4) & 0x0Fu8)
+    dst[pos + 1] = hex_nibble_upper(b & 0x0Fu8)
+    (pos + 2).to_i64()
+}
+
+priv fn buf_write_u16_be(mut dst: [u8], pos: u64, v: u16) -> i64 {
+    if dst.len() < 2 || pos > dst.len() - 2 { return -1 }
+    dst[pos] = ((v >> 8) & 0xFFu16).to_u8()
+    dst[pos + 1] = (v & 0xFFu16).to_u8()
+    (pos + 2).to_i64()
+}
+
+priv fn buf_write_u32_be(mut dst: [u8], pos: u64, v: u32) -> i64 {
+    if dst.len() < 4 || pos > dst.len() - 4 { return -1 }
+    dst[pos] = ((v >> 24) & 0xFFu32).to_u8()
+    dst[pos + 1] = ((v >> 16) & 0xFFu32).to_u8()
+    dst[pos + 2] = ((v >> 8) & 0xFFu32).to_u8()
+    dst[pos + 3] = (v & 0xFFu32).to_u8()
+    (pos + 4).to_i64()
+}
+
+// --- RFC 4648 Base64 encode & decode ---
+
+priv fn b64_enc_char(idx: u8) -> u8 {
+    if idx < 26u8 { return 65u8 + idx }
+    if idx < 52u8 { return 97u8 + (idx - 26u8) }
+    if idx < 62u8 { return 48u8 + (idx - 52u8) }
+    if idx == 62u8 { return 43u8 } // '+'
+    47u8 // '/'
+}
+
+priv fn b64_dec_val(c: u8) -> i32 {
+    if c >= 65u8 && c <= 90u8 { return (c - 65u8).to_i32() }
+    if c >= 97u8 && c <= 122u8 { return (c - 97u8 + 26u8).to_i32() }
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8 + 52u8).to_i32() }
+    if c == 43u8 { return 62 } // '+'
+    if c == 47u8 { return 63 } // '/'
+    -1
+}
+
+priv fn base64_encode_into(src: [u8], mut dst: [u8], start_pos: u64) -> i64 {
+    let out_len = ((src.len() + 2) / 3) * 4
+    if out_len > dst.len() || start_pos > dst.len() - out_len { return -1 }
+    let i = 0u64
+    let pos = start_pos
+    while i + 3 <= src.len() {
+        let v = (src[i].to_u32() << 16) | (src[i + 1].to_u32() << 8) | src[i + 2].to_u32()
+        dst[pos] = b64_enc_char(((v >> 18) & 0x3Fu32).to_u8())
+        dst[pos + 1] = b64_enc_char(((v >> 12) & 0x3Fu32).to_u8())
+        dst[pos + 2] = b64_enc_char(((v >> 6) & 0x3Fu32).to_u8())
+        dst[pos + 3] = b64_enc_char((v & 0x3Fu32).to_u8())
+        i += 3
+        pos += 4
+    }
+    let rem = src.len() - i
+    if rem == 1 {
+        let v = src[i].to_u32() << 16
+        dst[pos] = b64_enc_char(((v >> 18) & 0x3Fu32).to_u8())
+        dst[pos + 1] = b64_enc_char(((v >> 12) & 0x3Fu32).to_u8())
+        dst[pos + 2] = 61u8 // '='
+        dst[pos + 3] = 61u8 // '='
+        pos += 4
+    } else if rem == 2 {
+        let v = (src[i].to_u32() << 16) | (src[i + 1].to_u32() << 8)
+        dst[pos] = b64_enc_char(((v >> 18) & 0x3Fu32).to_u8())
+        dst[pos + 1] = b64_enc_char(((v >> 12) & 0x3Fu32).to_u8())
+        dst[pos + 2] = b64_enc_char(((v >> 6) & 0x3Fu32).to_u8())
+        dst[pos + 3] = 61u8 // '='
+        pos += 4
+    }
+    pos.to_i64()
+}
+
+priv fn base64_decode_into(src: [u8], mut dst: [u8], start_pos: u64) -> i64 {
+    let pos = start_pos
+    let accum = 0u32
+    let bits = 0u32
+    let seen_pad = false
+    for i in 0u64..src.len() {
+        let c = src[i]
+        if is_ws(c) || c == 13u8 || c == 10u8 { continue }
+        if c == 61u8 {
+            seen_pad = true
+            continue
+        }
+        if seen_pad { return -1 }
+        let v = b64_dec_val(c)
+        if v < 0 { return -1 }
+        accum = (accum << 6) | v.to_u32()
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            if pos >= dst.len() { return -1 }
+            dst[pos] = ((accum >> bits) & 0xFFu32).to_u8()
+            pos += 1
+        }
+    }
+    pos.to_i64()
+}
+
+// --- 1. RTSP URL Parser ---
+
+@c_fn("bloodstream_rtsp_parse_url")
+pub fn bloodstream_rtsp_parse_url(
+    url: [u8],
+    mut host_out: [u8],
+    mut path_out: [u8],
+    mut auth_b64_out: [u8],
+    mut meta_out: [u64],
+) -> i32 {
+    if meta_out.len() < 4 { return -1 }
+    meta_out[0] = 0
+    meta_out[1] = 0
+    meta_out[2] = 0
+    meta_out[3] = 0
+
+    if url.len() < 8 { return -2 }
+    if !slice_starts_with_ci(url, 0, "rtsp://") { return -2 }
+
+    // Reject control characters and whitespace anywhere in URL.
+    for i in 0u64..url.len() {
+        if is_ctrl_or_space(url[i]) { return -2 }
+    }
+
+    let auth_start = 7u64
+    let auth_end = url.len()
+    let path_start = url.len()
+    let need_leading_slash = false
+    for i in auth_start..url.len() {
+        let b = url[i]
+        if b == 47u8 { // '/'
+            auth_end = i
+            path_start = i
+            break
+        }
+        if b == 63u8 { // '?'
+            auth_end = i
+            path_start = i
+            need_leading_slash = true
+            break
+        }
+    }
+    if auth_end <= auth_start { return -2 }
+
+    // Optional userinfo@ before host[:port] (use last '@' so passwords may contain '@').
+    let at_pos = find_last_byte(url, auth_start, auth_end, 64u8)
+    let hostport_start = auth_start
+    let auth_b64_len = 0u64
+    if at_pos >= 0 {
+        let at_u = at_pos.to_u64()
+        let userinfo = url[auth_start..at_u]
+        if userinfo.len() > 0 {
+            let end_b64 = base64_encode_into(userinfo, mut auth_b64_out, 0)
+            if end_b64 < 0 { return -4 }
+            auth_b64_len = end_b64.to_u64()
+        }
+        hostport_start = at_u + 1
+    }
+    if hostport_start >= auth_end { return -2 }
+
+    // Parse host[:port], supporting bracketed IPv6 literals [::1]:554.
+    let host_start = hostport_start
+    let host_end = auth_end
+    let port = 554u64
+    if url[hostport_start] == 91u8 { // '['
+        let close_br = find_byte(url, hostport_start + 1, auth_end, 93u8) // ']'
+        if close_br < 0 { return -3 }
+        let close_u = close_br.to_u64()
+        host_start = hostport_start + 1
+        host_end = close_u
+        if close_u + 1 < auth_end {
+            if url[close_u + 1] != 58u8 { return -3 } // ':'
+            let p = parse_u64_range(url, close_u + 2, auth_end)
+            if p <= 0 || p > 65535 { return -5 }
+            port = p.to_u64()
+        }
+    } else {
+        let colon = find_byte(url, hostport_start, auth_end, 58u8) // ':'
+        if colon >= 0 {
+            let colon_u = colon.to_u64()
+            host_end = colon_u
+            let p = parse_u64_range(url, colon_u + 1, auth_end)
+            if p <= 0 || p > 65535 { return -5 }
+            port = p.to_u64()
+        }
+    }
+
+    if host_end <= host_start { return -2 }
+    let host_len = host_end - host_start
+    if buf_write_slice(mut host_out, 0, url[host_start..host_end]) < 0 { return -4 }
+
+    let path_pos = 0i64
+    if path_start >= url.len() {
+        path_pos = buf_write_byte(mut path_out, 0, 47u8) // '/'
+    } else if need_leading_slash {
+        path_pos = buf_write_byte(mut path_out, 0, 47u8)
+        if path_pos >= 0 {
+            path_pos = buf_write_slice(mut path_out, path_pos.to_u64(), url[path_start..url.len()])
+        }
+    } else {
+        path_pos = buf_write_slice(mut path_out, 0, url[path_start..url.len()])
+    }
+    if path_pos < 0 { return -4 }
+
+    meta_out[0] = port
+    meta_out[1] = host_len
+    meta_out[2] = path_pos.to_u64()
+    meta_out[3] = auth_b64_len
+    0
+}
+
+// --- 2. RTSP Request Builder ---
+
+priv fn method_name(method_id: u32) -> [u8] {
+    if method_id == RTSP_METHOD_OPTIONS { return "OPTIONS" }
+    if method_id == RTSP_METHOD_DESCRIBE { return "DESCRIBE" }
+    if method_id == RTSP_METHOD_SETUP { return "SETUP" }
+    if method_id == RTSP_METHOD_PLAY { return "PLAY" }
+    if method_id == RTSP_METHOD_ANNOUNCE { return "ANNOUNCE" }
+    if method_id == RTSP_METHOD_RECORD { return "RECORD" }
+    if method_id == RTSP_METHOD_TEARDOWN { return "TEARDOWN" }
+    ""
+}
+
+@c_fn("bloodstream_rtsp_build_request")
+pub fn bloodstream_rtsp_build_request(
+    method_id: u32,
+    req_uri: [u8],
+    cseq: u32,
+    session: [u8],
+    transport: [u8],
+    auth_b64: [u8],
+    body: [u8],
+    mut out_buf: [u8],
+) -> i64 {
+    let mname = method_name(method_id)
+    if mname.len() == 0 { return -1 }
+    if req_uri.len() == 0 { return -2 }
+    if has_crlf_or_nul(req_uri) || has_crlf_or_nul(session) ||
+       has_crlf_or_nul(transport) || has_crlf_or_nul(auth_b64) {
+        return -2
+    }
+    if method_id == RTSP_METHOD_SETUP && transport.len() == 0 { return -3 }
+
+    let pos = 0i64
+    pos = buf_write_slice(mut out_buf, pos.to_u64(), mname)
+    if pos < 0 { return -4 }
+    pos = buf_write_byte(mut out_buf, pos.to_u64(), 32u8)
+    if pos < 0 { return -4 }
+    pos = buf_write_slice(mut out_buf, pos.to_u64(), req_uri)
+    if pos < 0 { return -4 }
+    pos = buf_write_slice(mut out_buf, pos.to_u64(), " RTSP/1.0\r\nCSeq: ")
+    if pos < 0 { return -4 }
+    pos = buf_write_u64_dec(mut out_buf, pos.to_u64(), cseq.to_u64())
+    if pos < 0 { return -4 }
+    pos = buf_write_slice(mut out_buf, pos.to_u64(), "\r\nUser-Agent: Bloodstream/0.1.0\r\n")
+    if pos < 0 { return -4 }
+
+    if method_id == RTSP_METHOD_DESCRIBE {
+        pos = buf_write_slice(mut out_buf, pos.to_u64(), "Accept: application/sdp\r\n")
+        if pos < 0 { return -4 }
+    } else if method_id == RTSP_METHOD_SETUP {
+        pos = buf_write_slice(mut out_buf, pos.to_u64(), "Transport: ")
+        if pos < 0 { return -4 }
+        pos = buf_write_slice(mut out_buf, pos.to_u64(), transport)
+        if pos < 0 { return -4 }
+        pos = buf_write_slice(mut out_buf, pos.to_u64(), "\r\n")
+        if pos < 0 { return -4 }
+    } else if method_id == RTSP_METHOD_PLAY || method_id == RTSP_METHOD_RECORD {
+        pos = buf_write_slice(mut out_buf, pos.to_u64(), "Range: npt=0.000-\r\n")
+        if pos < 0 { return -4 }
+    } else if method_id == RTSP_METHOD_ANNOUNCE {
+        pos = buf_write_slice(mut out_buf, pos.to_u64(), "Content-Type: application/sdp\r\nContent-Length: ")
+        if pos < 0 { return -4 }
+        pos = buf_write_u64_dec(mut out_buf, pos.to_u64(), body.len())
+        if pos < 0 { return -4 }
+        pos = buf_write_slice(mut out_buf, pos.to_u64(), "\r\n")
+        if pos < 0 { return -4 }
+    }
+
+    if method_id != RTSP_METHOD_ANNOUNCE && body.len() > 0 {
+        pos = buf_write_slice(mut out_buf, pos.to_u64(), "Content-Length: ")
+        if pos < 0 { return -4 }
+        pos = buf_write_u64_dec(mut out_buf, pos.to_u64(), body.len())
+        if pos < 0 { return -4 }
+        pos = buf_write_slice(mut out_buf, pos.to_u64(), "\r\n")
+        if pos < 0 { return -4 }
+    }
+
+    if session.len() > 0 {
+        pos = buf_write_slice(mut out_buf, pos.to_u64(), "Session: ")
+        if pos < 0 { return -4 }
+        pos = buf_write_slice(mut out_buf, pos.to_u64(), session)
+        if pos < 0 { return -4 }
+        pos = buf_write_slice(mut out_buf, pos.to_u64(), "\r\n")
+        if pos < 0 { return -4 }
+    }
+
+    if auth_b64.len() > 0 {
+        pos = buf_write_slice(mut out_buf, pos.to_u64(), "Authorization: Basic ")
+        if pos < 0 { return -4 }
+        pos = buf_write_slice(mut out_buf, pos.to_u64(), auth_b64)
+        if pos < 0 { return -4 }
+        pos = buf_write_slice(mut out_buf, pos.to_u64(), "\r\n")
+        if pos < 0 { return -4 }
+    }
+
+    pos = buf_write_slice(mut out_buf, pos.to_u64(), "\r\n")
+    if pos < 0 { return -4 }
+
+    if body.len() > 0 {
+        pos = buf_write_slice(mut out_buf, pos.to_u64(), body)
+        if pos < 0 { return -4 }
+    }
+
+    pos
+}
+
+// --- 3. RTSP Response Parser ---
+
+priv fn find_header_end(buf: [u8]) -> i64 {
+    if buf.len() < 4 { return -1 }
+    let limit = buf.len() - 3
+    let i = 0u64
+    while i < limit {
+        if buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8 {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+priv fn find_crlf(buf: [u8], start: u64, end: u64) -> i64 {
+    if end < start + 2 { return -1 }
+    let limit = end - 1
+    let i = start
+    while i < limit {
+        if buf[i] == 13u8 && buf[i + 1] == 10u8 {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+@c_fn("bloodstream_rtsp_parse_response")
+pub fn bloodstream_rtsp_parse_response(
+    buf: [u8],
+    mut session_out: [u8],
+    mut control_out: [u8],
+    mut meta_out: [u64],
+) -> i32 {
+    if meta_out.len() < 6 { return -1 }
+    for k in 0u64..6 { meta_out[k] = 0 }
+
+    let hdr_end = find_header_end(buf)
+    if hdr_end < 0 {
+        if buf.len() >= 5 && !slice_starts_with_ci(buf, 0, "RTSP/") {
+            return -2
+        }
+        return 0
+    }
+    let hdr_end_u = hdr_end.to_u64()
+    let header_len = hdr_end_u + 4
+
+    // First line: RTSP/1.0 <status> <reason>
+    let first_eol = find_crlf(buf, 0, header_len)
+    if first_eol < 0 { return -2 }
+    let first_eol_u = first_eol.to_u64()
+    if !slice_starts_with_ci(buf, 0, "RTSP/") { return -2 }
+
+    let sp1 = find_byte(buf, 5, first_eol_u, 32u8)
+    if sp1 < 0 { return -2 }
+    let code_start = trim_ws_start(buf, sp1.to_u64() + 1, first_eol_u)
+    let (status_code, code_end) = parse_u64_prefix(buf, code_start, first_eol_u)
+    if status_code < 100 || status_code > 999 { return -2 }
+    if code_end < first_eol_u && !is_ws(buf[code_end]) { return -2 }
+
+    let content_length = 0u64
+    let session_len = 0u64
+    let content_base_len = 0u64
+    let has_content_base = false
+    let interleaved_ch = 0u64
+
+    let line_start = first_eol_u + 2
+    while line_start < hdr_end_u {
+        let eol = find_crlf(buf, line_start, hdr_end_u + 2)
+        let line_end = if eol < 0 { hdr_end_u } else { eol.to_u64() }
+
+        let colon = find_byte(buf, line_start, line_end, 58u8)
+        if colon > line_start.to_i64() {
+            let colon_u = colon.to_u64()
+            let name_start = trim_ws_start(buf, line_start, colon_u)
+            let name_end = trim_ws_end(buf, name_start, colon_u)
+            let val_start = trim_ws_start(buf, colon_u + 1, line_end)
+            let val_end = trim_ws_end(buf, val_start, line_end)
+            let name = buf[name_start..name_end]
+
+            if slice_eq_ci(name, "Content-Length") {
+                let cl = parse_u64_range(buf, val_start, val_end)
+                if cl < 0 { return -3 }
+                content_length = cl.to_u64()
+            } else if slice_eq_ci(name, "Session") {
+                let semi = find_byte(buf, val_start, val_end, 59u8) // ';'
+                let sess_end = if semi >= 0 { trim_ws_end(buf, val_start, semi.to_u64()) } else { val_end }
+                if sess_end > val_start {
+                    let w = buf_write_slice(mut session_out, 0, buf[val_start..sess_end])
+                    if w < 0 { return -4 }
+                    session_len = w.to_u64()
+                }
+            } else if slice_eq_ci(name, "Content-Base") {
+                if val_end > val_start {
+                    let w = buf_write_slice(mut control_out, 0, buf[val_start..val_end])
+                    if w < 0 { return -4 }
+                    content_base_len = w.to_u64()
+                    has_content_base = true
+                }
+            } else if slice_eq_ci(name, "Content-Location") && !has_content_base {
+                if val_end > val_start {
+                    let w = buf_write_slice(mut control_out, 0, buf[val_start..val_end])
+                    if w < 0 { return -4 }
+                    content_base_len = w.to_u64()
+                }
+            } else if slice_eq_ci(name, "Transport") {
+                let idx = find_subslice_ci(buf, val_start, val_end, "interleaved=")
+                if idx >= 0 {
+                    let ch_start = idx.to_u64() + 12
+                    let (ch, _) = parse_u64_prefix(buf, ch_start, val_end)
+                    if ch >= 0 && ch <= 255 {
+                        interleaved_ch = ch.to_u64()
+                    }
+                }
+            }
+        }
+
+        if eol < 0 { break }
+        line_start = line_end + 2
+    }
+
+    meta_out[0] = status_code.to_u64()
+    meta_out[1] = header_len
+    meta_out[2] = content_length
+    meta_out[3] = session_len
+    meta_out[4] = content_base_len
+    meta_out[5] = interleaved_ch
+    1
+}
+
+// --- 4. SDP Video Parser (RFC 4566 + RFC 6184 / 7798) ---
+
+priv fn next_sdp_line(sdp: [u8], pos: u64) -> (u64, u64) {
+    let lf = find_byte(sdp, pos, sdp.len(), 10u8) // '\n'
+    let raw_end = if lf < 0 { sdp.len() } else { lf.to_u64() }
+    let line_end = raw_end
+    if line_end > pos && sdp[line_end - 1] == 13u8 {
+        line_end -= 1
+    }
+    let next_pos = if lf < 0 { sdp.len() } else { lf.to_u64() + 1 }
+    (line_end, next_pos)
+}
+
+priv fn find_fmtp_param(sdp: [u8], start: u64, end: u64, key: [u8]) -> (i64, u64) {
+    let scan = start
+    while scan < end {
+        let hit = find_subslice_ci(sdp, scan, end, key)
+        if hit < 0 { return (-1, 0) }
+        let hit_u = hit.to_u64()
+        let boundary_ok = hit_u == start || is_ws(sdp[hit_u - 1]) || sdp[hit_u - 1] == 59u8
+        if boundary_ok {
+            let val_start = hit_u + key.len()
+            let val_end = val_start
+            while val_end < end {
+                let b = sdp[val_end]
+                if b == 59u8 || is_ws(b) { break }
+                val_end += 1
+            }
+            return (val_start.to_i64(), val_end)
+        }
+        scan = hit_u + 1
+    }
+    (-1, 0)
+}
+
+priv fn decode_b64_nals_csv(sdp: [u8], start: u64, end: u64, mut extradata_out: [u8], pos_in: u64) -> i64 {
+    let pos = pos_in
+    let cur = start
+    while cur < end {
+        let comma = find_byte(sdp, cur, end, 44u8) // ','
+        let tok_end = if comma < 0 { end } else { comma.to_u64() }
+        let t_start = trim_ws_start(sdp, cur, tok_end)
+        let t_end = trim_ws_end(sdp, t_start, tok_end)
+        if t_end > t_start {
+            // Write 4-byte Annex-B start code 00 00 00 01.
+            if extradata_out.len() < 4 || pos > extradata_out.len() - 4 { return -1 }
+            extradata_out[pos] = 0u8
+            extradata_out[pos + 1] = 0u8
+            extradata_out[pos + 2] = 0u8
+            extradata_out[pos + 3] = 1u8
+            pos += 4
+            let next_p = base64_decode_into(sdp[t_start..t_end], mut extradata_out, pos)
+            if next_p < 0 { return -1 }
+            pos = next_p.to_u64()
+        }
+        if comma < 0 { break }
+        cur = tok_end + 1
+    }
+    pos.to_i64()
+}
+
+@c_fn("bloodstream_sdp_parse_video")
+pub fn bloodstream_sdp_parse_video(
+    sdp: [u8],
+    mut control_out: [u8],
+    mut extradata_out: [u8],
+    mut meta_out: [u64],
+) -> i32 {
+    if meta_out.len() < 5 { return -1 }
+    for k in 0u64..5 { meta_out[k] = 0 }
+
+    let found_codec = 0u64
+    let found_pt = 0u64
+    let found_clock = 90000u64
+
+    let in_session = true
+    let in_video = false
+    let video_done = false
+    let vid_sec_start = 0u64
+    let vid_sec_end = 0u64
+
+    let sess_ctrl_start = 0u64
+    let sess_ctrl_end = 0u64
+    let vid_ctrl_start = 0u64
+    let vid_ctrl_end = 0u64
+
+    // Pass 1: locate video media section, rtpmap codec/pt/clock, and control URI.
+    let pos = 0u64
+    while pos < sdp.len() {
+        let (line_end, next_pos) = next_sdp_line(sdp, pos)
+        if line_end > pos + 2 && sdp[pos] == 109u8 && sdp[pos + 1] == 61u8 { // "m="
+            in_session = false
+            if in_video {
+                vid_sec_end = pos
+                if found_codec != 0 {
+                    video_done = true
+                    in_video = false
+                }
+            }
+            if !video_done && slice_starts_with_ci(sdp, pos, "m=video ") {
+                in_video = true
+                vid_sec_start = pos
+                vid_sec_end = sdp.len()
+                vid_ctrl_start = 0
+                vid_ctrl_end = 0
+            } else {
+                in_video = false
+            }
+        } else if in_session && slice_starts_with_ci(sdp, pos, "a=control:") {
+            let cs = trim_ws_start(sdp, pos + 10, line_end)
+            let ce = trim_ws_end(sdp, cs, line_end)
+            if ce > cs {
+                sess_ctrl_start = cs
+                sess_ctrl_end = ce
+            }
+        } else if in_video {
+            if slice_starts_with_ci(sdp, pos, "a=control:") {
+                let cs = trim_ws_start(sdp, pos + 10, line_end)
+                let ce = trim_ws_end(sdp, cs, line_end)
+                if ce > cs {
+                    vid_ctrl_start = cs
+                    vid_ctrl_end = ce
+                }
+            } else if found_codec == 0 && slice_starts_with_ci(sdp, pos, "a=rtpmap:") {
+                let p_start = trim_ws_start(sdp, pos + 9, line_end)
+                let (pt_val, after_pt) = parse_u64_prefix(sdp, p_start, line_end)
+                if pt_val >= 0 && pt_val <= 127 && after_pt < line_end && is_ws(sdp[after_pt]) {
+                    let enc_start = trim_ws_start(sdp, after_pt, line_end)
+                    let slash = find_byte(sdp, enc_start, line_end, 47u8) // '/'
+                    let enc_end = if slash >= 0 { slash.to_u64() } else { trim_ws_end(sdp, enc_start, line_end) }
+                    let enc = sdp[enc_start..enc_end]
+                    let codec = 0u64
+                    if slice_eq_ci(enc, "H264") {
+                        codec = SDP_CODEC_H264
+                    } else if slice_eq_ci(enc, "H265") || slice_eq_ci(enc, "HEVC") {
+                        codec = SDP_CODEC_H265
+                    }
+                    if codec != 0 {
+                        found_codec = codec
+                        found_pt = pt_val.to_u64()
+                        found_clock = 90000
+                        if slash >= 0 {
+                            let (clk, _) = parse_u64_prefix(sdp, slash.to_u64() + 1, line_end)
+                            if clk > 0 { found_clock = clk.to_u64() }
+                        }
+                    }
+                }
+            }
+        }
+        pos = next_pos
+    }
+
+    if found_codec == 0 { return -2 }
+
+    // Copy control URI (video-level overrides session-level).
+    let control_len = 0u64
+    let ctrl_s = if vid_ctrl_end > vid_ctrl_start { vid_ctrl_start } else { sess_ctrl_start }
+    let ctrl_e = if vid_ctrl_end > vid_ctrl_start { vid_ctrl_end } else { sess_ctrl_end }
+    if ctrl_e > ctrl_s {
+        let w = buf_write_slice(mut control_out, 0, sdp[ctrl_s..ctrl_e])
+        if w < 0 { return -4 }
+        control_len = w.to_u64()
+    }
+
+    // Pass 2: parse a=fmtp:<found_pt> inside the chosen video section.
+    let extra_pos = 0u64
+    pos = vid_sec_start
+    while pos < vid_sec_end {
+        let (line_end, next_pos) = next_sdp_line(sdp, pos)
+        if slice_starts_with_ci(sdp, pos, "a=fmtp:") {
+            let p_start = trim_ws_start(sdp, pos + 7, line_end)
+            let (pt_val, after_pt) = parse_u64_prefix(sdp, p_start, line_end)
+            if pt_val >= 0 && pt_val.to_u64() == found_pt {
+                let params_start = trim_ws_start(sdp, after_pt, line_end)
+                if found_codec == SDP_CODEC_H264 {
+                    let (vs, ve) = find_fmtp_param(sdp, params_start, line_end, "sprop-parameter-sets=")
+                    if vs >= 0 && ve > vs.to_u64() {
+                        let np = decode_b64_nals_csv(sdp, vs.to_u64(), ve, mut extradata_out, extra_pos)
+                        if np < 0 { return -4 }
+                        extra_pos = np.to_u64()
+                    }
+                } else if found_codec == SDP_CODEC_H265 {
+                    let (vs1, ve1) = find_fmtp_param(sdp, params_start, line_end, "sprop-vps=")
+                    if vs1 >= 0 && ve1 > vs1.to_u64() {
+                        let np = decode_b64_nals_csv(sdp, vs1.to_u64(), ve1, mut extradata_out, extra_pos)
+                        if np < 0 { return -4 }
+                        extra_pos = np.to_u64()
+                    }
+                    let (vs2, ve2) = find_fmtp_param(sdp, params_start, line_end, "sprop-sps=")
+                    if vs2 >= 0 && ve2 > vs2.to_u64() {
+                        let np = decode_b64_nals_csv(sdp, vs2.to_u64(), ve2, mut extradata_out, extra_pos)
+                        if np < 0 { return -4 }
+                        extra_pos = np.to_u64()
+                    }
+                    let (vs3, ve3) = find_fmtp_param(sdp, params_start, line_end, "sprop-pps=")
+                    if vs3 >= 0 && ve3 > vs3.to_u64() {
+                        let np = decode_b64_nals_csv(sdp, vs3.to_u64(), ve3, mut extradata_out, extra_pos)
+                        if np < 0 { return -4 }
+                        extra_pos = np.to_u64()
+                    }
+                }
+            }
+        }
+        pos = next_pos
+    }
+
+    meta_out[0] = found_codec
+    meta_out[1] = found_pt
+    meta_out[2] = found_clock
+    meta_out[3] = control_len
+    meta_out[4] = extra_pos
+    0
+}
+
+// --- H.264 Annex-B / AVCC NALU scanning helpers ---
+
+// Finds the earliest Annex-B start code at or after `from`.
+// Checks 4-byte `00 00 00 01` before 3-byte `00 00 01` at each offset so
+// boundaries between NALUs never leak a stray 0x00 byte.
+priv fn find_annexb_start_code(data: [u8], from: u64) -> (i64, u64) {
+    let n = data.len()
+    let i = from
+    while i + 2 < n {
+        if data[i] == 0u8 && data[i + 1] == 0u8 {
+            if i + 3 < n && data[i + 2] == 0u8 && data[i + 3] == 1u8 {
+                return (i.to_i64(), 4)
+            }
+            if data[i + 2] == 1u8 {
+                return (i.to_i64(), 3)
+            }
+        }
+        i += 1
+    }
+    (-1, 0)
+}
+
+priv fn extract_sps_pps_avcc(extradata: [u8]) -> (u64, u64, u64, u64) {
+    // Returns (sps_start, sps_len, pps_start, pps_len).
+    if extradata.len() < 7 || extradata[0] != 1u8 {
+        return (0, 0, 0, 0)
+    }
+    let sps_s = 0u64
+    let sps_l = 0u64
+    let pps_s = 0u64
+    let pps_l = 0u64
+
+    let num_sps = (extradata[5] & 0x1Fu8).to_u64()
+    let off = 6u64
+    for _ in 0u64..num_sps {
+        if off + 2 > extradata.len() { return (0, 0, 0, 0) }
+        let nlen = (extradata[off].to_u64() << 8) | extradata[off + 1].to_u64()
+        off += 2
+        if nlen == 0 || off + nlen > extradata.len() { return (0, 0, 0, 0) }
+        if sps_l == 0 && (extradata[off] & 0x1Fu8) == 7u8 {
+            sps_s = off
+            sps_l = nlen
+        }
+        off += nlen
+    }
+    if off < extradata.len() {
+        let num_pps = extradata[off].to_u64()
+        off += 1
+        for _ in 0u64..num_pps {
+            if off + 2 > extradata.len() { break }
+            let nlen = (extradata[off].to_u64() << 8) | extradata[off + 1].to_u64()
+            off += 2
+            if nlen == 0 || off + nlen > extradata.len() { break }
+            if pps_l == 0 && (extradata[off] & 0x1Fu8) == 8u8 {
+                pps_s = off
+                pps_l = nlen
+            }
+            off += nlen
+        }
+    }
+    (sps_s, sps_l, pps_s, pps_l)
+}
+
+priv fn extract_sps_pps_annexb(extradata: [u8]) -> (u64, u64, u64, u64) {
+    let sps_s = 0u64
+    let sps_l = 0u64
+    let pps_s = 0u64
+    let pps_l = 0u64
+
+    let (sc_pos, sc_len) = find_annexb_start_code(extradata, 0)
+    while sc_pos >= 0 {
+        let nal_start = sc_pos.to_u64() + sc_len
+        let (next_sc, next_sc_len) = find_annexb_start_code(extradata, nal_start)
+        let nal_end = if next_sc >= 0 { next_sc.to_u64() } else { extradata.len() }
+        if nal_end > nal_start {
+            let ntype = extradata[nal_start] & 0x1Fu8
+            if ntype == 7u8 && sps_l == 0 {
+                sps_s = nal_start
+                sps_l = nal_end - nal_start
+            } else if ntype == 8u8 && pps_l == 0 {
+                pps_s = nal_start
+                pps_l = nal_end - nal_start
+            }
+        }
+        sc_pos = next_sc
+        sc_len = next_sc_len
+    }
+    (sps_s, sps_l, pps_s, pps_l)
+}
+
+// --- 5. SDP H.264 Builder (for RTSP ANNOUNCE) ---
+
+@c_fn("bloodstream_sdp_build_h264")
+pub fn bloodstream_sdp_build_h264(
+    extradata: [u8],
+    width: u32,
+    height: u32,
+    mut out_sdp: [u8],
+) -> i64 {
+    let _ = width
+    let _ = height
+
+    let sps_s = 0u64
+    let sps_l = 0u64
+    let pps_s = 0u64
+    let pps_l = 0u64
+
+    if extradata.len() > 0 {
+        if extradata.len() >= 7 && extradata[0] == 1u8 {
+            let (a, b, c, d) = extract_sps_pps_avcc(extradata)
+            sps_s = a
+            sps_l = b
+            pps_s = c
+            pps_l = d
+        } else {
+            let (a, b, c, d) = extract_sps_pps_annexb(extradata)
+            sps_s = a
+            sps_l = b
+            pps_s = c
+            pps_l = d
+        }
+        if sps_l < 4 { return -2 }
+    }
+
+    let pos = 0i64
+    pos = buf_write_slice(
+        mut out_sdp,
+        0,
+        "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Bloodstream\r\nc=IN IP4 0.0.0.0\r\nt=0 0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1",
+    )
+    if pos < 0 { return -4 }
+
+    if sps_l >= 4 {
+        pos = buf_write_slice(mut out_sdp, pos.to_u64(), "; profile-level-id=")
+        if pos < 0 { return -4 }
+        pos = buf_write_hex_byte(mut out_sdp, pos.to_u64(), extradata[sps_s + 1])
+        if pos < 0 { return -4 }
+        pos = buf_write_hex_byte(mut out_sdp, pos.to_u64(), extradata[sps_s + 2])
+        if pos < 0 { return -4 }
+        pos = buf_write_hex_byte(mut out_sdp, pos.to_u64(), extradata[sps_s + 3])
+        if pos < 0 { return -4 }
+
+        pos = buf_write_slice(mut out_sdp, pos.to_u64(), "; sprop-parameter-sets=")
+        if pos < 0 { return -4 }
+        pos = base64_encode_into(extradata[sps_s..sps_s + sps_l], mut out_sdp, pos.to_u64())
+        if pos < 0 { return -4 }
+
+        if pps_l > 0 {
+            pos = buf_write_byte(mut out_sdp, pos.to_u64(), 44u8) // ','
+            if pos < 0 { return -4 }
+            pos = base64_encode_into(extradata[pps_s..pps_s + pps_l], mut out_sdp, pos.to_u64())
+            if pos < 0 { return -4 }
+        }
+    }
+
+    pos = buf_write_slice(mut out_sdp, pos.to_u64(), "\r\na=control:streamid=0\r\n")
+    if pos < 0 { return -4 }
+    pos
+}
+
+// --- 6. RFC 6184 H.264 RTP Depacketizer (stateless-ABI, thread-safe) ---
+
+priv fn append_annexb_start_code(mut au_buf: [u8], pos: u64) -> i64 {
+    if au_buf.len() < 4 || pos > au_buf.len() - 4 { return -1 }
+    au_buf[pos] = 0u8
+    au_buf[pos + 1] = 0u8
+    au_buf[pos + 2] = 0u8
+    au_buf[pos + 3] = 1u8
+    (pos + 4).to_i64()
+}
+
+@c_fn("bloodstream_rtp_h264_depacketize")
+pub fn bloodstream_rtp_h264_depacketize(
+    rtp_pkt: [u8],
+    expected_pt: u32,
+    mut au_buf: [u8],
+    mut state: [u64],
+) -> i32 {
+    if state.len() < 8 { return -1 }
+    if rtp_pkt.len() < RTP_HEADER_LEN { return -2 }
+
+    let b0 = rtp_pkt[0]
+    let version = (b0 >> 6) & 0x03u8
+    if version != 2u8 { return -2 }
+    let has_padding = ((b0 >> 5) & 0x01u8) != 0u8
+    let has_ext = ((b0 >> 4) & 0x01u8) != 0u8
+    let cc = (b0 & 0x0Fu8).to_u64()
+
+    let b1 = rtp_pkt[1]
+    let marker = ((b1 >> 7) & 0x01u8) != 0u8
+    let pt = (b1 & 0x7Fu8).to_u32()
+    if expected_pt <= 127 && pt != expected_pt { return 0 }
+
+    let rtp_ts: u64 = (rtp_pkt[4].to_u64() << 24)
+        | (rtp_pkt[5].to_u64() << 16)
+        | (rtp_pkt[6].to_u64() << 8)
+        | rtp_pkt[7].to_u64()
+
+    let payload_start = RTP_HEADER_LEN + cc * 4
+    if payload_start > rtp_pkt.len() { return -2 }
+
+    if has_ext {
+        if payload_start + 4 > rtp_pkt.len() { return -2 }
+        let ext_words = (rtp_pkt[payload_start + 2].to_u64() << 8) | rtp_pkt[payload_start + 3].to_u64()
+        payload_start = payload_start + 4 + ext_words * 4
+        if payload_start > rtp_pkt.len() { return -2 }
+    }
+
+    let payload_end = rtp_pkt.len()
+    if has_padding {
+        if payload_end <= payload_start { return -2 }
+        let pad_len = rtp_pkt[payload_end - 1].to_u64()
+        if pad_len == 0 || pad_len > payload_end - payload_start { return -2 }
+        payload_end -= pad_len
+    }
+
+    // Update monotonic 64-bit unwrapped 90kHz timestamp.
+    let ts_changed = false
+    if state[2] == 0 {
+        state[2] = 1
+        state[3] = rtp_ts
+        state[4] = rtp_ts
+    } else {
+        let prev_ts = state[3]
+        if rtp_ts != prev_ts {
+            ts_changed = true
+            let diff_u32 = (rtp_ts + 0x1_0000_0000u64 - prev_ts) & 0xFFFF_FFFFu64
+            if diff_u32 < 0x8000_0000u64 {
+                state[4] += diff_u32
+            } else {
+                let back = 0x1_0000_0000u64 - diff_u32
+                if state[4] >= back {
+                    state[4] -= back
+                } else {
+                    state[4] = 0
+                }
+            }
+            state[3] = rtp_ts
+        }
+    }
+
+    // Discard any stale unterminated AU/FU-A bytes if the RTP timestamp advanced.
+    if ts_changed {
+        state[0] = 0
+        state[1] = 0
+        state[5] = 0
+    }
+
+    if payload_start >= payload_end {
+        if marker && state[0] > 0 && state[1] == 0 {
+            state[6] = state[0]
+            state[7] = state[4]
+            state[0] = 0
+            return 1
+        }
+        return 0
+    }
+
+    let write_len = state[0]
+    let nal_hdr = rtp_pkt[payload_start]
+    let nal_type = nal_hdr & 0x1Fu8
+
+    if nal_type >= 1u8 && nal_type <= 23u8 {
+        // Single NAL Unit packet.
+        if state[1] == 1 {
+            write_len = state[5]
+            state[1] = 0
+        }
+        let p = append_annexb_start_code(mut au_buf, write_len)
+        if p < 0 {
+            state[0] = 0
+            state[1] = 0
+            return -3
+        }
+        let p2 = buf_write_slice(mut au_buf, p.to_u64(), rtp_pkt[payload_start..payload_end])
+        if p2 < 0 {
+            state[0] = 0
+            state[1] = 0
+            return -3
+        }
+        write_len = p2.to_u64()
+        state[0] = write_len
+    } else if nal_type == 24u8 {
+        // STAP-A: sequence of [u16_be size, nal bytes...].
+        if state[1] == 1 {
+            write_len = state[5]
+            state[1] = 0
+        }
+        let cur = payload_start + 1
+        while cur + 2 <= payload_end {
+            let nsize = (rtp_pkt[cur].to_u64() << 8) | rtp_pkt[cur + 1].to_u64()
+            cur += 2
+            if nsize == 0 || cur + nsize > payload_end {
+                state[0] = write_len
+                return -2
+            }
+            let p = append_annexb_start_code(mut au_buf, write_len)
+            if p < 0 {
+                state[0] = 0
+                state[1] = 0
+                return -3
+            }
+            let p2 = buf_write_slice(mut au_buf, p.to_u64(), rtp_pkt[cur..cur + nsize])
+            if p2 < 0 {
+                state[0] = 0
+                state[1] = 0
+                return -3
+            }
+            write_len = p2.to_u64()
+            cur += nsize
+        }
+        state[0] = write_len
+    } else if nal_type == 28u8 {
+        // FU-A fragmentation unit.
+        if payload_end - payload_start < 2 { return -2 }
+        let fu_ind = rtp_pkt[payload_start]
+        let fu_hdr = rtp_pkt[payload_start + 1]
+        let is_start = ((fu_hdr >> 7) & 0x01u8) != 0u8
+        let is_end = ((fu_hdr >> 6) & 0x01u8) != 0u8
+        let orig_type = fu_hdr & 0x1Fu8
+        let frag_start = payload_start + 2
+
+        if is_start {
+            if state[1] == 1 {
+                write_len = state[5]
+            }
+            state[5] = write_len
+            let p = append_annexb_start_code(mut au_buf, write_len)
+            if p < 0 {
+                state[0] = 0
+                state[1] = 0
+                return -3
+            }
+            let reconstructed_hdr = (fu_ind & 0xE0u8) | orig_type
+            let p1 = buf_write_byte(mut au_buf, p.to_u64(), reconstructed_hdr)
+            if p1 < 0 {
+                state[0] = 0
+                state[1] = 0
+                return -3
+            }
+            let p2 = buf_write_slice(mut au_buf, p1.to_u64(), rtp_pkt[frag_start..payload_end])
+            if p2 < 0 {
+                state[0] = 0
+                state[1] = 0
+                return -3
+            }
+            write_len = p2.to_u64()
+            state[0] = write_len
+            state[1] = if is_end { 0 } else { 1 }
+        } else if state[1] == 1 {
+            let p2 = buf_write_slice(mut au_buf, write_len, rtp_pkt[frag_start..payload_end])
+            if p2 < 0 {
+                state[0] = 0
+                state[1] = 0
+                return -3
+            }
+            write_len = p2.to_u64()
+            state[0] = write_len
+            if is_end { state[1] = 0 }
+        } else {
+            // Orphaned continuation/end fragment without start: ignore cleanly.
+            return 0
+        }
+    } else {
+        if state[1] == 1 {
+            state[0] = state[5]
+            state[1] = 0
+        }
+        return -2
+    }
+
+    if marker {
+        if state[1] == 1 {
+            // Unterminated FU-A at marker boundary: roll back broken fragment.
+            state[0] = state[5]
+            state[1] = 0
+        }
+        if state[0] > 0 {
+            state[6] = state[0]
+            state[7] = state[4]
+            state[0] = 0
+            return 1
+        }
+    }
+    0
+}
+
+// --- 7. RFC 6184 H.264 RTP Packetizer over RTSP TCP Interleaved Framing ---
+
+priv fn is_valid_avcc_au(au_data: [u8]) -> bool {
+    if au_data.len() < 5 { return false }
+    // 4-byte Annex-B start code 00 00 00 01 is never a valid H.264 NALU length.
+    if au_data[0] == 0u8 && au_data[1] == 0u8 && au_data[2] == 0u8 && au_data[3] == 1u8 {
+        return false
+    }
+    let off = 0u64
+    let count = 0u64
+    while off < au_data.len() {
+        if off + 4 > au_data.len() { return false }
+        let nlen: u64 = (au_data[off].to_u64() << 24)
+            | (au_data[off + 1].to_u64() << 16)
+            | (au_data[off + 2].to_u64() << 8)
+            | au_data[off + 3].to_u64()
+        off += 4
+        if nlen == 0 || nlen > au_data.len() - off { return false }
+        let hdr = au_data[off]
+        let ntype = hdr & 0x1Fu8
+        if (hdr & 0x80u8) != 0u8 || ntype == 0u8 || ntype > 23u8 { return false }
+        off += nlen
+        count += 1
+    }
+    count > 0 && off == au_data.len()
+}
+
+priv fn count_annexb_nals(au_data: [u8]) -> u64 {
+    let count = 0u64
+    let (sc_pos, sc_len) = find_annexb_start_code(au_data, 0)
+    while sc_pos >= 0 {
+        let nal_start = sc_pos.to_u64() + sc_len
+        let (next_sc, next_sc_len) = find_annexb_start_code(au_data, nal_start)
+        let nal_end = if next_sc >= 0 { next_sc.to_u64() } else { au_data.len() }
+        if nal_end > nal_start {
+            count += 1
+        }
+        sc_pos = next_sc
+        sc_len = next_sc_len
+    }
+    count
+}
+
+priv fn emit_interleaved_rtp_header(
+    mut out_buf: [u8],
+    pos: u64,
+    rtp_channel: u32,
+    payload_type: u32,
+    marker: bool,
+    seq: u32,
+    rtp_ts: u32,
+    ssrc: u32,
+    payload_len: u64,
+) -> i64 {
+    let rtp_len = RTP_HEADER_LEN + payload_len
+    if rtp_len > 65535 { return -1 }
+    let total = RTP_INTERLEAVED_HDR_LEN + rtp_len
+    if total > out_buf.len() || pos > out_buf.len() - total { return -1 }
+
+    // RFC 2326 TCP interleaved header: '$' <channel> <u16_be rtp_len>.
+    out_buf[pos] = 36u8 // '$'
+    out_buf[pos + 1] = (rtp_channel & 0xFFu32).to_u8()
+    let p = buf_write_u16_be(mut out_buf, pos + 2, rtp_len.to_u16())
+    if p < 0 { return -1 }
+
+    // RFC 3550 12-byte RTP header: V=2, P=0, X=0, CC=0.
+    let p_u = p.to_u64()
+    out_buf[p_u] = 0x80u8
+    let m_bit = if marker { 0x80u8 } else { 0x00u8 }
+    out_buf[p_u + 1] = m_bit | (payload_type & 0x7Fu32).to_u8()
+    let p2 = buf_write_u16_be(mut out_buf, p_u + 2, (seq & 0xFFFFu32).to_u16())
+    if p2 < 0 { return -1 }
+    let p3 = buf_write_u32_be(mut out_buf, p2.to_u64(), rtp_ts)
+    if p3 < 0 { return -1 }
+    buf_write_u32_be(mut out_buf, p3.to_u64(), ssrc)
+}
+
+priv fn packetize_one_nal(
+    nal: [u8],
+    is_last_nal: bool,
+    rtp_channel: u32,
+    payload_type: u32,
+    rtp_ts: u32,
+    ssrc: u32,
+    max_payload: u64,
+    mut seq_in_out: [u32],
+    mut out_buf: [u8],
+    pos_in: u64,
+) -> i64 {
+    if nal.len() == 0 { return pos_in.to_i64() }
+    let pos = pos_in
+    let seq = seq_in_out[0] & 0xFFFFu32
+
+    if nal.len() <= max_payload {
+        // Single NAL Unit RTP packet.
+        let p = emit_interleaved_rtp_header(
+            mut out_buf,
+            pos,
+            rtp_channel,
+            payload_type,
+            is_last_nal,
+            seq,
+            rtp_ts,
+            ssrc,
+            nal.len(),
+        )
+        if p < 0 { return -1 }
+        let p2 = buf_write_slice(mut out_buf, p.to_u64(), nal)
+        if p2 < 0 { return -1 }
+        seq_in_out[0] = (seq + 1) & 0xFFFFu32
+        return p2
+    }
+
+    // RFC 6184 FU-A fragmentation.
+    let nal_hdr = nal[0]
+    let fu_ind = (nal_hdr & 0xE0u8) | 28u8
+    let orig_type = nal_hdr & 0x1Fu8
+    let max_frag = max_payload - 2
+    let off = 1u64
+    while off < nal.len() {
+        let rem = nal.len() - off
+        let chunk = if rem > max_frag { max_frag } else { rem }
+        let is_first = off == 1
+        let is_last_frag = off + chunk == nal.len()
+        let fu_hdr = orig_type
+            | (if is_first { 0x80u8 } else { 0u8 })
+            | (if is_last_frag { 0x40u8 } else { 0u8 })
+        let marker = is_last_nal && is_last_frag
+
+        let p = emit_interleaved_rtp_header(
+            mut out_buf,
+            pos,
+            rtp_channel,
+            payload_type,
+            marker,
+            seq,
+            rtp_ts,
+            ssrc,
+            2 + chunk,
+        )
+        if p < 0 { return -1 }
+        let p1 = buf_write_byte(mut out_buf, p.to_u64(), fu_ind)
+        if p1 < 0 { return -1 }
+        let p2 = buf_write_byte(mut out_buf, p1.to_u64(), fu_hdr)
+        if p2 < 0 { return -1 }
+        let p3 = buf_write_slice(mut out_buf, p2.to_u64(), nal[off..off + chunk])
+        if p3 < 0 { return -1 }
+
+        pos = p3.to_u64()
+        seq = (seq + 1) & 0xFFFFu32
+        off += chunk
+    }
+    seq_in_out[0] = seq
+    pos.to_i64()
+}
+
+@c_fn("bloodstream_rtp_h264_packetize_interleaved")
+pub fn bloodstream_rtp_h264_packetize_interleaved(
+    au_data: [u8],
+    rtp_channel: u32,
+    payload_type: u32,
+    rtp_ts: u32,
+    ssrc: u32,
+    mtu: u32,
+    mut seq_in_out: [u32],
+    mut out_buf: [u8],
+) -> i64 {
+    if seq_in_out.len() < 1 { return -1 }
+    if rtp_channel > 255 || payload_type > 127 || mtu < RTP_MIN_MTU { return -1 }
+    if au_data.len() == 0 { return 0 }
+
+    let eff_mtu = if mtu > 65535 { 65535u64 } else { mtu.to_u64() }
+    let max_payload = eff_mtu - RTP_HEADER_LEN
+    let pos = 0u64
+
+    if is_valid_avcc_au(au_data) {
+        let off = 0u64
+        while off < au_data.len() {
+            let nlen: u64 = (au_data[off].to_u64() << 24)
+                | (au_data[off + 1].to_u64() << 16)
+                | (au_data[off + 2].to_u64() << 8)
+                | au_data[off + 3].to_u64()
+            off += 4
+            let nal_end = off + nlen
+            let is_last = nal_end == au_data.len()
+            let next_p = packetize_one_nal(
+                au_data[off..nal_end],
+                is_last,
+                rtp_channel,
+                payload_type,
+                rtp_ts,
+                ssrc,
+                max_payload,
+                mut seq_in_out,
+                mut out_buf,
+                pos,
+            )
+            if next_p < 0 { return -3 }
+            pos = next_p.to_u64()
+            off = nal_end
+        }
+        return pos.to_i64()
+    }
+
+    let total_nals = count_annexb_nals(au_data)
+    if total_nals == 0 { return -2 }
+
+    let seen = 0u64
+    let (sc_pos, sc_len) = find_annexb_start_code(au_data, 0)
+    while sc_pos >= 0 {
+        let nal_start = sc_pos.to_u64() + sc_len
+        let (next_sc, next_sc_len) = find_annexb_start_code(au_data, nal_start)
+        let nal_end = if next_sc >= 0 { next_sc.to_u64() } else { au_data.len() }
+        if nal_end > nal_start {
+            seen += 1
+            let is_last = seen == total_nals
+            let next_p = packetize_one_nal(
+                au_data[nal_start..nal_end],
+                is_last,
+                rtp_channel,
+                payload_type,
+                rtp_ts,
+                ssrc,
+                max_payload,
+                mut seq_in_out,
+                mut out_buf,
+                pos,
+            )
+            if next_p < 0 { return -3 }
+            pos = next_p.to_u64()
+        }
+        sc_pos = next_sc
+        sc_len = next_sc_len
+    }
+    pos.to_i64()
+}
+
+// --- Tests ---
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+test "rtsp parse_url handles port, default port, query, auth, ipv6, and rejects rtsps" {
+    let host = [0u8; 64]
+    let path = [0u8; 128]
+    let auth = [0u8; 128]
+    let meta = [0u64; 4]
+
+    // With explicit port and query.
+    let rc1 = bloodstream_rtsp_parse_url(
+        "rtsp://127.0.0.1:8554/live/cam0?token=xyz",
+        mut host,
+        mut path,
+        mut auth,
+        mut meta,
+    )
+    assert rc1 == 0
+    assert meta[0] == 8554
+    assert bytes_eq(host[0..meta[1]], "127.0.0.1")
+    assert bytes_eq(path[0..meta[2]], "/live/cam0?token=xyz")
+    assert meta[3] == 0
+
+    // With user:pass@ Basic auth and default port 554.
+    let rc2 = bloodstream_rtsp_parse_url(
+        "rtsp://admin:secret@10.0.0.5/stream1",
+        mut host,
+        mut path,
+        mut auth,
+        mut meta,
+    )
+    assert rc2 == 0
+    assert meta[0] == 554
+    assert bytes_eq(host[0..meta[1]], "10.0.0.5")
+    assert bytes_eq(path[0..meta[2]], "/stream1")
+    assert bytes_eq(auth[0..meta[3]], "YWRtaW46c2VjcmV0")
+
+    // Default path "/" when omitted.
+    let rc3 = bloodstream_rtsp_parse_url(
+        "rtsp://cam.local",
+        mut host,
+        mut path,
+        mut auth,
+        mut meta,
+    )
+    assert rc3 == 0
+    assert meta[0] == 554
+    assert bytes_eq(host[0..meta[1]], "cam.local")
+    assert bytes_eq(path[0..meta[2]], "/")
+    assert meta[3] == 0
+
+    // IPv6 literal + password containing '@'.
+    let rc4 = bloodstream_rtsp_parse_url(
+        "rtsp://u:p@ss@[::1]:8554/v6",
+        mut host,
+        mut path,
+        mut auth,
+        mut meta,
+    )
+    assert rc4 == 0
+    assert meta[0] == 8554
+    assert bytes_eq(host[0..meta[1]], "::1")
+    assert bytes_eq(path[0..meta[2]], "/v6")
+    assert bytes_eq(auth[0..meta[3]], "dTpwQHNz")
+
+    // Reject rtsps://, invalid scheme, bad port, empty host, CRLF injection.
+    assert bloodstream_rtsp_parse_url("rtsps://127.0.0.1:8322/live", mut host, mut path, mut auth, mut meta) < 0
+    assert bloodstream_rtsp_parse_url("http://127.0.0.1/live", mut host, mut path, mut auth, mut meta) < 0
+    assert bloodstream_rtsp_parse_url("rtsp://127.0.0.1:99999/live", mut host, mut path, mut auth, mut meta) < 0
+    assert bloodstream_rtsp_parse_url("rtsp://127.0.0.1:0/live", mut host, mut path, mut auth, mut meta) < 0
+    assert bloodstream_rtsp_parse_url("rtsp:///live", mut host, mut path, mut auth, mut meta) < 0
+    assert bloodstream_rtsp_parse_url("rtsp://127.0.0.1/live\r\nInject: 1", mut host, mut path, mut auth, mut meta) < 0
+}
+
+test "rtsp build_request emits all 7 methods and parse_response parses headers" {
+    let out = [0u8; 512]
+    let uri = "rtsp://127.0.0.1:8554/live"
+    let empty = ""
+
+    let n_opt = bloodstream_rtsp_build_request(RTSP_METHOD_OPTIONS, uri, 1, empty, empty, empty, empty, mut out)
+    assert n_opt > 0
+    assert bytes_eq(
+        out[0..n_opt.to_u64()],
+        "OPTIONS rtsp://127.0.0.1:8554/live RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: Bloodstream/0.1.0\r\n\r\n",
+    )
+
+    let n_desc = bloodstream_rtsp_build_request(RTSP_METHOD_DESCRIBE, uri, 2, empty, empty, "YWRtaW46c2VjcmV0", empty, mut out)
+    assert n_desc > 0
+    assert find_subslice_ci(out, 0, n_desc.to_u64(), "Accept: application/sdp\r\n") >= 0
+    assert find_subslice_ci(out, 0, n_desc.to_u64(), "Authorization: Basic YWRtaW46c2VjcmV0\r\n") >= 0
+
+    let n_setup = bloodstream_rtsp_build_request(
+        RTSP_METHOD_SETUP,
+        "rtsp://127.0.0.1:8554/live/trackID=0",
+        3,
+        "SESS123",
+        "RTP/AVP/TCP;unicast;interleaved=0-1",
+        empty,
+        empty,
+        mut out,
+    )
+    assert n_setup > 0
+    assert find_subslice_ci(out, 0, n_setup.to_u64(), "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n") >= 0
+    assert find_subslice_ci(out, 0, n_setup.to_u64(), "Session: SESS123\r\n") >= 0
+
+    let n_play = bloodstream_rtsp_build_request(RTSP_METHOD_PLAY, uri, 4, "SESS123", empty, empty, empty, mut out)
+    assert n_play > 0
+    assert find_subslice_ci(out, 0, n_play.to_u64(), "Range: npt=0.000-\r\n") >= 0
+
+    let body = "v=0\r\n"
+    let n_ann = bloodstream_rtsp_build_request(RTSP_METHOD_ANNOUNCE, uri, 5, empty, empty, empty, body, mut out)
+    assert n_ann > 0
+    assert find_subslice_ci(out, 0, n_ann.to_u64(), "Content-Type: application/sdp\r\nContent-Length: 5\r\n") >= 0
+    assert bytes_eq(out[n_ann.to_u64() - 5..n_ann.to_u64()], "v=0\r\n")
+
+    let n_rec = bloodstream_rtsp_build_request(RTSP_METHOD_RECORD, uri, 6, "SESS123", empty, empty, empty, mut out)
+    assert n_rec > 0
+    assert find_subslice_ci(out, 0, n_rec.to_u64(), "RECORD rtsp://127.0.0.1:8554/live RTSP/1.0\r\n") >= 0
+    assert find_subslice_ci(out, 0, n_rec.to_u64(), "Range: npt=0.000-\r\n") >= 0
+
+    let n_td = bloodstream_rtsp_build_request(RTSP_METHOD_TEARDOWN, uri, 7, "SESS123", empty, empty, empty, mut out)
+    assert n_td > 0
+    assert find_subslice_ci(out, 0, n_td.to_u64(), "TEARDOWN rtsp://127.0.0.1:8554/live RTSP/1.0\r\n") >= 0
+
+    // Parse response: incomplete vs full response with Session;timeout=60, Content-Length, Content-Base, Transport.
+    let sess_out = [0u8; 64]
+    let ctrl_out = [0u8; 128]
+    let meta = [0u64; 6]
+
+    assert bloodstream_rtsp_parse_response("RTSP/1.0 200 OK\r\nCSeq: 3\r\n", mut sess_out, mut ctrl_out, mut meta) == 0
+
+    let resp = "RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: deadbeef99;timeout=60\r\nContent-Length: 42\r\nContent-Base: rtsp://127.0.0.1:8554/live/\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\nBODY"
+    let rc = bloodstream_rtsp_parse_response(resp, mut sess_out, mut ctrl_out, mut meta)
+    assert rc == 1
+    assert meta[0] == 200
+    assert meta[1] == resp.len() - 4
+    assert meta[2] == 42
+    assert bytes_eq(sess_out[0..meta[3]], "deadbeef99")
+    assert bytes_eq(ctrl_out[0..meta[4]], "rtsp://127.0.0.1:8554/live/")
+    assert meta[5] == 2
+}
+
+test "sdp build and parse round-trip preserves profile-level-id, Annex-B SPS/PPS, and control" {
+    // Realistic H.264 Baseline SPS (type 7) + PPS (type 8).
+    let sps = [0x67u8, 0x42u8, 0xC0u8, 0x1Eu8, 0xD9u8, 0x00u8, 0xA0u8, 0x47u8, 0xFEu8, 0x88u8]
+    let pps = [0x68u8, 0xCEu8, 0x3Cu8, 0x80u8]
+
+    // 1. Build from AVCC avcC extradata.
+    let avcc = [
+        0x01u8, 0x42u8, 0xC0u8, 0x1Eu8, 0xFFu8, 0xE1u8,
+        0x00u8, 0x0Au8,
+        0x67u8, 0x42u8, 0xC0u8, 0x1Eu8, 0xD9u8, 0x00u8, 0xA0u8, 0x47u8, 0xFEu8, 0x88u8,
+        0x01u8,
+        0x00u8, 0x04u8,
+        0x68u8, 0xCEu8, 0x3Cu8, 0x80u8,
+    ]
+    let sdp_buf = [0u8; 512]
+    let sdp_len = bloodstream_sdp_build_h264(avcc, 640, 480, mut sdp_buf)
+    assert sdp_len > 0
+    let sdp_u = sdp_len.to_u64()
+    assert find_subslice_ci(sdp_buf, 0, sdp_u, "profile-level-id=42C01E") >= 0
+    assert find_subslice_ci(sdp_buf, 0, sdp_u, "a=control:streamid=0\r\n") >= 0
+
+    // Parse generated SDP back.
+    let ctrl_out = [0u8; 64]
+    let extra_out = [0u8; 128]
+    let meta = [0u64; 5]
+    let rc = bloodstream_sdp_parse_video(sdp_buf[0..sdp_u], mut ctrl_out, mut extra_out, mut meta)
+    assert rc == 0
+    assert meta[0] == SDP_CODEC_H264
+    assert meta[1] == 96
+    assert meta[2] == 90000
+    assert bytes_eq(ctrl_out[0..meta[3]], "streamid=0")
+
+    // Expected Annex-B extradata: 00 00 00 01 <sps> 00 00 00 01 <pps>.
+    let expected = [0u8; 22]
+    expected[3] = 1u8
+    for i in 0u64..10 { expected[4 + i] = sps[i] }
+    expected[17] = 1u8
+    for i in 0u64..4 { expected[18 + i] = pps[i] }
+    assert meta[4] == 22
+    assert bytes_eq(extra_out[0..meta[4]], expected)
+
+    // 2. Build from Annex-B extradata and verify identical SDP output.
+    let sdp_buf2 = [0u8; 512]
+    let sdp_len2 = bloodstream_sdp_build_h264(expected, 640, 480, mut sdp_buf2)
+    assert sdp_len2 == sdp_len
+    assert bytes_eq(sdp_buf[0..sdp_u], sdp_buf2[0..sdp_len2.to_u64()])
+
+    // 3. Multi-track SDP (audio before video, plus H265/HEVC track).
+    let hevc_sdp = "v=0\r\nm=audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/48000/2\r\na=control:trackID=0\r\nm=video 0 RTP/AVP 98\r\na=rtpmap:98 H265/90000\r\na=control:trackID=1\r\n"
+    let rc_hevc = bloodstream_sdp_parse_video(hevc_sdp, mut ctrl_out, mut extra_out, mut meta)
+    assert rc_hevc == 0
+    assert meta[0] == SDP_CODEC_H265
+    assert meta[1] == 98
+    assert meta[2] == 90000
+    assert bytes_eq(ctrl_out[0..meta[3]], "trackID=1")
+}
+
+test "rtp h264 packetize and depacketize round-trips single-NAL, multi-NAL, 5000B FU-A, STAP-A, and ts wraparound" {
+    let pkt_buf = [0u8; 16384]
+    let au_out = [0u8; 16384]
+    let seq = [100u32]
+    let state = [0u64; 8]
+
+    // --- Case 1: Small single-NAL unit ---
+    let small_au = [0u8, 0u8, 0u8, 1u8, 0x41u8, 0x9Au8, 0x22u8, 0x33u8, 0x44u8, 0x55u8]
+    let n1 = bloodstream_rtp_h264_packetize_interleaved(small_au, 0, 96, 9000, 0x11223344, 1400, mut seq, mut pkt_buf)
+    assert n1 == 4 + 12 + 6
+    assert seq[0] == 101
+    assert pkt_buf[0] == 36u8 // '$'
+    assert pkt_buf[1] == 0u8
+    let rtp_len1 = (pkt_buf[2].to_u64() << 8) | pkt_buf[3].to_u64()
+    assert rtp_len1 == 18
+    let d1 = bloodstream_rtp_h264_depacketize(pkt_buf[4..4 + rtp_len1], 96, mut au_out, mut state)
+    assert d1 == 1
+    assert state[6] == small_au.len()
+    assert state[7] == 9000
+    assert bytes_eq(au_out[0..state[6]], small_au)
+
+    // --- Case 2: Multi-NAL AU (SPS + PPS + 5000-byte IDR fragmented across 4 FU-A packets at mtu=1400) ---
+    let big_au = [0u8; 5024]
+    // SPS (8 bytes)
+    big_au[3] = 1u8
+    big_au[4] = 0x67u8
+    for i in 1u64..8 { big_au[4 + i] = (0x10 + i).to_u8() }
+    // PPS (4 bytes)
+    big_au[15] = 1u8
+    big_au[16] = 0x68u8
+    big_au[17] = 0xCEu8
+    big_au[18] = 0x3Cu8
+    big_au[19] = 0x80u8
+    // IDR (5000 bytes: header 0x65 + 4999 payload bytes)
+    let idr_sc = 20u64
+    big_au[idr_sc + 3] = 1u8
+    big_au[idr_sc + 4] = 0x65u8
+    for i in 1u64..5000 {
+        big_au[idr_sc + 4 + i] = ((i * 37 + 13) & 0xFF).to_u8()
+    }
+
+    let seq_before = seq[0]
+    let n2 = bloodstream_rtp_h264_packetize_interleaved(
+        big_au,
+        0,
+        96,
+        0xFFFF_F000u32,
+        0x11223344,
+        1400,
+        mut seq,
+        mut pkt_buf,
+    )
+    assert n2 > 0
+    // Expect 1 (SPS) + 1 (PPS) + 4 (FU-A IDR) = 6 RTP packets total.
+    assert seq[0] == seq_before + 6
+
+    // Feed all 6 interleaved RTP packets into depacketizer and verify exact round-trip,
+    // MTU enforcement, sequence numbers, and marker bit placement.
+    let off = 0u64
+    let pkt_count = 0u64
+    let got_au = false
+    while off < n2.to_u64() {
+        assert pkt_buf[off] == 36u8
+        assert pkt_buf[off + 1] == 0u8
+        let rlen = (pkt_buf[off + 2].to_u64() << 8) | pkt_buf[off + 3].to_u64()
+        assert rlen <= 1400
+        let rtp_slice = pkt_buf[off + 4..off + 4 + rlen]
+        let pseq = (rtp_slice[2].to_u32() << 8) | rtp_slice[3].to_u32()
+        assert pseq == ((seq_before + pkt_count.to_u32()) & 0xFFFFu32)
+        let is_marker = (rtp_slice[1] & 0x80u8) != 0u8
+        pkt_count += 1
+        assert is_marker == (pkt_count == 6)
+        let rc = bloodstream_rtp_h264_depacketize(rtp_slice, 96, mut au_out, mut state)
+        if pkt_count < 6 {
+            assert rc == 0
+        } else {
+            assert rc == 1
+            got_au = true
+        }
+        off += 4 + rlen
+    }
+    assert pkt_count == 6
+    assert got_au
+    assert state[6] == big_au.len()
+    assert bytes_eq(au_out[0..state[6]], big_au)
+
+    // --- Case 3: 32-bit RTP timestamp wraparound (0xFFFF_F000 -> 0x0000_1000, delta = 0x2000) ---
+    let ts_before_wrap = state[7]
+    let n3 = bloodstream_rtp_h264_packetize_interleaved(
+        small_au,
+        0,
+        96,
+        0x0000_1000u32,
+        0x11223344,
+        1400,
+        mut seq,
+        mut pkt_buf,
+    )
+    assert n3 > 0
+    let rlen3 = (pkt_buf[2].to_u64() << 8) | pkt_buf[3].to_u64()
+    let d3 = bloodstream_rtp_h264_depacketize(pkt_buf[4..4 + rlen3], 96, mut au_out, mut state)
+    assert d3 == 1
+    assert state[7] == ts_before_wrap + 0x2000u64
+    assert bytes_eq(au_out[0..state[6]], small_au)
+
+    // --- Case 4: AVCC 4-byte length-prefixed AU input round-trip ---
+    let avcc_au = [
+        0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x67u8, 0x42u8, 0xC0u8, 0x1Eu8,
+        0x00u8, 0x00u8, 0x00u8, 0x03u8, 0x68u8, 0xCEu8, 0x3Cu8,
+    ]
+    let n4 = bloodstream_rtp_h264_packetize_interleaved(avcc_au, 0, 96, 0x0000_2000u32, 0x11223344, 1400, mut seq, mut pkt_buf)
+    assert n4 > 0
+    let off4 = 0u64
+    let got4 = false
+    while off4 < n4.to_u64() {
+        let rl = (pkt_buf[off4 + 2].to_u64() << 8) | pkt_buf[off4 + 3].to_u64()
+        let rc = bloodstream_rtp_h264_depacketize(pkt_buf[off4 + 4..off4 + 4 + rl], 96, mut au_out, mut state)
+        if rc == 1 { got4 = true }
+        off4 += 4 + rl
+    }
+    assert got4
+    let expected_annexb = [
+        0u8, 0u8, 0u8, 1u8, 0x67u8, 0x42u8, 0xC0u8, 0x1Eu8,
+        0u8, 0u8, 0u8, 1u8, 0x68u8, 0xCEu8, 0x3Cu8,
+    ]
+    assert state[6] == expected_annexb.len()
+    assert bytes_eq(au_out[0..state[6]], expected_annexb)
+
+    // --- Case 5: STAP-A multi-NAL packet depacketization ---
+    let stap_rtp = [
+        0x80u8, 0xE0u8, 0x00u8, 0x01u8, // V=2, M=1, PT=96, seq=1
+        0x00u8, 0x00u8, 0x30u8, 0x00u8, // ts=0x3000
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, // ssrc
+        0x78u8,                         // STAP-A header (type 24)
+        0x00u8, 0x04u8, 0x67u8, 0x42u8, 0xC0u8, 0x1Eu8,
+        0x00u8, 0x03u8, 0x68u8, 0xCEu8, 0x3Cu8,
+    ]
+    let d5 = bloodstream_rtp_h264_depacketize(stap_rtp, 96, mut au_out, mut state)
+    assert d5 == 1
+    assert state[6] == expected_annexb.len()
+    assert bytes_eq(au_out[0..state[6]], expected_annexb)
+
+    // --- Case 6: RTP header with CSRC (CC=1), Extension (X=1, 1 word), and Padding (P=1, 3 bytes) ---
+    let fancy_rtp = [
+        0xB1u8, 0xE0u8, 0x00u8, 0x02u8, // V=2, P=1, X=1, CC=1, M=1, PT=96
+        0x00u8, 0x00u8, 0x40u8, 0x00u8, // ts=0x4000
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, // ssrc
+        0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, // CSRC[0]
+        0xBEu8, 0xDEu8, 0x00u8, 0x01u8, // ext profile + len=1 word
+        0x10u8, 0x20u8, 0x30u8, 0x40u8, // ext payload word
+        0x68u8, 0xCEu8, 0x3Cu8, 0x80u8, // single NAL payload (PPS)
+        0x00u8, 0x00u8, 0x03u8,         // 3 bytes padding
+    ]
+    let d6 = bloodstream_rtp_h264_depacketize(fancy_rtp, 96, mut au_out, mut state)
+    assert d6 == 1
+    assert bytes_eq(au_out[0..state[6]], [0u8, 0u8, 0u8, 1u8, 0x68u8, 0xCEu8, 0x3Cu8, 0x80u8])
+
+    // --- Case 7: Broken FU-A rolls back cleanly when superseded by valid NAL in same AU ---
+    let fua_broken = [
+        0x80u8, 0x60u8, 0x00u8, 0x10u8, // M=0, PT=96
+        0x00u8, 0x00u8, 0x50u8, 0x00u8, // ts=0x5000
+        0x11u8, 0x22u8, 0x33u8, 0x44u8,
+        0x7Cu8, 0x85u8, 0xDEu8, 0xADu8, // FU-A S=1 E=0 type=5 (never closed!)
+    ]
+    let recovery_nal = [
+        0x80u8, 0xE0u8, 0x00u8, 0x11u8, // M=1, PT=96
+        0x00u8, 0x00u8, 0x50u8, 0x00u8, // same ts=0x5000
+        0x11u8, 0x22u8, 0x33u8, 0x44u8,
+        0x41u8, 0x9Au8, 0x77u8,
+    ]
+    assert bloodstream_rtp_h264_depacketize(fua_broken, 96, mut au_out, mut state) == 0
+    assert bloodstream_rtp_h264_depacketize(recovery_nal, 96, mut au_out, mut state) == 1
+    assert bytes_eq(au_out[0..state[6]], [0u8, 0u8, 0u8, 1u8, 0x41u8, 0x9Au8, 0x77u8])
+
+    // --- Case 8: 16-bit RTP sequence number wraparound (65534 -> 4 across 6 packets) ---
+    let wrap_seq = [65534u32]
+    let n_wrap = bloodstream_rtp_h264_packetize_interleaved(
+        big_au,
+        0,
+        96,
+        0x0000_6000u32,
+        0x55667788,
+        1400,
+        mut wrap_seq,
+        mut pkt_buf,
+    )
+    assert n_wrap > 0
+    assert wrap_seq[0] == 4
+}

@@ -1,0 +1,1027 @@
+namespace bloodstream
+
+// Pure-Blood ISOBMFF `+faststart` MP4 muxer (ISO/IEC 14496-12 + ISO/IEC 14496-15).
+//
+// Builds self-contained, standards-compliant H.264/AVC `.mp4` prefixes
+// (`ftyp` + `moov` + `mdat` header) with zero heap allocations and zero
+// `libavformat` dependency. Exported via `@c_fn` for `rtsp_sink.c`.
+
+// --- Big-endian binary writing & reading primitives ---
+
+priv fn put_u8(mut dst: [u8], pos: u64, val: u8) -> u64 {
+    dst[pos] = val
+    pos + 1
+}
+
+priv fn put_u16_be(mut dst: [u8], pos: u64, val: u32) -> u64 {
+    dst[pos] = ((val >> 8) & 0xFFu32).to_u8()
+    dst[pos + 1] = (val & 0xFFu32).to_u8()
+    pos + 2
+}
+
+priv fn put_u32_be(mut dst: [u8], pos: u64, val: u32) -> u64 {
+    dst[pos] = ((val >> 24) & 0xFFu32).to_u8()
+    dst[pos + 1] = ((val >> 16) & 0xFFu32).to_u8()
+    dst[pos + 2] = ((val >> 8) & 0xFFu32).to_u8()
+    dst[pos + 3] = (val & 0xFFu32).to_u8()
+    pos + 4
+}
+
+priv fn put_u64_be(mut dst: [u8], pos: u64, val: u64) -> u64 {
+    let hi = ((val >> 32) & 0xFFFF_FFFFu64).to_u32()
+    let lo = (val & 0xFFFF_FFFFu64).to_u32()
+    let p1 = put_u32_be(mut dst, pos, hi)
+    put_u32_be(mut dst, p1, lo)
+}
+
+priv fn put_zeros(mut dst: [u8], pos: u64, count: u64) -> u64 {
+    for i in 0u64..count {
+        dst[pos + i] = 0u8
+    }
+    pos + count
+}
+
+priv fn put_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    for i in 0u64..src.len() {
+        dst[pos + i] = src[i]
+    }
+    pos + src.len()
+}
+
+priv fn put_box_hdr(mut dst: [u8], pos: u64, size: u64, fourcc: [u8]) -> u64 {
+    let p = put_u32_be(mut dst, pos, size.to_u32())
+    put_bytes(mut dst, p, fourcc)
+}
+
+priv fn put_fullbox_hdr(mut dst: [u8], pos: u64, size: u64, fourcc: [u8], version: u8, flags: u32) -> u64 {
+    let p = put_box_hdr(mut dst, pos, size, fourcc)
+    let vf = (version.to_u32() << 24) | (flags & 0x00FF_FFFFu32)
+    put_u32_be(mut dst, p, vf)
+}
+
+priv fn put_unity_matrix(mut dst: [u8], pos: u64) -> u64 {
+    let p = put_u32_be(mut dst, pos, 0x0001_0000u32)
+    p = put_u32_be(mut dst, p, 0u32)
+    p = put_u32_be(mut dst, p, 0u32)
+    p = put_u32_be(mut dst, p, 0u32)
+    p = put_u32_be(mut dst, p, 0x0001_0000u32)
+    p = put_u32_be(mut dst, p, 0u32)
+    p = put_u32_be(mut dst, p, 0u32)
+    p = put_u32_be(mut dst, p, 0u32)
+    put_u32_be(mut dst, p, 0x4000_0000u32)
+}
+
+priv fn read_u32_be(src: [u8], pos: u64) -> u32 {
+    (src[pos].to_u32() << 24)
+        | (src[pos + 1].to_u32() << 16)
+        | (src[pos + 2].to_u32() << 8)
+        | src[pos + 3].to_u32()
+}
+
+// --- H.264 Annex-B / AVCC parsing primitives ---
+
+/// Returns 4 if a 4-byte Annex-B start code (`00 00 00 01`) begins at `pos`,
+/// 3 if a 3-byte start code (`00 00 01`) begins at `pos`, or 0 otherwise.
+/// Checking 4-byte before 3-byte keeps NALU boundaries exact when mixed.
+priv fn annexb_start_code_len(data: [u8], pos: u64) -> u64 {
+    let rem = data.len() - pos
+    if rem >= 4 && data[pos] == 0u8 && data[pos + 1] == 0u8 && data[pos + 2] == 0u8 && data[pos + 3] == 1u8 {
+        return 4u64
+    }
+    if rem >= 3 && data[pos] == 0u8 && data[pos + 1] == 0u8 && data[pos + 2] == 1u8 {
+        return 3u64
+    }
+    0u64
+}
+
+/// Scans forward from `from` until the next Annex-B start code or end of `data`.
+priv fn find_next_start_code(data: [u8], from: u64) -> u64 {
+    let i = from
+    while i < data.len() {
+        if annexb_start_code_len(data, i) != 0 {
+            return i
+        }
+        i += 1
+    }
+    data.len()
+}
+
+/// Returns true iff `pkt` is a valid chain of 4-byte big-endian length-prefixed
+/// H.264 AVCC NALUs whose lengths sum to `pkt.len()`.
+priv fn is_valid_avcc_packet(pkt: [u8]) -> bool {
+    if pkt.len() < 5 {
+        return false
+    }
+    let pos = 0u64
+    let count = 0u64
+    while pos < pkt.len() {
+        if pkt.len() - pos < 4 {
+            return false
+        }
+        let nal_len = read_u32_be(pkt, pos).to_u64()
+        if nal_len == 0 || nal_len > pkt.len() - pos - 4 {
+            return false
+        }
+        let hdr = pkt[pos + 4]
+        if (hdr & 0x80u8) != 0 {
+            return false
+        }
+        let nal_type = hdr & 0x1Fu8
+        if nal_type == 0 || nal_type > 23 {
+            return false
+        }
+        pos += 4 + nal_len
+        count += 1
+    }
+    count > 0 && pos == pkt.len()
+}
+
+/// Converts H.264 `extradata` (either Annex-B SPS+PPS or an existing AVCC
+/// record) into an ISO/IEC 14496-15 `AVCDecoderConfigurationRecord` (`avcC`
+/// payload). Returns bytes written (> 0) or negative on invalid input /
+/// insufficient output capacity.
+@c_fn("bloodstream_h264_build_avcc")
+pub fn bloodstream_h264_build_avcc(extradata: [u8], mut out_avcc: [u8]) -> i64 {
+    if extradata.len() == 0 {
+        return -1i64
+    }
+    // Pass-through when extradata is already an AVCDecoderConfigurationRecord.
+    if extradata.len() >= 7 && extradata[0] == 1u8 {
+        if out_avcc.len() < extradata.len() {
+            return -2i64
+        }
+        let _ = put_bytes(mut out_avcc, 0, extradata)
+        return extradata.len().to_i64()
+    }
+
+    // Pass 1: count SPS (type 7) and PPS (type 8) NALUs and compute total size.
+    let sps_count = 0u64
+    let pps_count = 0u64
+    let sps_bytes = 0u64
+    let pps_bytes = 0u64
+    let profile = 0u8
+    let compat = 0u8
+    let level = 0u8
+
+    let pos = find_next_start_code(extradata, 0)
+    while pos < extradata.len() {
+        let sc = annexb_start_code_len(extradata, pos)
+        if sc == 0 {
+            break
+        }
+        let nal_start = pos + sc
+        let nal_end = find_next_start_code(extradata, nal_start)
+        let nal_len = nal_end - nal_start
+        if nal_len > 0 {
+            let nal_type = extradata[nal_start] & 0x1Fu8
+            if nal_type == 7u8 {
+                if nal_len < 4 || nal_len > 65535 {
+                    return -1i64
+                }
+                if sps_count == 0 {
+                    profile = extradata[nal_start + 1]
+                    compat = extradata[nal_start + 2]
+                    level = extradata[nal_start + 3]
+                }
+                if sps_count < 31 {
+                    sps_count += 1
+                    sps_bytes += 2 + nal_len
+                }
+            } else if nal_type == 8u8 {
+                if nal_len > 65535 {
+                    return -1i64
+                }
+                if pps_count < 255 {
+                    pps_count += 1
+                    pps_bytes += 2 + nal_len
+                }
+            }
+        }
+        pos = nal_end
+    }
+
+    if sps_count == 0 || pps_count == 0 {
+        return -1i64
+    }
+
+    let total_len = 6 + sps_bytes + 1 + pps_bytes
+    if out_avcc.len() < total_len {
+        return -2i64
+    }
+
+    // Write 6-byte AVCC header: version=1, profile, compat, level, 4-byte NAL length, numSPS.
+    let out_pos = 0u64
+    out_pos = put_u8(mut out_avcc, out_pos, 1u8)
+    out_pos = put_u8(mut out_avcc, out_pos, profile)
+    out_pos = put_u8(mut out_avcc, out_pos, compat)
+    out_pos = put_u8(mut out_avcc, out_pos, level)
+    out_pos = put_u8(mut out_avcc, out_pos, 0xFFu8)
+    out_pos = put_u8(mut out_avcc, out_pos, 0xE0u8 | (sps_count.to_u8() & 0x1Fu8))
+
+    // Pass 2a: emit SPS entries.
+    let emitted_sps = 0u64
+    pos = find_next_start_code(extradata, 0)
+    while pos < extradata.len() && emitted_sps < sps_count {
+        let sc = annexb_start_code_len(extradata, pos)
+        if sc == 0 {
+            break
+        }
+        let nal_start = pos + sc
+        let nal_end = find_next_start_code(extradata, nal_start)
+        let nal_len = nal_end - nal_start
+        if nal_len >= 4 && (extradata[nal_start] & 0x1Fu8) == 7u8 {
+            out_pos = put_u16_be(mut out_avcc, out_pos, nal_len.to_u32())
+            out_pos = put_bytes(mut out_avcc, out_pos, extradata[nal_start..nal_end])
+            emitted_sps += 1
+        }
+        pos = nal_end
+    }
+
+    // Emit PPS count and PPS entries.
+    out_pos = put_u8(mut out_avcc, out_pos, pps_count.to_u8())
+    let emitted_pps = 0u64
+    pos = find_next_start_code(extradata, 0)
+    while pos < extradata.len() && emitted_pps < pps_count {
+        let sc = annexb_start_code_len(extradata, pos)
+        if sc == 0 {
+            break
+        }
+        let nal_start = pos + sc
+        let nal_end = find_next_start_code(extradata, nal_start)
+        let nal_len = nal_end - nal_start
+        if nal_len > 0 && (extradata[nal_start] & 0x1Fu8) == 8u8 {
+            out_pos = put_u16_be(mut out_avcc, out_pos, nal_len.to_u32())
+            out_pos = put_bytes(mut out_avcc, out_pos, extradata[nal_start..nal_end])
+            emitted_pps += 1
+        }
+        pos = nal_end
+    }
+
+    if out_pos != total_len {
+        return -3i64
+    }
+    out_pos.to_i64()
+}
+
+/// Converts an encoded H.264 access unit packet into 4-byte big-endian
+/// length-prefixed AVCC NALUs for MP4 `mdat`. Accepts both Annex-B
+/// (`00 00 01` / `00 00 00 01`) and already-AVCC packets.
+@c_fn("bloodstream_h264_packet_to_avcc")
+pub fn bloodstream_h264_packet_to_avcc(pkt: [u8], mut out_avcc: [u8]) -> i64 {
+    if pkt.len() == 0 {
+        return 0i64
+    }
+
+    // A 4-byte Annex-B start code (`00 00 00 01`) takes precedence as Annex-B.
+    // Otherwise check for a valid AVCC length chain BEFORE checking a 3-byte
+    // `00 00 01` prefix, because valid 256..511-byte AVCC NALUs start with `00 00 01 XX`.
+    let start_sc = annexb_start_code_len(pkt, 0)
+    if start_sc != 4 && is_valid_avcc_packet(pkt) {
+        if out_avcc.len() < pkt.len() {
+            return -2i64
+        }
+        let _ = put_bytes(mut out_avcc, 0, pkt)
+        return pkt.len().to_i64()
+    }
+
+    // Skip any Annex-B leading_zero_8bits before the first start code.
+    let lead = 0u64
+    while lead < pkt.len() && annexb_start_code_len(pkt, lead) == 0 && pkt[lead] == 0u8 {
+        lead += 1
+    }
+    if lead >= pkt.len() || annexb_start_code_len(pkt, lead) == 0 {
+        return -1i64
+    }
+
+    let pos = lead
+    let out_pos = 0u64
+    while pos < pkt.len() {
+        let sc = annexb_start_code_len(pkt, pos)
+        if sc == 0 {
+            break
+        }
+        let nal_start = pos + sc
+        let nal_end = find_next_start_code(pkt, nal_start)
+        let nal_len = nal_end - nal_start
+        if nal_len > 0 {
+            if nal_len > 0xFFFF_FFFFu64 {
+                return -1i64
+            }
+            if out_avcc.len() < out_pos || out_avcc.len() - out_pos < 4 + nal_len {
+                return -2i64
+            }
+            out_pos = put_u32_be(mut out_avcc, out_pos, nal_len.to_u32())
+            out_pos = put_bytes(mut out_avcc, out_pos, pkt[nal_start..nal_end])
+        }
+        pos = nal_end
+    }
+
+    if out_pos == 0 {
+        return -1i64
+    }
+    out_pos.to_i64()
+}
+
+// --- ISOBMFF `+faststart` MP4 prefix sizing & serialization ---
+
+/// Returns a guaranteed upper-bound buffer size (in bytes) for
+/// `bloodstream_mp4_build_faststart_prefix` so the caller can allocate once
+/// with zero retries.
+@c_fn("bloodstream_mp4_header_size")
+pub fn bloodstream_mp4_header_size(
+    sample_count: u64,
+    keyframe_count: u64,
+    avcc_len: u64,
+    use_co64: u32,
+) -> u64 {
+    // Fixed upper bound (includes v1 64-bit header headroom for >13.25h streams):
+    //   ftyp(32) + moov(8) + mvhd_v1(120) + trak(8) + tkhd_v1(104)
+    //   + mdia(8) + mdhd_v1(44) + hdlr(50) + minf(8) + vmhd(20) + dinf(36)
+    //   + stbl(8) + stsd_fixed(126) + stts_hdr(16) + stss_hdr(16)
+    //   + stsc(28) + stsz_hdr(20) = 652 bytes.
+    // Plus chunk-offset + mdat header + 16-byte safety headroom.
+    let fixed_base = 652u64
+    let co_and_mdat = if use_co64 != 0 { 56u64 } else { 44u64 }
+    fixed_base + co_and_mdat + avcc_len + sample_count * 12 + keyframe_count * 4
+}
+
+priv fn write_ftyp(mut out: [u8], pos: u64) -> u64 {
+    let p = put_box_hdr(mut out, pos, 32, "ftyp")
+    p = put_bytes(mut out, p, "isom")
+    p = put_u32_be(mut out, p, 512u32)
+    p = put_bytes(mut out, p, "isom")
+    p = put_bytes(mut out, p, "iso2")
+    p = put_bytes(mut out, p, "avc1")
+    put_bytes(mut out, p, "mp41")
+}
+
+priv fn write_mvhd(mut out: [u8], pos: u64, timescale: u32, total_duration: u64, use_v1: bool) -> u64 {
+    let size = if use_v1 { 120u64 } else { 108u64 }
+    let ver = if use_v1 { 1u8 } else { 0u8 }
+    let p = put_fullbox_hdr(mut out, pos, size, "mvhd", ver, 0u32)
+    if use_v1 {
+        p = put_u64_be(mut out, p, 0u64)
+        p = put_u64_be(mut out, p, 0u64)
+        p = put_u32_be(mut out, p, timescale)
+        p = put_u64_be(mut out, p, total_duration)
+    } else {
+        p = put_u32_be(mut out, p, 0u32)
+        p = put_u32_be(mut out, p, 0u32)
+        p = put_u32_be(mut out, p, timescale)
+        p = put_u32_be(mut out, p, total_duration.to_u32())
+    }
+    p = put_u32_be(mut out, p, 0x0001_0000u32) // rate = 1.0 (16.16)
+    p = put_u16_be(mut out, p, 0x0100u32)      // volume = 1.0 (8.8)
+    p = put_zeros(mut out, p, 10)              // reserved (2 + 8)
+    p = put_unity_matrix(mut out, p)
+    p = put_zeros(mut out, p, 24)              // pre_defined[6]
+    put_u32_be(mut out, p, 2u32)               // next_track_ID = 2
+}
+
+priv fn write_tkhd(mut out: [u8], pos: u64, width: u32, height: u32, total_duration: u64, use_v1: bool) -> u64 {
+    let size = if use_v1 { 104u64 } else { 92u64 }
+    let ver = if use_v1 { 1u8 } else { 0u8 }
+    // flags = 3: Track_enabled (0x1) | Track_in_movie (0x2)
+    let p = put_fullbox_hdr(mut out, pos, size, "tkhd", ver, 3u32)
+    if use_v1 {
+        p = put_u64_be(mut out, p, 0u64)
+        p = put_u64_be(mut out, p, 0u64)
+        p = put_u32_be(mut out, p, 1u32) // track_ID = 1
+        p = put_u32_be(mut out, p, 0u32) // reserved
+        p = put_u64_be(mut out, p, total_duration)
+    } else {
+        p = put_u32_be(mut out, p, 0u32)
+        p = put_u32_be(mut out, p, 0u32)
+        p = put_u32_be(mut out, p, 1u32) // track_ID = 1
+        p = put_u32_be(mut out, p, 0u32) // reserved
+        p = put_u32_be(mut out, p, total_duration.to_u32())
+    }
+    p = put_zeros(mut out, p, 16)              // reserved(8) + layer(2) + alt_group(2) + volume(2) + reserved(2)
+    p = put_unity_matrix(mut out, p)
+    p = put_u32_be(mut out, p, width << 16)
+    put_u32_be(mut out, p, height << 16)
+}
+
+priv fn write_mdhd(mut out: [u8], pos: u64, timescale: u32, total_duration: u64, use_v1: bool) -> u64 {
+    let size = if use_v1 { 44u64 } else { 32u64 }
+    let ver = if use_v1 { 1u8 } else { 0u8 }
+    let p = put_fullbox_hdr(mut out, pos, size, "mdhd", ver, 0u32)
+    if use_v1 {
+        p = put_u64_be(mut out, p, 0u64)
+        p = put_u64_be(mut out, p, 0u64)
+        p = put_u32_be(mut out, p, timescale)
+        p = put_u64_be(mut out, p, total_duration)
+    } else {
+        p = put_u32_be(mut out, p, 0u32)
+        p = put_u32_be(mut out, p, 0u32)
+        p = put_u32_be(mut out, p, timescale)
+        p = put_u32_be(mut out, p, total_duration.to_u32())
+    }
+    p = put_u16_be(mut out, p, 0x55C4u32) // ISO-639-2/T "und"
+    put_u16_be(mut out, p, 0u32)          // pre_defined
+}
+
+priv fn write_hdlr(mut out: [u8], pos: u64) -> u64 {
+    // 8 (hdr) + 4 (vf) + 4 (pre_defined) + 4 (vide) + 12 (reserved) + 18 ("Bloodstream Video\0") = 50
+    let p = put_fullbox_hdr(mut out, pos, 50, "hdlr", 0u8, 0u32)
+    p = put_u32_be(mut out, p, 0u32)
+    p = put_bytes(mut out, p, "vide")
+    p = put_zeros(mut out, p, 12)
+    p = put_bytes(mut out, p, "Bloodstream Video")
+    put_u8(mut out, p, 0u8)
+}
+
+priv fn write_vmhd(mut out: [u8], pos: u64) -> u64 {
+    let p = put_fullbox_hdr(mut out, pos, 20, "vmhd", 0u8, 1u32)
+    put_zeros(mut out, p, 8)
+}
+
+priv fn write_dinf(mut out: [u8], pos: u64) -> u64 {
+    let p = put_box_hdr(mut out, pos, 36, "dinf")
+    p = put_fullbox_hdr(mut out, p, 28, "dref", 0u8, 0u32)
+    p = put_u32_be(mut out, p, 1u32)
+    put_fullbox_hdr(mut out, p, 12, "url ", 0u8, 1u32)
+}
+
+priv fn write_stsd(mut out: [u8], pos: u64, width: u32, height: u32, avcc: [u8]) -> u64 {
+    let avcc_box_size = 8 + avcc.len()
+    let pasp_box_size = 16u64
+    let avc1_size = 86 + avcc_box_size + pasp_box_size
+    let stsd_size = 16 + avc1_size
+
+    let p = put_fullbox_hdr(mut out, pos, stsd_size, "stsd", 0u8, 0u32)
+    p = put_u32_be(mut out, p, 1u32) // entry_count = 1
+
+    // avc1 VisualSampleEntry (86 fixed bytes + avcC + pasp)
+    p = put_box_hdr(mut out, p, avc1_size, "avc1")
+    p = put_zeros(mut out, p, 6)               // SampleEntry.reserved
+    p = put_u16_be(mut out, p, 1u32)           // data_reference_index = 1
+    p = put_zeros(mut out, p, 16)              // pre_defined(2) + reserved(2) + pre_defined[3](12)
+    p = put_u16_be(mut out, p, width)          // width
+    p = put_u16_be(mut out, p, height)         // height
+    p = put_u32_be(mut out, p, 0x0048_0000u32) // horizresolution = 72 dpi
+    p = put_u32_be(mut out, p, 0x0048_0000u32) // vertresolution = 72 dpi
+    p = put_u32_be(mut out, p, 0u32)           // reserved
+    p = put_u16_be(mut out, p, 1u32)           // frame_count = 1
+    // compressorname: 32-byte Pascal string (1 length byte + 11 ASCII + 20 NUL)
+    p = put_u8(mut out, p, 11u8)
+    p = put_bytes(mut out, p, "Bloodstream")
+    p = put_zeros(mut out, p, 20)
+    p = put_u16_be(mut out, p, 0x0018u32)      // depth = 24
+    p = put_u16_be(mut out, p, 0xFFFFu32)      // pre_defined = -1
+
+    // avcC configuration box
+    p = put_box_hdr(mut out, p, avcc_box_size, "avcC")
+    p = put_bytes(mut out, p, avcc)
+
+    // pasp square-pixel aspect ratio box (1:1)
+    p = put_box_hdr(mut out, p, pasp_box_size, "pasp")
+    p = put_u32_be(mut out, p, 1u32)
+    put_u32_be(mut out, p, 1u32)
+}
+
+priv fn write_stts(mut out: [u8], pos: u64, sample_durations: [u32], entry_count: u64) -> u64 {
+    let size = 16 + 8 * entry_count
+    let p = put_fullbox_hdr(mut out, pos, size, "stts", 0u8, 0u32)
+    p = put_u32_be(mut out, p, entry_count.to_u32())
+
+    let run_val = sample_durations[0]
+    let run_len = 1u32
+    for i in 1u64..sample_durations.len() {
+        let d = sample_durations[i]
+        if d == run_val {
+            run_len += 1
+        } else {
+            p = put_u32_be(mut out, p, run_len)
+            p = put_u32_be(mut out, p, run_val)
+            run_val = d
+            run_len = 1u32
+        }
+    }
+    p = put_u32_be(mut out, p, run_len)
+    put_u32_be(mut out, p, run_val)
+}
+
+priv fn write_stss(mut out: [u8], pos: u64, sample_flags: [u32], keyframe_count: u64) -> u64 {
+    let size = 16 + 4 * keyframe_count
+    let p = put_fullbox_hdr(mut out, pos, size, "stss", 0u8, 0u32)
+    p = put_u32_be(mut out, p, keyframe_count.to_u32())
+    for i in 0u64..sample_flags.len() {
+        if (sample_flags[i] & 1u32) != 0 {
+            p = put_u32_be(mut out, p, (i + 1).to_u32())
+        }
+    }
+    p
+}
+
+priv fn write_stsc(mut out: [u8], pos: u64, sample_count: u64) -> u64 {
+    let p = put_fullbox_hdr(mut out, pos, 28, "stsc", 0u8, 0u32)
+    p = put_u32_be(mut out, p, 1u32)
+    p = put_u32_be(mut out, p, 1u32)
+    p = put_u32_be(mut out, p, sample_count.to_u32())
+    put_u32_be(mut out, p, 1u32)
+}
+
+priv fn write_stsz(mut out: [u8], pos: u64, sample_sizes: [u32]) -> u64 {
+    let size = 20 + 4 * sample_sizes.len()
+    let p = put_fullbox_hdr(mut out, pos, size, "stsz", 0u8, 0u32)
+    p = put_u32_be(mut out, p, 0u32)
+    p = put_u32_be(mut out, p, sample_sizes.len().to_u32())
+    for i in 0u64..sample_sizes.len() {
+        p = put_u32_be(mut out, p, sample_sizes[i])
+    }
+    p
+}
+
+/// Builds a complete ISOBMFF `+faststart` MP4 prefix (`ftyp` + `moov` + `mdat`
+/// box header) whose `stco` / `co64` chunk offset points to the exact byte
+/// offset where the `mdat` payload starts (equal to the returned prefix length).
+/// Returns prefix byte length (> 0), or negative on invalid arguments / buffer
+/// overflow.
+@c_fn("bloodstream_mp4_build_faststart_prefix")
+pub fn bloodstream_mp4_build_faststart_prefix(
+    width: u32,
+    height: u32,
+    timescale: u32,
+    avcc: [u8],
+    sample_sizes: [u32],
+    sample_durations: [u32],
+    sample_flags: [u32],
+    mdat_payload_bytes: u64,
+    mut out_buf: [u8],
+) -> i64 {
+    let sample_count = sample_sizes.len()
+    if width == 0 || height == 0 || width > 65535 || height > 65535 || timescale == 0 {
+        return -1i64
+    }
+    if avcc.len() < 7 || sample_count == 0 || sample_count > 0xFFFF_FFFFu64 {
+        return -1i64
+    }
+    if sample_durations.len() != sample_count || sample_flags.len() != sample_count {
+        return -1i64
+    }
+    if mdat_payload_bytes > 0xFFFF_FFFF_FFFF_FFEFu64 {
+        return -1i64
+    }
+
+    // Gather total duration, run-length stts entry count, and keyframe count.
+    let total_duration = 0u64
+    let stts_entries = 1u64
+    let prev_dur = sample_durations[0]
+    let keyframe_count = 0u64
+    for i in 0u64..sample_count {
+        let d = sample_durations[i]
+        total_duration += d.to_u64()
+        if i > 0 && d != prev_dur {
+            stts_entries += 1
+            prev_dur = d
+        }
+        if (sample_flags[i] & 1u32) != 0 {
+            keyframe_count += 1
+        }
+    }
+
+    let use_v1 = total_duration > 0xFFFF_FFFFu64
+    let mdat_ext = mdat_payload_bytes > 0xFFFF_FFF7u64
+    let mdat_hdr_size = if mdat_ext { 16u64 } else { 8u64 }
+
+    let ftyp_size = 32u64
+    let mvhd_size = if use_v1 { 120u64 } else { 108u64 }
+    let tkhd_size = if use_v1 { 104u64 } else { 92u64 }
+    let mdhd_size = if use_v1 { 44u64 } else { 32u64 }
+    let hdlr_size = 50u64
+    let vmhd_size = 20u64
+    let dinf_size = 36u64
+    let stsd_size = 126u64 + avcc.len()
+    let stts_size = 16u64 + 8u64 * stts_entries
+    let emit_stss = keyframe_count < sample_count
+    let stss_size = if emit_stss { 16u64 + 4u64 * keyframe_count } else { 0u64 }
+    let stsc_size = 28u64
+    let stsz_size = 20u64 + 4u64 * sample_count
+
+    let stbl_base = 8u64 + stsd_size + stts_size + stss_size + stsc_size + stsz_size
+    let prefix_stco = ftyp_size
+        + 8u64 + mvhd_size
+        + 8u64 + tkhd_size
+        + 8u64 + mdhd_size + hdlr_size
+        + 8u64 + vmhd_size + dinf_size
+        + stbl_base + 20u64
+        + mdat_hdr_size
+
+    let use_co64 = prefix_stco > 0xFFFF_FFFFu64 || mdat_payload_bytes > 0xFFFF_0000u64
+    let co_size = if use_co64 { 24u64 } else { 20u64 }
+
+    let stbl_size = stbl_base + co_size
+    let minf_size = 8u64 + vmhd_size + dinf_size + stbl_size
+    let mdia_size = 8u64 + mdhd_size + hdlr_size + minf_size
+    let trak_size = 8u64 + tkhd_size + mdia_size
+    let moov_size = 8u64 + mvhd_size + trak_size
+    let prefix_len = ftyp_size + moov_size + mdat_hdr_size
+
+    if moov_size > 0xFFFF_FFFFu64 {
+        return -1i64
+    }
+    if out_buf.len() < prefix_len {
+        return -2i64
+    }
+
+    // Write ftyp + moov hierarchy + mdat header.
+    let p = write_ftyp(mut out_buf, 0)
+    p = put_box_hdr(mut out_buf, p, moov_size, "moov")
+    p = write_mvhd(mut out_buf, p, timescale, total_duration, use_v1)
+    p = put_box_hdr(mut out_buf, p, trak_size, "trak")
+    p = write_tkhd(mut out_buf, p, width, height, total_duration, use_v1)
+    p = put_box_hdr(mut out_buf, p, mdia_size, "mdia")
+    p = write_mdhd(mut out_buf, p, timescale, total_duration, use_v1)
+    p = write_hdlr(mut out_buf, p)
+    p = put_box_hdr(mut out_buf, p, minf_size, "minf")
+    p = write_vmhd(mut out_buf, p)
+    p = write_dinf(mut out_buf, p)
+    p = put_box_hdr(mut out_buf, p, stbl_size, "stbl")
+    p = write_stsd(mut out_buf, p, width, height, avcc)
+    p = write_stts(mut out_buf, p, sample_durations, stts_entries)
+    if emit_stss {
+        p = write_stss(mut out_buf, p, sample_flags, keyframe_count)
+    }
+    p = write_stsc(mut out_buf, p, sample_count)
+    p = write_stsz(mut out_buf, p, sample_sizes)
+
+    if use_co64 {
+        p = put_fullbox_hdr(mut out_buf, p, 24, "co64", 0u8, 0u32)
+        p = put_u32_be(mut out_buf, p, 1u32)
+        p = put_u64_be(mut out_buf, p, prefix_len)
+    } else {
+        p = put_fullbox_hdr(mut out_buf, p, 20, "stco", 0u8, 0u32)
+        p = put_u32_be(mut out_buf, p, 1u32)
+        p = put_u32_be(mut out_buf, p, prefix_len.to_u32())
+    }
+
+    if mdat_ext {
+        p = put_u32_be(mut out_buf, p, 1u32)
+        p = put_bytes(mut out_buf, p, "mdat")
+        p = put_u64_be(mut out_buf, p, 16u64 + mdat_payload_bytes)
+    } else {
+        p = put_u32_be(mut out_buf, p, (8u64 + mdat_payload_bytes).to_u32())
+        p = put_bytes(mut out_buf, p, "mdat")
+    }
+
+    if p != prefix_len {
+        return -3i64
+    }
+    prefix_len.to_i64()
+}
+
+// --- Tests ---
+
+priv fn test_read_u64_be(src: [u8], pos: u64) -> u64 {
+    let hi = read_u32_be(src, pos).to_u64()
+    let lo = read_u32_be(src, pos + 4).to_u64()
+    (hi << 32) | lo
+}
+
+priv fn test_eq_fourcc(src: [u8], pos: u64, tag: [u8]) -> bool {
+    src[pos] == tag[0] && src[pos + 1] == tag[1] && src[pos + 2] == tag[2] && src[pos + 3] == tag[3]
+}
+
+test "bloodstream_h264_build_avcc converts Annex-B SPS+PPS and passes through existing AVCC" {
+    // Synthetic Annex-B extradata: 4-byte start code + 6-byte SPS + 3-byte start code + 4-byte PPS.
+    let annexb = [
+        0x00u8, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x1E, 0xAC, 0xD9,
+        0x00, 0x00, 0x01, 0x68, 0xEE, 0x3C, 0xB0,
+    ]
+    let out = [0u8; 64]
+    let n = bloodstream_h264_build_avcc(annexb, mut out)
+    // 6 header + (2 + 6) SPS + 1 pps_count + (2 + 4) PPS = 21 bytes
+    assert n == 21
+    assert out[0] == 0x01u8 // configurationVersion
+    assert out[1] == 0x64u8 // profile_idc (High)
+    assert out[2] == 0x00u8 // profile_compatibility
+    assert out[3] == 0x1Eu8 // level_idc (3.0)
+    assert out[4] == 0xFFu8 // lengthSizeMinusOne = 3 (4-byte lengths)
+    assert out[5] == 0xE1u8 // 1 SPS
+    assert out[6] == 0x00u8 && out[7] == 0x06u8 // SPS length = 6
+    assert out[8] == 0x67u8 && out[13] == 0xD9u8
+    assert out[14] == 0x01u8 // 1 PPS
+    assert out[15] == 0x00u8 && out[16] == 0x04u8 // PPS length = 4
+    assert out[17] == 0x68u8 && out[20] == 0xB0u8
+
+    // Pass-through when already AVCC (starts with 0x01, len >= 7).
+    let out2 = [0u8; 64]
+    let n2 = bloodstream_h264_build_avcc(out[0..21], mut out2)
+    assert n2 == 21
+    for i in 0u64..21 {
+        assert out2[i] == out[i]
+    }
+
+    // Buffer too small and missing PPS fail cleanly.
+    let tiny = [0u8; 10]
+    assert bloodstream_h264_build_avcc(annexb, mut tiny) < 0
+    assert bloodstream_h264_build_avcc(annexb[0..10], mut out) < 0
+}
+
+test "bloodstream_h264_packet_to_avcc converts mixed 3/4-byte Annex-B and preserves AVCC" {
+    // Multi-NALU IDR packet: 4-byte SC + SEI (3B) + 3-byte SC + IDR slice (5B) + 4-byte SC + slice (2B).
+    let annexb_pkt = [
+        0x00u8, 0x00, 0x00, 0x01, 0x06, 0x05, 0xAA,
+        0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xA0,
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x99,
+    ]
+    let out = [0u8; 64]
+    let n = bloodstream_h264_packet_to_avcc(annexb_pkt, mut out)
+    // (4+3) + (4+5) + (4+2) = 22 bytes
+    assert n == 22
+    assert read_u32_be(out, 0) == 3u32
+    assert out[4] == 0x06u8 && out[5] == 0x05u8 && out[6] == 0xAAu8
+    assert read_u32_be(out, 7) == 5u32
+    assert out[11] == 0x65u8 && out[15] == 0xA0u8
+    assert read_u32_be(out, 16) == 2u32
+    assert out[20] == 0x65u8 && out[21] == 0x99u8
+
+    // Pass-through AVCC packet (including a 260-byte NALU whose 4-byte BE length starts with 00 00 01 04!).
+    let avcc_260 = [0u8; 264]
+    avcc_260[0] = 0x00u8
+    avcc_260[1] = 0x00u8
+    avcc_260[2] = 0x01u8
+    avcc_260[3] = 0x04u8 // length = 260
+    avcc_260[4] = 0x41u8 // non-IDR slice header
+    avcc_260[263] = 0x5Au8
+    let out_260 = [0u8; 264]
+    let n_260 = bloodstream_h264_packet_to_avcc(avcc_260, mut out_260)
+    assert n_260 == 264
+    assert read_u32_be(out_260, 0) == 260u32
+    assert out_260[4] == 0x41u8 && out_260[263] == 0x5Au8
+
+    // Multi-NALU AVCC pass-through.
+    let out_pass = [0u8; 64]
+    let n_pass = bloodstream_h264_packet_to_avcc(out[0..22], mut out_pass)
+    assert n_pass == 22
+    for i in 0u64..22 {
+        assert out_pass[i] == out[i]
+    }
+
+    // Buffer overflow returns negative.
+    let small = [0u8; 10]
+    assert bloodstream_h264_packet_to_avcc(annexb_pkt, mut small) < 0
+}
+
+test "bloodstream_mp4_build_faststart_prefix walks every box and matches stco to exact prefix_len" {
+    let annexb = [
+        0x00u8, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x40,
+        0x00, 0x00, 0x01, 0x68, 0xCE, 0x38, 0x80,
+    ]
+    let avcc_buf = [0u8; 64]
+    let avcc_len = bloodstream_h264_build_avcc(annexb, mut avcc_buf)
+    assert avcc_len == 21
+
+    // 5 synthetic samples: 2 keyframes (indices 0, 3 => 1-based 1, 4), 3 P-frames.
+    let sizes = [1200u32, 420u32, 380u32, 1150u32, 350u32]
+    let durations = [3000u32, 3000u32, 3000u32, 6000u32, 3000u32]
+    let flags = [1u32, 0u32, 0u32, 1u32, 0u32]
+    let mdat_payload = 3500u64
+
+    let bound = bloodstream_mp4_header_size(5, 2, avcc_len.to_u64(), 0)
+    assert bound <= 2048
+    let buf = [0u8; 2048]
+    let prefix_i64 = bloodstream_mp4_build_faststart_prefix(
+        1280,
+        720,
+        90000,
+        avcc_buf[0..avcc_len.to_u64()],
+        sizes,
+        durations,
+        flags,
+        mdat_payload,
+        mut buf[0..bound],
+    )
+    assert prefix_i64 > 0
+    let prefix_len = prefix_i64.to_u64()
+    assert prefix_len <= bound
+
+    // 1. Top-level: ftyp at offset 0 -> moov -> mdat (+faststart order).
+    let ftyp_size = read_u32_be(buf, 0).to_u64()
+    assert ftyp_size == 32
+    assert test_eq_fourcc(buf, 4, "ftyp")
+    assert test_eq_fourcc(buf, 8, "isom")
+    assert read_u32_be(buf, 12) == 512u32
+    assert test_eq_fourcc(buf, 24, "avc1")
+
+    let moov_off = ftyp_size
+    let moov_size = read_u32_be(buf, moov_off).to_u64()
+    assert test_eq_fourcc(buf, moov_off + 4, "moov")
+
+    let mdat_off = moov_off + moov_size
+    assert mdat_off + 8 == prefix_len
+    assert read_u32_be(buf, mdat_off).to_u64() == 8 + mdat_payload
+    assert test_eq_fourcc(buf, mdat_off + 4, "mdat")
+
+    // 2. Walk moov children: mvhd + trak.
+    let mvhd_off = moov_off + 8
+    let mvhd_size = read_u32_be(buf, mvhd_off).to_u64()
+    assert mvhd_size == 108
+    assert test_eq_fourcc(buf, mvhd_off + 4, "mvhd")
+    assert read_u32_be(buf, mvhd_off + 20) == 90000u32
+    assert read_u32_be(buf, mvhd_off + 24) == 18000u32 // 3000+3000+3000+6000+3000
+    assert read_u32_be(buf, mvhd_off + 104) == 2u32
+
+    let trak_off = mvhd_off + mvhd_size
+    let trak_size = read_u32_be(buf, trak_off).to_u64()
+    assert test_eq_fourcc(buf, trak_off + 4, "trak")
+    assert trak_off + trak_size == moov_off + moov_size
+
+    // 3. Walk trak children: tkhd + mdia.
+    let tkhd_off = trak_off + 8
+    let tkhd_size = read_u32_be(buf, tkhd_off).to_u64()
+    assert tkhd_size == 92
+    assert test_eq_fourcc(buf, tkhd_off + 4, "tkhd")
+    assert read_u32_be(buf, tkhd_off + 8) == 3u32 // version=0, flags=3
+    assert read_u32_be(buf, tkhd_off + 84) == (1280u32 << 16)
+    assert read_u32_be(buf, tkhd_off + 88) == (720u32 << 16)
+
+    let mdia_off = tkhd_off + tkhd_size
+    let mdia_size = read_u32_be(buf, mdia_off).to_u64()
+    assert test_eq_fourcc(buf, mdia_off + 4, "mdia")
+    assert mdia_off + mdia_size == trak_off + trak_size
+
+    // 4. Walk mdia children: mdhd + hdlr + minf.
+    let mdhd_off = mdia_off + 8
+    let mdhd_size = read_u32_be(buf, mdhd_off).to_u64()
+    assert mdhd_size == 32
+    assert test_eq_fourcc(buf, mdhd_off + 4, "mdhd")
+    assert read_u32_be(buf, mdhd_off + 20) == 90000u32
+    assert read_u32_be(buf, mdhd_off + 24) == 18000u32
+
+    let hdlr_off = mdhd_off + mdhd_size
+    let hdlr_size = read_u32_be(buf, hdlr_off).to_u64()
+    assert hdlr_size == 50
+    assert test_eq_fourcc(buf, hdlr_off + 4, "hdlr")
+    assert test_eq_fourcc(buf, hdlr_off + 16, "vide")
+
+    let minf_off = hdlr_off + hdlr_size
+    let minf_size = read_u32_be(buf, minf_off).to_u64()
+    assert test_eq_fourcc(buf, minf_off + 4, "minf")
+    assert minf_off + minf_size == mdia_off + mdia_size
+
+    // 5. Walk minf children: vmhd + dinf + stbl.
+    let vmhd_off = minf_off + 8
+    let vmhd_size = read_u32_be(buf, vmhd_off).to_u64()
+    assert vmhd_size == 20
+    assert test_eq_fourcc(buf, vmhd_off + 4, "vmhd")
+    assert read_u32_be(buf, vmhd_off + 8) == 1u32
+
+    let dinf_off = vmhd_off + vmhd_size
+    let dinf_size = read_u32_be(buf, dinf_off).to_u64()
+    assert dinf_size == 36
+    assert test_eq_fourcc(buf, dinf_off + 4, "dinf")
+    assert test_eq_fourcc(buf, dinf_off + 12, "dref")
+    assert test_eq_fourcc(buf, dinf_off + 28, "url ")
+
+    let stbl_off = dinf_off + dinf_size
+    let stbl_size = read_u32_be(buf, stbl_off).to_u64()
+    assert test_eq_fourcc(buf, stbl_off + 4, "stbl")
+    assert stbl_off + stbl_size == minf_off + minf_size
+
+    // 6. Walk stbl children: stsd -> avc1 -> avcC/pasp, stts, stss, stsc, stsz, stco.
+    let stsd_off = stbl_off + 8
+    let stsd_size = read_u32_be(buf, stsd_off).to_u64()
+    assert test_eq_fourcc(buf, stsd_off + 4, "stsd")
+    let avc1_off = stsd_off + 16
+    let avc1_size = read_u32_be(buf, avc1_off).to_u64()
+    assert test_eq_fourcc(buf, avc1_off + 4, "avc1")
+    assert avc1_off + avc1_size == stsd_off + stsd_size
+    let avcc_box_off = avc1_off + 86
+    let avcc_box_size = read_u32_be(buf, avcc_box_off).to_u64()
+    assert test_eq_fourcc(buf, avcc_box_off + 4, "avcC")
+    assert avcc_box_size == 8 + avcc_len.to_u64()
+    let pasp_off = avcc_box_off + avcc_box_size
+    assert read_u32_be(buf, pasp_off) == 16u32
+    assert test_eq_fourcc(buf, pasp_off + 4, "pasp")
+    assert pasp_off + 16 == avc1_off + avc1_size
+
+    let stts_off = stsd_off + stsd_size
+    let stts_size = read_u32_be(buf, stts_off).to_u64()
+    assert test_eq_fourcc(buf, stts_off + 4, "stts")
+    // Runs: (3, 3000), (1, 6000), (1, 3000) => 3 entries => 16 + 24 = 40 bytes.
+    assert stts_size == 40
+    assert read_u32_be(buf, stts_off + 12) == 3u32
+    assert read_u32_be(buf, stts_off + 16) == 3u32 && read_u32_be(buf, stts_off + 20) == 3000u32
+    assert read_u32_be(buf, stts_off + 24) == 1u32 && read_u32_be(buf, stts_off + 28) == 6000u32
+    assert read_u32_be(buf, stts_off + 32) == 1u32 && read_u32_be(buf, stts_off + 36) == 3000u32
+
+    let stss_off = stts_off + stts_size
+    let stss_size = read_u32_be(buf, stss_off).to_u64()
+    assert test_eq_fourcc(buf, stss_off + 4, "stss")
+    assert stss_size == 24
+    assert read_u32_be(buf, stss_off + 12) == 2u32
+    assert read_u32_be(buf, stss_off + 16) == 1u32
+    assert read_u32_be(buf, stss_off + 20) == 4u32
+
+    let stsc_off = stss_off + stss_size
+    let stsc_size = read_u32_be(buf, stsc_off).to_u64()
+    assert stsc_size == 28
+    assert test_eq_fourcc(buf, stsc_off + 4, "stsc")
+    assert read_u32_be(buf, stsc_off + 20) == 5u32
+
+    let stsz_off = stsc_off + stsc_size
+    let stsz_size = read_u32_be(buf, stsz_off).to_u64()
+    assert stsz_size == 40
+    assert test_eq_fourcc(buf, stsz_off + 4, "stsz")
+    assert read_u32_be(buf, stsz_off + 16) == 5u32
+    assert read_u32_be(buf, stsz_off + 20) == 1200u32
+    assert read_u32_be(buf, stsz_off + 36) == 350u32
+
+    let stco_off = stsz_off + stsz_size
+    let stco_size = read_u32_be(buf, stco_off).to_u64()
+    assert stco_size == 20
+    assert test_eq_fourcc(buf, stco_off + 4, "stco")
+    assert stco_off + stco_size == stbl_off + stbl_size
+    // CRITICAL INVARIANT: stco chunk offset MUST equal exact returned prefix_len!
+    assert read_u32_be(buf, stco_off + 16).to_u64() == prefix_len
+}
+
+test "bloodstream_mp4_build_faststart_prefix uses co64 and 64-bit mdat header above 4 GiB" {
+    let avcc = [
+        0x01u8, 0x64, 0x00, 0x1E, 0xFF, 0xE1,
+        0x00, 0x04, 0x67, 0x64, 0x00, 0x1E,
+        0x01, 0x00, 0x02, 0x68, 0xEE,
+    ]
+    let sizes = [512u32, 256u32]
+    let durations = [3000u32, 3000u32]
+    let flags = [1u32, 0u32]
+    let big_mdat = 0x1_0000_0100u64 // > 4 GiB
+
+    let bound = bloodstream_mp4_header_size(2, 1, avcc.len(), 1)
+    assert bound <= 2048
+    let buf = [0u8; 2048]
+    let prefix_i64 = bloodstream_mp4_build_faststart_prefix(
+        1920,
+        1080,
+        90000,
+        avcc,
+        sizes,
+        durations,
+        flags,
+        big_mdat,
+        mut buf[0..bound],
+    )
+    assert prefix_i64 > 0
+    let prefix_len = prefix_i64.to_u64()
+    assert prefix_len <= bound
+
+    // ftyp(32) -> moov -> 16-byte extended mdat header.
+    let moov_size = read_u32_be(buf, 32).to_u64()
+    let mdat_off = 32 + moov_size
+    assert mdat_off + 16 == prefix_len
+    assert read_u32_be(buf, mdat_off) == 1u32
+    assert test_eq_fourcc(buf, mdat_off + 4, "mdat")
+    assert test_read_u64_be(buf, mdat_off + 8) == 16 + big_mdat
+
+    // co64 is the last box inside moov (24 bytes immediately before mdat).
+    let co64_off = mdat_off - 24
+    assert read_u32_be(buf, co64_off) == 24u32
+    assert test_eq_fourcc(buf, co64_off + 4, "co64")
+    assert read_u32_be(buf, co64_off + 12) == 1u32
+    assert test_read_u64_be(buf, co64_off + 16) == prefix_len
+}
+
+test "bloodstream_mp4_build_faststart_prefix handles all-intra, 64-bit durations, and invalid args" {
+    let avcc = [
+        0x01u8, 0x64, 0x00, 0x1E, 0xFF, 0xE1,
+        0x00, 0x04, 0x67, 0x64, 0x00, 0x1E,
+        0x01, 0x00, 0x02, 0x68, 0xEE,
+    ]
+    // All-keyframe stream with total duration > u32::MAX triggers v1 headers and omits stss.
+    let sizes = [400u32, 400u32]
+    let durations = [0x9000_0000u32, 0x9000_0000u32]
+    let flags = [1u32, 1u32]
+    let bound = bloodstream_mp4_header_size(2, 2, avcc.len(), 0)
+    let buf = [0u8; 2048]
+    let prefix_i64 = bloodstream_mp4_build_faststart_prefix(
+        640, 480, 90000, avcc, sizes, durations, flags, 800u64, mut buf[0..bound],
+    )
+    assert prefix_i64 > 0
+    let prefix_len = prefix_i64.to_u64()
+    assert prefix_len <= bound
+
+    // mvhd is version 1 (120 bytes) with 64-bit total duration 0x1_2000_0000.
+    let mvhd_off = 40u64
+    assert read_u32_be(buf, mvhd_off) == 120u32
+    assert test_eq_fourcc(buf, mvhd_off + 4, "mvhd")
+    assert buf[mvhd_off + 8] == 1u8
+    assert test_read_u64_be(buf, mvhd_off + 32) == 0x1_2000_0000u64
+
+    // stco immediately precedes mdat and equals prefix_len.
+    let moov_size = read_u32_be(buf, 32).to_u64()
+    let mdat_off = 32 + moov_size
+    assert mdat_off + 8 == prefix_len
+    let stco_off = mdat_off - 20
+    assert test_eq_fourcc(buf, stco_off + 4, "stco")
+    assert read_u32_be(buf, stco_off + 16).to_u64() == prefix_len
+
+    // Invalid inputs return negative error codes.
+    assert bloodstream_mp4_build_faststart_prefix(0, 480, 90000, avcc, sizes, durations, flags, 800, mut buf) < 0
+    assert bloodstream_mp4_build_faststart_prefix(640, 0, 90000, avcc, sizes, durations, flags, 800, mut buf) < 0
+    assert bloodstream_mp4_build_faststart_prefix(640, 480, 0, avcc, sizes, durations, flags, 800, mut buf) < 0
+    assert bloodstream_mp4_build_faststart_prefix(640, 480, 90000, avcc[0..4], sizes, durations, flags, 800, mut buf) < 0
+    assert bloodstream_mp4_build_faststart_prefix(640, 480, 90000, avcc, sizes, durations[0..1], flags, 800, mut buf) < 0
+    assert bloodstream_mp4_build_faststart_prefix(640, 480, 90000, avcc, sizes, durations, flags, 800, mut buf[0..100]) < 0
+}
