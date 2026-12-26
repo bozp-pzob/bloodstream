@@ -1,0 +1,4509 @@
+namespace bloodstream
+
+// Pure-Blood, 100% Bit-Exact ITU-T H.264 (Baseline, Main, and High Profile)
+// Full-Frame, Macroblock, and Decoded Picture Buffer (DPB) Decoder (`h264_decode.blood`).
+//
+// Zero C / libavcodec dependencies. Built on `h264_bitstream.blood` and `h264_recon.blood`:
+//   - Full DPB management: POC Types 0/1/2, P/B Reference Picture List construction &
+//     modification (0/1/2), IDR flushing, sliding-window & adaptive MMCO (ops 1..6),
+//     strict ascending-POC display reordering, mid-stream resolution switch handling.
+//   - Complete CAVLC & CABAC Macroblock decoding across I, P, and B slices:
+//     I_4x4, High Profile I_8x8 (with ref filtering), I_16x16, I_PCM, Chroma 8x8;
+//     P_Skip, P_16x16/16x8/8x16, P_8x8/P_8x8ref0 (8x8/8x4/4x8/4x4);
+//     B_Skip, B_Direct_16x16 & B_Direct_8x8 (Spatial with colZeroFlag & Temporal POC-scaled),
+//     B_L0/L1/Bi 16x16/16x8/8x16, B_8x8 (all 13 sub-MB types);
+//     High Profile 8x8 Inter/Intra transforms, default/explicit/implicit weighted prediction.
+//   - Full Section 8.7 in-loop deblocking filter (bS 0..4, B-slice swapped ref/MV check,
+//     8x8 transform internal-edge skip, slice-boundary idc=2 handling).
+
+// ============================================================================
+// 1. Constants, Lookup Tables & Public/Internal Data Structures
+// ============================================================================
+
+priv const DEC_MAX_DPB_SLOTS: u64 = 24u64
+priv const DEC_MAX_SPS: u64 = 32u64
+priv const DEC_MAX_PPS: u64 = 256u64
+
+// Macroblock Z-order (blk_idx 0..15) -> (bx, by) in 4x4 units.
+priv const DEC_BLK4_X: [u32; 16] = [
+    0u32, 1u32, 0u32, 1u32,
+    2u32, 3u32, 2u32, 3u32,
+    0u32, 1u32, 0u32, 1u32,
+    2u32, 3u32, 2u32, 3u32,
+]
+
+priv const DEC_BLK4_Y: [u32; 16] = [
+    0u32, 0u32, 1u32, 1u32,
+    0u32, 0u32, 1u32, 1u32,
+    2u32, 2u32, 3u32, 3u32,
+    2u32, 2u32, 3u32, 3u32,
+]
+
+// Raster (by*4 + bx) -> Z-order blk_idx (0..15).
+priv const DEC_RASTER_TO_Z4: [u32; 16] = [
+    0u32, 1u32, 4u32, 5u32,
+    2u32, 3u32, 6u32, 7u32,
+    8u32, 9u32, 12u32, 13u32,
+    10u32, 11u32, 14u32, 15u32,
+]
+
+// Inter prediction direction flags (bitmask: 1=L0, 2=L1, 3=Bi).
+priv const DEC_PRED_NONE: u32 = 0u32
+priv const DEC_PRED_L0: u32 = 1u32
+priv const DEC_PRED_L1: u32 = 2u32
+priv const DEC_PRED_BI: u32 = 3u32
+
+// B-slice mb_type (4..21) partition 0 and partition 1 directions.
+priv const DEC_B_PART0_DIR: [u32; 18] = [
+    1u32, 1u32, 2u32, 2u32, 1u32, 1u32, 2u32, 2u32, 1u32, 1u32, 2u32, 2u32, 3u32, 3u32, 3u32, 3u32, 3u32, 3u32,
+]
+
+priv const DEC_B_PART1_DIR: [u32; 18] = [
+    1u32, 1u32, 2u32, 2u32, 2u32, 2u32, 1u32, 1u32, 3u32, 3u32, 3u32, 3u32, 1u32, 1u32, 2u32, 2u32, 3u32, 3u32,
+]
+
+// B-slice sub_mb_type (0..12): direction (0=Direct, 1=L0, 2=L1, 3=Bi), part width/height in 4x4 units.
+priv const DEC_B_SUB_DIR: [u32; 13] = [
+    0u32, 1u32, 2u32, 3u32, 1u32, 1u32, 2u32, 2u32, 3u32, 3u32, 1u32, 2u32, 3u32,
+]
+
+priv const DEC_B_SUB_BW4: [u32; 13] = [
+    2u32, 2u32, 2u32, 2u32, 2u32, 1u32, 2u32, 1u32, 2u32, 1u32, 1u32, 1u32, 1u32,
+]
+
+priv const DEC_B_SUB_BH4: [u32; 13] = [
+    2u32, 2u32, 2u32, 2u32, 1u32, 2u32, 1u32, 2u32, 1u32, 2u32, 1u32, 1u32, 1u32,
+]
+
+/// Decoded, cropped YUV420P picture emitted in display (POC) order.
+pub struct H264Frame {
+    pub width: u32
+    pub height: u32
+    pub mb_w: u32
+    pub mb_h: u32
+    pub stride_y: u64
+    pub stride_uv: u64
+    pub y: Vec<u8>
+    pub u: Vec<u8>
+    pub v: Vec<u8>
+    pub pts_us: i64
+    pub poc: i32
+    pub frame_num: u32
+    pub pic_num: i32
+    pub long_term_frame_idx: i32
+    pub is_reference: bool
+    pub is_long_term: bool
+    pub output_needed: bool
+    pub full_range: bool
+}
+
+/// Internal DPB picture holding full coded macroblock-aligned planes and per-4x4
+/// co-located motion/reference metadata for B-Direct spatial/temporal prediction.
+priv struct DpbPic {
+    in_use: bool
+    pic_id: i32
+    decode_order: u64
+    width: u32
+    height: u32
+    crop_left: u32
+    crop_top: u32
+    mb_w: u32
+    mb_h: u32
+    stride_y: u64
+    stride_uv: u64
+    y: Vec<u8>
+    u: Vec<u8>
+    v: Vec<u8>
+    pts_us: i64
+    poc: i32
+    frame_num: u32
+    pic_num: i32
+    long_term_frame_idx: i32
+    is_reference: bool
+    is_long_term: bool
+    output_needed: bool
+    full_range: bool
+    col_mv_l0_x: Vec<i16>
+    col_mv_l0_y: Vec<i16>
+    col_mv_l1_x: Vec<i16>
+    col_mv_l1_y: Vec<i16>
+    col_ref_l0: Vec<i8>
+    col_ref_l1: Vec<i8>
+    col_ref_poc_l0: Vec<i32>
+    col_ref_poc_l1: Vec<i32>
+    col_ref_lt_l0: Vec<u8>
+    col_ref_lt_l1: Vec<u8>
+}
+
+/// Cached raster-order scaling lists for a parsed PPS (converted from zig-zag scan order).
+priv struct PpsScalingRaster {
+    valid: bool
+    s4: [[u8; 16]; 6]
+    s8: [[u8; 64]; 2]
+}
+
+/// Per-picture active reconstruction state (reallocated only on resolution change).
+priv struct PicState {
+    active: bool
+    pic_id: i32
+    sps_id: u32
+    pps_id: u32
+    mb_w: u32
+    mb_h: u32
+    width: u32
+    height: u32
+    crop_left: u32
+    crop_top: u32
+    full_range: bool
+    stride_y: u64
+    stride_uv: u64
+    pts_us: i64
+    poc: i32
+    frame_num: u32
+    nal_ref_idc: u32
+    is_idr: bool
+    no_output_of_prior_pics: bool
+    long_term_reference_flag: bool
+    adaptive_marking: bool
+    mmco_ops: Vec<H264MmcoOp>
+    pic_order_cnt_msb: i32
+    pic_order_cnt_lsb: u32
+    frame_num_offset: i32
+    y: Vec<u8>
+    u: Vec<u8>
+    v: Vec<u8>
+    // Per-MB state (len = mb_w * mb_h)
+    mb_slice_id: Vec<i32>
+    mb_is_intra: Vec<u8>
+    mb_is_i_nxn: Vec<u8>
+    mb_is_i16x16: Vec<u8>
+    mb_is_pcm: Vec<u8>
+    mb_is_skip: Vec<u8>
+    mb_is_direct16: Vec<u8>
+    mb_transform_8x8: Vec<u8>
+    mb_cbp: Vec<u8>
+    mb_qp_y: Vec<i32>
+    mb_chroma_mode: Vec<u8>
+    mb_cbf_luma_dc: Vec<u8>
+    mb_cbf_cb_dc: Vec<u8>
+    mb_cbf_cr_dc: Vec<u8>
+    mb_deblock_idc: Vec<u8>
+    mb_alpha_off: Vec<i32>
+    mb_beta_off: Vec<i32>
+    // Per-4x4 luma block state (len = mb_w*4 * mb_h*4)
+    intra4x4_mode: Vec<u8>
+    nz_y: Vec<u8>
+    cbf_y: Vec<u8>
+    mv_l0_x: Vec<i32>
+    mv_l0_y: Vec<i32>
+    mv_l1_x: Vec<i32>
+    mv_l1_y: Vec<i32>
+    mvd_l0_x: Vec<i32>
+    mvd_l0_y: Vec<i32>
+    mvd_l1_x: Vec<i32>
+    mvd_l1_y: Vec<i32>
+    ref_l0: Vec<i8>
+    ref_l1: Vec<i8>
+    ref_pic_id_l0: Vec<i32>
+    ref_pic_id_l1: Vec<i32>
+    ref_poc_l0: Vec<i32>
+    ref_poc_l1: Vec<i32>
+    ref_lt_l0: Vec<u8>
+    ref_lt_l1: Vec<u8>
+    blk_is_direct: Vec<u8>
+    // Per-4x4 chroma block state (len = mb_w*2 * mb_h*2)
+    nz_cb: Vec<u8>
+    nz_cr: Vec<u8>
+    cbf_cb: Vec<u8>
+    cbf_cr: Vec<u8>
+    next_slice_id: i32
+}
+
+/// Active slice reference lists (slot indices into `H264Decoder.dpb`).
+priv struct SliceRefLists {
+    l0_slots: [i32; 32]
+    l0_len: u32
+    l1_slots: [i32; 32]
+    l1_len: u32
+}
+
+/// Pure-Blood ITU-T H.264 (Baseline / Main / High Profile) Decoder.
+pub struct H264Decoder {
+    priv nal_len_size: u32
+    priv sps_table: Vec<Option<H264Sps>>
+    priv pps_table: Vec<Option<H264Pps>>
+    priv pps_scaling: Vec<PpsScalingRaster>
+    priv dpb: Vec<DpbPic>
+    priv output_queue: Vec<H264Frame>
+    priv output_head: u64
+    priv cur_pic: PicState
+    priv next_pic_id: i32
+    priv next_decode_order: u64
+    // POC state
+    priv prev_poc_msb: i32
+    priv prev_poc_lsb: u32
+    priv prev_frame_num: u32
+    priv prev_frame_num_offset: i32
+    priv max_long_term_frame_idx: i32
+    // Last active resolution for mid-stream switch detection
+    priv active_width: u32
+    priv active_height: u32
+    priv active_mb_w: u32
+    priv active_mb_h: u32
+    priv last_sps_id: u32
+    priv has_active_sps: bool
+}
+
+// ============================================================================
+// 2. Small Allocation, Math & Scaling-List Helpers
+// ============================================================================
+
+priv fn dec_alloc_u8(n: u64, val: u8) -> Vec<u8> {
+    let v = Vec.with_capacity_u8(n)
+    std.Vec.resize_u8(mut v, n, val)
+    v
+}
+
+priv fn dec_alloc_i8(n: u64, val: i8) -> Vec<i8> {
+    let v = Vec.with_capacity<i8>(n)
+    let i = 0u64
+    while i < n {
+        v.push(val)
+        i += 1u64
+    }
+    v
+}
+
+priv fn dec_alloc_i16(n: u64, val: i16) -> Vec<i16> {
+    let v = Vec.with_capacity<i16>(n)
+    let i = 0u64
+    while i < n {
+        v.push(val)
+        i += 1u64
+    }
+    v
+}
+
+priv fn dec_alloc_i32(n: u64, val: i32) -> Vec<i32> {
+    let v = Vec.with_capacity<i32>(n)
+    let i = 0u64
+    while i < n {
+        v.push(val)
+        i += 1u64
+    }
+    v
+}
+
+@inline
+priv fn dec_abs_i32(v: i32) -> i32 {
+    if v < 0i32 { 0i32 - v } else { v }
+}
+
+@inline
+priv fn dec_clip_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline
+priv fn dec_min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+@inline
+priv fn dec_max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+@inline
+priv fn dec_median3(a: i32, b: i32, c: i32) -> i32 {
+    let lo = dec_min_i32(a, b)
+    let hi = dec_max_i32(a, b)
+    dec_clip_i32(c, lo, hi)
+}
+
+@inline
+priv fn dec_clip_i16(v: i32) -> i16 {
+    if v < -32768i32 {
+        -32768i16
+    } else if v > 32767i32 {
+        32767i16
+    } else {
+        v.to_i16()
+    }
+}
+
+priv fn dec_empty_dpb_pic() -> DpbPic {
+    DpbPic {
+        in_use: false,
+        pic_id: 0i32,
+        decode_order: 0u64,
+        width: 0u32,
+        height: 0u32,
+        crop_left: 0u32,
+        crop_top: 0u32,
+        mb_w: 0u32,
+        mb_h: 0u32,
+        stride_y: 0u64,
+        stride_uv: 0u64,
+        y: Vec.with_capacity_u8(0u64),
+        u: Vec.with_capacity_u8(0u64),
+        v: Vec.with_capacity_u8(0u64),
+        pts_us: 0i64,
+        poc: 0i32,
+        frame_num: 0u32,
+        pic_num: 0i32,
+        long_term_frame_idx: -1i32,
+        is_reference: false,
+        is_long_term: false,
+        output_needed: false,
+        full_range: false,
+        col_mv_l0_x: Vec.with_capacity<i16>(0u64),
+        col_mv_l0_y: Vec.with_capacity<i16>(0u64),
+        col_mv_l1_x: Vec.with_capacity<i16>(0u64),
+        col_mv_l1_y: Vec.with_capacity<i16>(0u64),
+        col_ref_l0: Vec.with_capacity<i8>(0u64),
+        col_ref_l1: Vec.with_capacity<i8>(0u64),
+        col_ref_poc_l0: Vec.with_capacity<i32>(0u64),
+        col_ref_poc_l1: Vec.with_capacity<i32>(0u64),
+        col_ref_lt_l0: Vec.with_capacity_u8(0u64),
+        col_ref_lt_l1: Vec.with_capacity_u8(0u64),
+    }
+}
+
+priv fn dec_clone_frame(f: H264Frame) -> H264Frame {
+    let y = Vec.with_capacity_u8(f.y.len())
+    y.push_bytes(f.y.view_of())
+    let u = Vec.with_capacity_u8(f.u.len())
+    u.push_bytes(f.u.view_of())
+    let v = Vec.with_capacity_u8(f.v.len())
+    v.push_bytes(f.v.view_of())
+    H264Frame {
+        width: f.width,
+        height: f.height,
+        mb_w: f.mb_w,
+        mb_h: f.mb_h,
+        stride_y: f.stride_y,
+        stride_uv: f.stride_uv,
+        y,
+        u,
+        v,
+        pts_us: f.pts_us,
+        poc: f.poc,
+        frame_num: f.frame_num,
+        pic_num: f.pic_num,
+        long_term_frame_idx: f.long_term_frame_idx,
+        is_reference: f.is_reference,
+        is_long_term: f.is_long_term,
+        output_needed: f.output_needed,
+        full_range: f.full_range,
+    }
+}
+
+priv fn dec_empty_pps_scaling() -> PpsScalingRaster {
+    PpsScalingRaster {
+        valid: false,
+        s4: [[16u8; 16]; 6],
+        s8: [[16u8; 64]; 2],
+    }
+}
+
+/// Converts PPS scaling lists from ITU-T H.264 zig-zag scan order to raster order
+/// matching `h264_idct4x4_add` / `h264_idct8x8_add`.
+priv fn dec_build_pps_scaling(pps: H264Pps) -> PpsScalingRaster {
+    let s4 = [[16u8; 16]; 6]
+    let s8 = [[16u8; 64]; 2]
+    let m = 0u64
+    while m < 6u64 {
+        let k = 0u64
+        while k < 16u64 {
+            let r = H264_ZIGZAG_4X4[k].to_u64()
+            s4[m][r] = pps.scaling_list_4x4[m][k]
+            k += 1u64
+        }
+        m += 1u64
+    }
+    let m8 = 0u64
+    while m8 < 2u64 {
+        let k = 0u64
+        while k < 64u64 {
+            let r = H264_ZIGZAG_8X8[k].to_u64()
+            s8[m8][r] = pps.scaling_list_8x8[m8][k]
+            k += 1u64
+        }
+        m8 += 1u64
+    }
+    PpsScalingRaster { valid: true, s4, s8 }
+}
+
+priv fn dec_empty_pic_state() -> PicState {
+    PicState {
+        active: false,
+        pic_id: 0i32,
+        sps_id: 0u32,
+        pps_id: 0u32,
+        mb_w: 0u32,
+        mb_h: 0u32,
+        width: 0u32,
+        height: 0u32,
+        crop_left: 0u32,
+        crop_top: 0u32,
+        full_range: false,
+        stride_y: 0u64,
+        stride_uv: 0u64,
+        pts_us: 0i64,
+        poc: 0i32,
+        frame_num: 0u32,
+        nal_ref_idc: 0u32,
+        is_idr: false,
+        no_output_of_prior_pics: false,
+        long_term_reference_flag: false,
+        adaptive_marking: false,
+        mmco_ops: Vec.with_capacity<H264MmcoOp>(0u64),
+        pic_order_cnt_msb: 0i32,
+        pic_order_cnt_lsb: 0u32,
+        frame_num_offset: 0i32,
+        y: Vec.with_capacity_u8(0u64),
+        u: Vec.with_capacity_u8(0u64),
+        v: Vec.with_capacity_u8(0u64),
+        mb_slice_id: Vec.with_capacity<i32>(0u64),
+        mb_is_intra: Vec.with_capacity_u8(0u64),
+        mb_is_i_nxn: Vec.with_capacity_u8(0u64),
+        mb_is_i16x16: Vec.with_capacity_u8(0u64),
+        mb_is_pcm: Vec.with_capacity_u8(0u64),
+        mb_is_skip: Vec.with_capacity_u8(0u64),
+        mb_is_direct16: Vec.with_capacity_u8(0u64),
+        mb_transform_8x8: Vec.with_capacity_u8(0u64),
+        mb_cbp: Vec.with_capacity_u8(0u64),
+        mb_qp_y: Vec.with_capacity<i32>(0u64),
+        mb_chroma_mode: Vec.with_capacity_u8(0u64),
+        mb_cbf_luma_dc: Vec.with_capacity_u8(0u64),
+        mb_cbf_cb_dc: Vec.with_capacity_u8(0u64),
+        mb_cbf_cr_dc: Vec.with_capacity_u8(0u64),
+        mb_deblock_idc: Vec.with_capacity_u8(0u64),
+        mb_alpha_off: Vec.with_capacity<i32>(0u64),
+        mb_beta_off: Vec.with_capacity<i32>(0u64),
+        intra4x4_mode: Vec.with_capacity_u8(0u64),
+        nz_y: Vec.with_capacity_u8(0u64),
+        cbf_y: Vec.with_capacity_u8(0u64),
+        mv_l0_x: Vec.with_capacity<i32>(0u64),
+        mv_l0_y: Vec.with_capacity<i32>(0u64),
+        mv_l1_x: Vec.with_capacity<i32>(0u64),
+        mv_l1_y: Vec.with_capacity<i32>(0u64),
+        mvd_l0_x: Vec.with_capacity<i32>(0u64),
+        mvd_l0_y: Vec.with_capacity<i32>(0u64),
+        mvd_l1_x: Vec.with_capacity<i32>(0u64),
+        mvd_l1_y: Vec.with_capacity<i32>(0u64),
+        ref_l0: Vec.with_capacity<i8>(0u64),
+        ref_l1: Vec.with_capacity<i8>(0u64),
+        ref_pic_id_l0: Vec.with_capacity<i32>(0u64),
+        ref_pic_id_l1: Vec.with_capacity<i32>(0u64),
+        ref_poc_l0: Vec.with_capacity<i32>(0u64),
+        ref_poc_l1: Vec.with_capacity<i32>(0u64),
+        ref_lt_l0: Vec.with_capacity_u8(0u64),
+        ref_lt_l1: Vec.with_capacity_u8(0u64),
+        blk_is_direct: Vec.with_capacity_u8(0u64),
+        nz_cb: Vec.with_capacity_u8(0u64),
+        nz_cr: Vec.with_capacity_u8(0u64),
+        cbf_cb: Vec.with_capacity_u8(0u64),
+        cbf_cr: Vec.with_capacity_u8(0u64),
+        next_slice_id: 1i32,
+    }
+}
+
+priv fn dec_init_pic_state(
+    mut p: PicState,
+    pic_id: i32,
+    sps: H264Sps,
+    pps_id: u32,
+    sh: H264SliceHeader,
+    nal_hdr: H264NalHeader,
+    pts_us: i64,
+    poc: i32,
+    poc_msb: i32,
+    frame_num_offset: i32,
+) {
+    let mb_w = sps.mb_width()
+    let mb_h = sps.mb_height()
+    let stride_y = mb_w.to_u64() * 16u64
+    let stride_uv = mb_w.to_u64() * 8u64
+    let y_sz = stride_y * mb_h.to_u64() * 16u64
+    let uv_sz = stride_uv * mb_h.to_u64() * 8u64
+    let num_mbs = mb_w.to_u64() * mb_h.to_u64()
+    let num_b4 = num_mbs * 16u64
+    let num_c4 = num_mbs * 4u64
+
+    let chroma_array_type = if sps.separate_colour_plane_flag { 0u32 } else { sps.chroma_format_idc }
+    let crop_unit_x = if chroma_array_type == 1u32 || chroma_array_type == 2u32 { 2u32 } else { 1u32 }
+    let frame_mbs_only = if sps.frame_mbs_only_flag { 1u32 } else { 0u32 }
+    let sub_h = if chroma_array_type == 1u32 { 2u32 } else { 1u32 }
+    let crop_unit_y = if chroma_array_type == 0u32 {
+        2u32 - frame_mbs_only
+    } else {
+        sub_h * (2u32 - frame_mbs_only)
+    }
+
+    p.active = true
+    p.pic_id = pic_id
+    p.sps_id = sps.seq_parameter_set_id
+    p.pps_id = pps_id
+    p.mb_w = mb_w
+    p.mb_h = mb_h
+    p.width = sps.cropped_width()
+    p.height = sps.cropped_height()
+    p.crop_left = if sps.frame_cropping_flag { sps.frame_crop_left_offset * crop_unit_x } else { 0u32 }
+    p.crop_top = if sps.frame_cropping_flag { sps.frame_crop_top_offset * crop_unit_y } else { 0u32 }
+    p.full_range = sps.video_full_range_flag
+    p.stride_y = stride_y
+    p.stride_uv = stride_uv
+    p.pts_us = pts_us
+    p.poc = poc
+    p.frame_num = sh.frame_num
+    p.nal_ref_idc = nal_hdr.nal_ref_idc
+    p.is_idr = nal_hdr.nal_unit_type == H264_NAL_IDR_SLICE
+    p.no_output_of_prior_pics = sh.no_output_of_prior_pics_flag
+    p.long_term_reference_flag = sh.long_term_reference_flag
+    p.adaptive_marking = sh.adaptive_ref_pic_marking_mode_flag
+    p.mmco_ops = Vec.with_capacity<H264MmcoOp>(sh.mmco_ops.len())
+    for i in 0u64..sh.mmco_ops.len() {
+        p.mmco_ops.push(sh.mmco_ops[i])
+    }
+    p.pic_order_cnt_msb = poc_msb
+    p.pic_order_cnt_lsb = sh.pic_order_cnt_lsb
+    p.frame_num_offset = frame_num_offset
+    p.next_slice_id = 1i32
+
+    p.y = dec_alloc_u8(y_sz, 128u8)
+    p.u = dec_alloc_u8(uv_sz, 128u8)
+    p.v = dec_alloc_u8(uv_sz, 128u8)
+
+    p.mb_slice_id = dec_alloc_i32(num_mbs, 0i32)
+    p.mb_is_intra = dec_alloc_u8(num_mbs, 0u8)
+    p.mb_is_i_nxn = dec_alloc_u8(num_mbs, 0u8)
+    p.mb_is_i16x16 = dec_alloc_u8(num_mbs, 0u8)
+    p.mb_is_pcm = dec_alloc_u8(num_mbs, 0u8)
+    p.mb_is_skip = dec_alloc_u8(num_mbs, 0u8)
+    p.mb_is_direct16 = dec_alloc_u8(num_mbs, 0u8)
+    p.mb_transform_8x8 = dec_alloc_u8(num_mbs, 0u8)
+    p.mb_cbp = dec_alloc_u8(num_mbs, 0u8)
+    p.mb_qp_y = dec_alloc_i32(num_mbs, 0i32)
+    p.mb_chroma_mode = dec_alloc_u8(num_mbs, 0u8)
+    p.mb_cbf_luma_dc = dec_alloc_u8(num_mbs, 0u8)
+    p.mb_cbf_cb_dc = dec_alloc_u8(num_mbs, 0u8)
+    p.mb_cbf_cr_dc = dec_alloc_u8(num_mbs, 0u8)
+    p.mb_deblock_idc = dec_alloc_u8(num_mbs, 1u8)
+    p.mb_alpha_off = dec_alloc_i32(num_mbs, 0i32)
+    p.mb_beta_off = dec_alloc_i32(num_mbs, 0i32)
+
+    p.intra4x4_mode = dec_alloc_u8(num_b4, 2u8)
+    p.nz_y = dec_alloc_u8(num_b4, 0u8)
+    p.cbf_y = dec_alloc_u8(num_b4, 0u8)
+    p.mv_l0_x = dec_alloc_i32(num_b4, 0i32)
+    p.mv_l0_y = dec_alloc_i32(num_b4, 0i32)
+    p.mv_l1_x = dec_alloc_i32(num_b4, 0i32)
+    p.mv_l1_y = dec_alloc_i32(num_b4, 0i32)
+    p.mvd_l0_x = dec_alloc_i32(num_b4, 0i32)
+    p.mvd_l0_y = dec_alloc_i32(num_b4, 0i32)
+    p.mvd_l1_x = dec_alloc_i32(num_b4, 0i32)
+    p.mvd_l1_y = dec_alloc_i32(num_b4, 0i32)
+    p.ref_l0 = dec_alloc_i8(num_b4, -1i8)
+    p.ref_l1 = dec_alloc_i8(num_b4, -1i8)
+    p.ref_pic_id_l0 = dec_alloc_i32(num_b4, -1i32)
+    p.ref_pic_id_l1 = dec_alloc_i32(num_b4, -1i32)
+    p.ref_poc_l0 = dec_alloc_i32(num_b4, 0i32)
+    p.ref_poc_l1 = dec_alloc_i32(num_b4, 0i32)
+    p.ref_lt_l0 = dec_alloc_u8(num_b4, 0u8)
+    p.ref_lt_l1 = dec_alloc_u8(num_b4, 0u8)
+    p.blk_is_direct = dec_alloc_u8(num_b4, 0u8)
+
+    p.nz_cb = dec_alloc_u8(num_c4, 0u8)
+    p.nz_cr = dec_alloc_u8(num_c4, 0u8)
+    p.cbf_cb = dec_alloc_u8(num_c4, 0u8)
+    p.cbf_cr = dec_alloc_u8(num_c4, 0u8)
+}
+
+// ============================================================================
+// 3. POC Derivation (Section 8.2.1), Reference Lists (8.2.4) & DPB (8.2.5)
+// ============================================================================
+
+/// Derives `(poc, poc_msb, frame_num_offset)` per ITU-T H.264 Section 8.2.1
+/// for POC types 0, 1, and 2.
+priv fn dec_derive_poc(
+    dec: H264Decoder,
+    sps: H264Sps,
+    sh: H264SliceHeader,
+    nal_hdr: H264NalHeader,
+) -> (i32, i32, i32) {
+    let is_idr = nal_hdr.nal_unit_type == H264_NAL_IDR_SLICE
+    if sps.pic_order_cnt_type == 0u32 {
+        let max_lsb = 1i32 << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4u32).to_i32()
+        let half_lsb = max_lsb >> 1
+        let lsb = sh.pic_order_cnt_lsb.to_i32()
+        let prev_msb = if is_idr { 0i32 } else { dec.prev_poc_msb }
+        let prev_lsb = if is_idr { 0i32 } else { dec.prev_poc_lsb.to_i32() }
+        let msb = if lsb < prev_lsb && (prev_lsb - lsb) >= half_lsb {
+            prev_msb + max_lsb
+        } else if lsb > prev_lsb && (lsb - prev_lsb) > half_lsb {
+            prev_msb - max_lsb
+        } else {
+            prev_msb
+        }
+        return (msb + lsb, msb, 0i32)
+    }
+
+    let max_fn = 1i32 << (sps.log2_max_frame_num_minus4 + 4u32).to_i32()
+    let fn_off = if is_idr {
+        0i32
+    } else if dec.prev_frame_num > sh.frame_num {
+        dec.prev_frame_num_offset + max_fn
+    } else {
+        dec.prev_frame_num_offset
+    }
+
+    if sps.pic_order_cnt_type == 1u32 {
+        let cycle_len = sps.offset_for_ref_frame.len().to_i32()
+        let abs_fn = if cycle_len != 0i32 { fn_off + sh.frame_num.to_i32() } else { 0i32 }
+        if nal_hdr.nal_ref_idc == 0u32 && abs_fn > 0i32 {
+            abs_fn -= 1i32
+        }
+        let expected_poc = 0i32
+        if abs_fn > 0i32 && cycle_len > 0i32 {
+            let expected_per_cycle = 0i32
+            for i in 0u64..sps.offset_for_ref_frame.len() {
+                expected_per_cycle += sps.offset_for_ref_frame[i]
+            }
+            let cycle_cnt = (abs_fn - 1i32) / cycle_len
+            let in_cycle = (abs_fn - 1i32) % cycle_len
+            expected_poc = cycle_cnt * expected_per_cycle
+            let k = 0i32
+            while k <= in_cycle {
+                expected_poc += sps.offset_for_ref_frame[k.to_u64()]
+                k += 1i32
+            }
+        }
+        if nal_hdr.nal_ref_idc == 0u32 {
+            expected_poc += sps.offset_for_non_ref_pic
+        }
+        return (expected_poc + sh.delta_pic_order_cnt[0], 0i32, fn_off)
+    }
+
+    // POC Type 2 (Section 8.2.1.3)
+    let poc2 = if is_idr {
+        0i32
+    } else if nal_hdr.nal_ref_idc == 0u32 {
+        2i32 * (fn_off + sh.frame_num.to_i32()) - 1i32
+    } else {
+        2i32 * (fn_off + sh.frame_num.to_i32())
+    }
+    (poc2, 0i32, fn_off)
+}
+
+/// Crops a `DpbPic` into a tightly-packed `H264Frame` (`width x height` YUV420P).
+priv fn dec_crop_dpb_pic(pic: DpbPic) -> H264Frame {
+    let w = pic.width.to_u64()
+    let h = pic.height.to_u64()
+    let cw = (pic.width / 2u32).to_u64()
+    let ch = (pic.height / 2u32).to_u64()
+    let y_out = dec_alloc_u8(w * h, 0u8)
+    let u_out = dec_alloc_u8(cw * ch, 128u8)
+    let v_out = dec_alloc_u8(cw * ch, 128u8)
+
+    let cl = pic.crop_left.to_u64()
+    let ct = pic.crop_top.to_u64()
+    let r = 0u64
+    while r < h {
+        let src_row = (ct + r) * pic.stride_y + cl
+        let dst_row = r * w
+        let c = 0u64
+        while c < w {
+            y_out[dst_row + c] = pic.y[src_row + c]
+            c += 1u64
+        }
+        r += 1u64
+    }
+
+    let ccl = cl >> 1
+    let cct = ct >> 1
+    let cr = 0u64
+    while cr < ch {
+        let src_row = (cct + cr) * pic.stride_uv + ccl
+        let dst_row = cr * cw
+        let cc = 0u64
+        while cc < cw {
+            u_out[dst_row + cc] = pic.u[src_row + cc]
+            v_out[dst_row + cc] = pic.v[src_row + cc]
+            cc += 1u64
+        }
+        cr += 1u64
+    }
+
+    H264Frame {
+        width: pic.width,
+        height: pic.height,
+        mb_w: pic.mb_w,
+        mb_h: pic.mb_h,
+        stride_y: w,
+        stride_uv: cw,
+        y: y_out,
+        u: u_out,
+        v: v_out,
+        pts_us: pic.pts_us,
+        poc: pic.poc,
+        frame_num: pic.frame_num,
+        pic_num: pic.pic_num,
+        long_term_frame_idx: pic.long_term_frame_idx,
+        is_reference: pic.is_reference,
+        is_long_term: pic.is_long_term,
+        output_needed: false,
+        full_range: pic.full_range,
+    }
+}
+
+/// Emits the lowest-POC `output_needed` picture from DPB to `output_queue`.
+/// Returns `true` if a frame was emitted.
+priv fn dec_dpb_emit_one_lowest_poc(mut dec: H264Decoder) -> bool {
+    let best_slot = -1i32
+    let best_poc = 0i32
+    let best_order = 0u64
+    let i = 0u64
+    while i < DEC_MAX_DPB_SLOTS {
+        if dec.dpb[i].in_use && dec.dpb[i].output_needed {
+            let poc = dec.dpb[i].poc
+            let ord = dec.dpb[i].decode_order
+            if best_slot < 0i32
+                || poc < best_poc
+                || (poc == best_poc && ord < best_order)
+            {
+                best_slot = i.to_i32()
+                best_poc = poc
+                best_order = ord
+            }
+        }
+        i += 1u64
+    }
+    if best_slot < 0i32 {
+        return false
+    }
+    let idx = best_slot.to_u64()
+    let frame = dec_crop_dpb_pic(dec.dpb[idx])
+    dec.output_queue.push(move frame)
+    dec.dpb[idx].output_needed = false
+    if !dec.dpb[idx].is_reference {
+        dec.dpb[idx] = dec_empty_dpb_pic()
+    }
+    true
+}
+
+/// Flushes all `output_needed` frames in DPB in strict ascending POC order.
+priv fn dec_dpb_flush_output(mut dec: H264Decoder) {
+    while dec_dpb_emit_one_lowest_poc(mut dec) {}
+}
+
+/// Removes all DPB entries that are neither reference nor waiting for output.
+priv fn dec_dpb_purge_unused(mut dec: H264Decoder) {
+    let i = 0u64
+    while i < DEC_MAX_DPB_SLOTS {
+        if dec.dpb[i].in_use && !dec.dpb[i].is_reference && !dec.dpb[i].output_needed {
+            dec.dpb[i] = dec_empty_dpb_pic()
+        }
+        i += 1u64
+    }
+}
+
+/// Computes `PicNum` (`FrameNumWrap`) for all short-term reference pics in DPB.
+priv fn dec_update_pic_nums(mut dec: H264Decoder, cur_frame_num: u32, log2_max_fn_m4: u32) {
+    let max_fn = 1i32 << (log2_max_fn_m4 + 4u32).to_i32()
+    let cur_fn = cur_frame_num.to_i32()
+    let i = 0u64
+    while i < DEC_MAX_DPB_SLOTS {
+        if dec.dpb[i].in_use && dec.dpb[i].is_reference && !dec.dpb[i].is_long_term {
+            let pfn = dec.dpb[i].frame_num.to_i32()
+            dec.dpb[i].pic_num = if pfn > cur_fn { pfn - max_fn } else { pfn }
+        }
+        i += 1u64
+    }
+}
+
+/// Computes `max_num_reorder_frames` and `max_dpb_size` per ITU-T H.264 Annex A.3.1 & E.2.1.
+priv fn dec_dpb_limits(sps: H264Sps) -> (u32, u32) {
+    let mb_size = sps.mb_width() * sps.mb_height()
+    let max_dpb_mbs = match sps.level_idc {
+        10u32 => 396u32,
+        11u32 => 900u32,
+        12u32 => 2376u32,
+        13u32 => 2376u32,
+        20u32 => 2376u32,
+        21u32 => 4752u32,
+        22u32 => 8100u32,
+        30u32 => 8100u32,
+        31u32 => 18000u32,
+        32u32 => 20480u32,
+        40u32 => 32768u32,
+        41u32 => 32768u32,
+        42u32 => 34816u32,
+        50u32 => 110400u32,
+        51u32 => 184320u32,
+        52u32 => 184320u32,
+        _ => 184320u32,
+    }
+    let level_dpb = if mb_size > 0u32 { max_dpb_mbs / mb_size } else { 16u32 }
+    let capped_dpb = if level_dpb > 16u32 { 16u32 } else if level_dpb < 1u32 { 1u32 } else { level_dpb }
+
+    let max_reorder = if sps.bitstream_restriction_flag {
+        if sps.max_num_reorder_frames > 16u32 { 16u32 } else { sps.max_num_reorder_frames }
+    } else if sps.profile_idc == 66u32
+        || (sps.constraint_set_flags & 0x40u32) != 0u32
+        || sps.pic_order_cnt_type == 2u32
+    {
+        0u32
+    } else {
+        capped_dpb
+    }
+
+    let max_dpb = if sps.bitstream_restriction_flag && sps.max_dec_frame_buffering > 0u32 {
+        if sps.max_dec_frame_buffering > 16u32 { 16u32 } else { sps.max_dec_frame_buffering }
+    } else {
+        let m = if sps.max_num_ref_frames > max_reorder { sps.max_num_ref_frames } else { max_reorder }
+        if m > capped_dpb { m } else { capped_dpb }
+    }
+    let eff_dpb = if max_dpb < 1u32 { 1u32 } else if max_dpb > 16u32 { 16u32 } else { max_dpb }
+    (max_reorder, eff_dpb)
+}
+
+/// Applies `ref_pic_list_modification` (Section 8.2.4.3.1) to `slots[0..list_len]`.
+priv fn dec_apply_ref_mod(
+    dec: H264Decoder,
+    mods: [H264RefPicListMod],
+    cur_frame_num: u32,
+    log2_max_fn_m4: u32,
+    active_len: u32,
+    mut slots: [i32; 32],
+    mut cur_len: u32,
+) -> u32 {
+    if mods.len() == 0u64 {
+        return cur_len
+    }
+    let max_fn = 1i32 << (log2_max_fn_m4 + 4u32).to_i32()
+    let cur_fn = cur_frame_num.to_i32()
+    let pic_num_pred = cur_fn
+    let ref_idx = 0u32
+    let cap = if active_len > 32u32 { 32u32 } else { active_len }
+
+    for mi in 0u64..mods.len() {
+        let m = mods[mi]
+        let found_slot = -1i32
+        if m.op == 0u32 || m.op == 1u32 {
+            let diff = (m.val + 1u32).to_i32()
+            let no_wrap = if m.op == 0u32 {
+                if pic_num_pred - diff < 0i32 { pic_num_pred - diff + max_fn } else { pic_num_pred - diff }
+            } else {
+                if pic_num_pred + diff >= max_fn { pic_num_pred + diff - max_fn } else { pic_num_pred + diff }
+            }
+            pic_num_pred = no_wrap
+            let target_pn = if no_wrap > cur_fn { no_wrap - max_fn } else { no_wrap }
+            let s = 0u64
+            while s < DEC_MAX_DPB_SLOTS {
+                if dec.dpb[s].in_use && dec.dpb[s].is_reference && !dec.dpb[s].is_long_term && dec.dpb[s].pic_num == target_pn {
+                    found_slot = s.to_i32()
+                    break
+                }
+                s += 1u64
+            }
+        } else if m.op == 2u32 {
+            let target_lt = m.val.to_i32()
+            let s = 0u64
+            while s < DEC_MAX_DPB_SLOTS {
+                if dec.dpb[s].in_use && dec.dpb[s].is_reference && dec.dpb[s].is_long_term && dec.dpb[s].long_term_frame_idx == target_lt {
+                    found_slot = s.to_i32()
+                    break
+                }
+                s += 1u64
+            }
+        }
+        if found_slot >= 0i32 && ref_idx < cap {
+            // Shift [ref_idx .. cur_len] right by 1 (up to 31).
+            let end_idx = if cur_len < 31u32 { cur_len } else { 31u32 }
+            let k = end_idx
+            while k > ref_idx {
+                slots[k.to_u64()] = slots[(k - 1u32).to_u64()]
+                k -= 1u32
+            }
+            slots[ref_idx.to_u64()] = found_slot
+            let new_len = if cur_len < 32u32 { cur_len + 1u32 } else { 32u32 }
+            ref_idx += 1u32
+            // Remove duplicate of `found_slot` at positions >= ref_idx.
+            let dst = ref_idx
+            let src = ref_idx
+            while src < new_len {
+                if slots[src.to_u64()] != found_slot {
+                    slots[dst.to_u64()] = slots[src.to_u64()]
+                    dst += 1u32
+                }
+                src += 1u32
+            }
+            cur_len = dst
+        }
+    }
+    cur_len
+}
+
+/// Builds `RefPicList0` and `RefPicList1` for a P or B slice per ITU-T H.264 Section 8.2.4.
+priv fn dec_build_ref_lists(
+    mut dec: H264Decoder,
+    sps: H264Sps,
+    sh: H264SliceHeader,
+    cur_poc: i32,
+) -> SliceRefLists {
+    dec_update_pic_nums(mut dec, sh.frame_num, sps.log2_max_frame_num_minus4)
+    let l0_slots = [-1i32; 32]
+    let l1_slots = [-1i32; 32]
+    let l0_len = 0u32
+    let l1_len = 0u32
+
+    if sh.slice_type == H264_SLICE_I || sh.slice_type == H264_SLICE_SI {
+        return SliceRefLists { l0_slots, l0_len, l1_slots, l1_len }
+    }
+
+    // Collect short-term and long-term reference slot indices.
+    let st_slots = [-1i32; 24]
+    let st_pn = [0i32; 24]
+    let st_poc = [0i32; 24]
+    let st_cnt = 0u64
+
+    let lt_slots = [-1i32; 24]
+    let lt_idx = [0i32; 24]
+    let lt_cnt = 0u64
+
+    let s = 0u64
+    while s < DEC_MAX_DPB_SLOTS {
+        if dec.dpb[s].in_use && dec.dpb[s].is_reference {
+            if dec.dpb[s].is_long_term {
+                lt_slots[lt_cnt] = s.to_i32()
+                lt_idx[lt_cnt] = dec.dpb[s].long_term_frame_idx
+                lt_cnt += 1u64
+            } else {
+                st_slots[st_cnt] = s.to_i32()
+                st_pn[st_cnt] = dec.dpb[s].pic_num
+                st_poc[st_cnt] = dec.dpb[s].poc
+                st_cnt += 1u64
+            }
+        }
+        s += 1u64
+    }
+
+    // Sort long-term ascending by long_term_frame_idx.
+    let a = 0u64
+    while a < lt_cnt {
+        let b = a + 1u64
+        while b < lt_cnt {
+            if lt_idx[b] < lt_idx[a] {
+                let ts = lt_slots[a]; lt_slots[a] = lt_slots[b]; lt_slots[b] = ts
+                let ti = lt_idx[a]; lt_idx[a] = lt_idx[b]; lt_idx[b] = ti
+            }
+            b += 1u64
+        }
+        a += 1u64
+    }
+
+    if sh.slice_type == H264_SLICE_P || sh.slice_type == H264_SLICE_SP {
+        // Short-term descending PicNum.
+        let i = 0u64
+        while i < st_cnt {
+            let j = i + 1u64
+            while j < st_cnt {
+                if st_pn[j] > st_pn[i] {
+                    let ts = st_slots[i]; st_slots[i] = st_slots[j]; st_slots[j] = ts
+                    let tp = st_pn[i]; st_pn[i] = st_pn[j]; st_pn[j] = tp
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        for k in 0u64..st_cnt {
+            if l0_len < 32u32 {
+                l0_slots[l0_len.to_u64()] = st_slots[k]
+                l0_len += 1u32
+            }
+        }
+        for k in 0u64..lt_cnt {
+            if l0_len < 32u32 {
+                l0_slots[l0_len.to_u64()] = lt_slots[k]
+                l0_len += 1u32
+            }
+        }
+        let act0 = sh.num_ref_idx_l0_active_minus1 + 1u32
+        l0_len = dec_apply_ref_mod(dec, sh.ref_pic_list_mod_l0.view_of(), sh.frame_num, sps.log2_max_frame_num_minus4, act0, mut l0_slots, mut l0_len)
+        if l0_len > act0 { l0_len = act0 }
+    } else {
+        // B-slice: split short-term into POC < cur_poc and POC > cur_poc.
+        let past_slots = [-1i32; 24]
+        let past_poc = [0i32; 24]
+        let past_cnt = 0u64
+        let fut_slots = [-1i32; 24]
+        let fut_poc = [0i32; 24]
+        let fut_cnt = 0u64
+
+        for k in 0u64..st_cnt {
+            if st_poc[k] < cur_poc {
+                past_slots[past_cnt] = st_slots[k]
+                past_poc[past_cnt] = st_poc[k]
+                past_cnt += 1u64
+            } else {
+                fut_slots[fut_cnt] = st_slots[k]
+                fut_poc[fut_cnt] = st_poc[k]
+                fut_cnt += 1u64
+            }
+        }
+        // Sort past descending POC.
+        let i = 0u64
+        while i < past_cnt {
+            let j = i + 1u64
+            while j < past_cnt {
+                if past_poc[j] > past_poc[i] {
+                    let ts = past_slots[i]; past_slots[i] = past_slots[j]; past_slots[j] = ts
+                    let tp = past_poc[i]; past_poc[i] = past_poc[j]; past_poc[j] = tp
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        // Sort future ascending POC.
+        let fi = 0u64
+        while fi < fut_cnt {
+            let fj = fi + 1u64
+            while fj < fut_cnt {
+                if fut_poc[fj] < fut_poc[fi] {
+                    let ts = fut_slots[fi]; fut_slots[fi] = fut_slots[fj]; fut_slots[fj] = ts
+                    let tp = fut_poc[fi]; fut_poc[fi] = fut_poc[fj]; fut_poc[fj] = tp
+                }
+                fj += 1u64
+            }
+            fi += 1u64
+        }
+
+        // L0: past (desc), future (asc), long-term (asc).
+        for k in 0u64..past_cnt {
+            if l0_len < 32u32 { l0_slots[l0_len.to_u64()] = past_slots[k]; l0_len += 1u32 }
+        }
+        for k in 0u64..fut_cnt {
+            if l0_len < 32u32 { l0_slots[l0_len.to_u64()] = fut_slots[k]; l0_len += 1u32 }
+        }
+        for k in 0u64..lt_cnt {
+            if l0_len < 32u32 { l0_slots[l0_len.to_u64()] = lt_slots[k]; l0_len += 1u32 }
+        }
+
+        // L1: future (asc), past (desc), long-term (asc).
+        for k in 0u64..fut_cnt {
+            if l1_len < 32u32 { l1_slots[l1_len.to_u64()] = fut_slots[k]; l1_len += 1u32 }
+        }
+        for k in 0u64..past_cnt {
+            if l1_len < 32u32 { l1_slots[l1_len.to_u64()] = past_slots[k]; l1_len += 1u32 }
+        }
+        for k in 0u64..lt_cnt {
+            if l1_len < 32u32 { l1_slots[l1_len.to_u64()] = lt_slots[k]; l1_len += 1u32 }
+        }
+
+        // Section 8.2.4.2.3: if L1 has >1 entries and is identical to L0, swap L1[0] and L1[1].
+        if l1_len > 1u32 && l1_len == l0_len {
+            let identical = for k in 0u32..l1_len {
+                if l1_slots[k.to_u64()] != l0_slots[k.to_u64()] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if identical {
+                let tmp = l1_slots[0]
+                l1_slots[0] = l1_slots[1]
+                l1_slots[1] = tmp
+            }
+        }
+
+        let act0 = sh.num_ref_idx_l0_active_minus1 + 1u32
+        let act1 = sh.num_ref_idx_l1_active_minus1 + 1u32
+        l0_len = dec_apply_ref_mod(dec, sh.ref_pic_list_mod_l0.view_of(), sh.frame_num, sps.log2_max_frame_num_minus4, act0, mut l0_slots, mut l0_len)
+        l1_len = dec_apply_ref_mod(dec, sh.ref_pic_list_mod_l1.view_of(), sh.frame_num, sps.log2_max_frame_num_minus4, act1, mut l1_slots, mut l1_len)
+        if l0_len > act0 { l0_len = act0 }
+        if l1_len > act1 { l1_len = act1 }
+    }
+
+    SliceRefLists { l0_slots, l0_len, l1_slots, l1_len }
+}
+
+/// Completes DPB reference marking (Section 8.2.5), inserts the finished picture into
+/// the DPB, updates POC tracking state, and emits frames ready for display order.
+priv fn dec_dpb_finish_picture(mut dec: H264Decoder) {
+    if !dec.cur_pic.active {
+        return
+    }
+    let sps_idx = dec.cur_pic.sps_id.to_u64()
+    if sps_idx >= dec.sps_table.len() {
+        dec.cur_pic.active = false
+        return
+    }
+    let .Some(sps) = dec.sps_table[sps_idx] else {
+        dec.cur_pic.active = false
+        return
+    }
+
+    let is_idr = dec.cur_pic.is_idr
+    let is_ref = dec.cur_pic.nal_ref_idc != 0u32
+    let cur_fn = dec.cur_pic.frame_num
+    let cur_poc = dec.cur_pic.poc
+    let has_mmco5 = false
+    let cur_is_lt = false
+    let cur_lt_idx = -1i32
+
+    if is_idr {
+        // Flush or discard prior DPB pictures.
+        if !dec.cur_pic.no_output_of_prior_pics {
+            dec_dpb_flush_output(mut dec)
+        }
+        for i in 0u64..DEC_MAX_DPB_SLOTS {
+            dec.dpb[i] = dec_empty_dpb_pic()
+        }
+        if dec.cur_pic.long_term_reference_flag {
+            cur_is_lt = true
+            cur_lt_idx = 0i32
+            dec.max_long_term_frame_idx = 0i32
+        } else {
+            dec.max_long_term_frame_idx = -1i32
+        }
+    } else if is_ref {
+        dec_update_pic_nums(mut dec, cur_fn, sps.log2_max_frame_num_minus4)
+        if dec.cur_pic.adaptive_marking {
+            // Execute MMCO ops 1..6 (Section 8.2.5.4).
+            let cur_fn_i = cur_fn.to_i32()
+            for oi in 0u64..dec.cur_pic.mmco_ops.len() {
+                let op = dec.cur_pic.mmco_ops[oi]
+                if op.op == 1u32 {
+                    let target_pn = cur_fn_i - (op.arg1 + 1u32).to_i32()
+                    for s in 0u64..DEC_MAX_DPB_SLOTS {
+                        if dec.dpb[s].in_use && dec.dpb[s].is_reference && !dec.dpb[s].is_long_term && dec.dpb[s].pic_num == target_pn {
+                            dec.dpb[s].is_reference = false
+                        }
+                    }
+                } else if op.op == 2u32 {
+                    let target_lt = op.arg1.to_i32()
+                    for s in 0u64..DEC_MAX_DPB_SLOTS {
+                        if dec.dpb[s].in_use && dec.dpb[s].is_reference && dec.dpb[s].is_long_term && dec.dpb[s].long_term_frame_idx == target_lt {
+                            dec.dpb[s].is_reference = false
+                            dec.dpb[s].is_long_term = false
+                        }
+                    }
+                } else if op.op == 3u32 {
+                    let target_pn = cur_fn_i - (op.arg1 + 1u32).to_i32()
+                    let new_lt = op.arg2.to_i32()
+                    for s in 0u64..DEC_MAX_DPB_SLOTS {
+                        if dec.dpb[s].in_use && dec.dpb[s].is_reference && dec.dpb[s].is_long_term && dec.dpb[s].long_term_frame_idx == new_lt {
+                            dec.dpb[s].is_reference = false
+                            dec.dpb[s].is_long_term = false
+                        }
+                    }
+                    for s in 0u64..DEC_MAX_DPB_SLOTS {
+                        if dec.dpb[s].in_use && dec.dpb[s].is_reference && !dec.dpb[s].is_long_term && dec.dpb[s].pic_num == target_pn {
+                            dec.dpb[s].is_long_term = true
+                            dec.dpb[s].long_term_frame_idx = new_lt
+                        }
+                    }
+                } else if op.op == 4u32 {
+                    let max_lt = op.arg1.to_i32() - 1i32
+                    dec.max_long_term_frame_idx = max_lt
+                    for s in 0u64..DEC_MAX_DPB_SLOTS {
+                        if dec.dpb[s].in_use && dec.dpb[s].is_reference && dec.dpb[s].is_long_term && dec.dpb[s].long_term_frame_idx > max_lt {
+                            dec.dpb[s].is_reference = false
+                            dec.dpb[s].is_long_term = false
+                        }
+                    }
+                } else if op.op == 5u32 {
+                    has_mmco5 = true
+                    dec.max_long_term_frame_idx = -1i32
+                    for s in 0u64..DEC_MAX_DPB_SLOTS {
+                        if dec.dpb[s].in_use && dec.dpb[s].is_reference {
+                            dec.dpb[s].is_reference = false
+                            dec.dpb[s].is_long_term = false
+                        }
+                    }
+                    dec_dpb_flush_output(mut dec)
+                } else if op.op == 6u32 {
+                    let new_lt = op.arg1.to_i32()
+                    for s in 0u64..DEC_MAX_DPB_SLOTS {
+                        if dec.dpb[s].in_use && dec.dpb[s].is_reference && dec.dpb[s].is_long_term && dec.dpb[s].long_term_frame_idx == new_lt {
+                            dec.dpb[s].is_reference = false
+                            dec.dpb[s].is_long_term = false
+                        }
+                    }
+                    cur_is_lt = true
+                    cur_lt_idx = new_lt
+                }
+            }
+        } else {
+            // Sliding window (Section 8.2.5.3).
+            let ref_cnt = 0u32
+            let oldest_slot = -1i32
+            let oldest_pn = 0i32
+            for s in 0u64..DEC_MAX_DPB_SLOTS {
+                if dec.dpb[s].in_use && dec.dpb[s].is_reference {
+                    ref_cnt += 1u32
+                    if !dec.dpb[s].is_long_term {
+                        if oldest_slot < 0i32 || dec.dpb[s].pic_num < oldest_pn {
+                            oldest_slot = s.to_i32()
+                            oldest_pn = dec.dpb[s].pic_num
+                        }
+                    }
+                }
+            }
+            let max_refs = if sps.max_num_ref_frames > 0u32 { sps.max_num_ref_frames } else { 1u32 }
+            if ref_cnt >= max_refs && oldest_slot >= 0i32 {
+                dec.dpb[oldest_slot.to_u64()].is_reference = false
+            }
+        }
+    }
+
+    dec_dpb_purge_unused(mut dec)
+
+    // Update POC tracking state.
+    if has_mmco5 {
+        cur_poc = 0i32
+        cur_fn = 0u32
+        dec.prev_poc_msb = 0i32
+        dec.prev_poc_lsb = 0u32
+        dec.prev_frame_num = 0u32
+        dec.prev_frame_num_offset = 0i32
+    } else {
+        if is_ref {
+            dec.prev_poc_msb = dec.cur_pic.pic_order_cnt_msb
+            dec.prev_poc_lsb = dec.cur_pic.pic_order_cnt_lsb
+        }
+        dec.prev_frame_num = dec.cur_pic.frame_num
+        dec.prev_frame_num_offset = dec.cur_pic.frame_num_offset
+    }
+
+    // Build DpbPic with co-located 4x4 MV/ref metadata (compact i16/i8).
+    let num_b4 = dec.cur_pic.mv_l0_x.len()
+    let col_mv_l0_x = Vec.with_capacity<i16>(num_b4)
+    let col_mv_l0_y = Vec.with_capacity<i16>(num_b4)
+    let col_mv_l1_x = Vec.with_capacity<i16>(num_b4)
+    let col_mv_l1_y = Vec.with_capacity<i16>(num_b4)
+    let col_ref_l0 = Vec.with_capacity<i8>(num_b4)
+    let col_ref_l1 = Vec.with_capacity<i8>(num_b4)
+    let col_ref_poc_l0 = Vec.with_capacity<i32>(num_b4)
+    let col_ref_poc_l1 = Vec.with_capacity<i32>(num_b4)
+    let col_ref_lt_l0 = Vec.with_capacity_u8(num_b4)
+    let col_ref_lt_l1 = Vec.with_capacity_u8(num_b4)
+
+    if is_ref {
+        for i in 0u64..num_b4 {
+            col_mv_l0_x.push(dec_clip_i16(dec.cur_pic.mv_l0_x[i]))
+            col_mv_l0_y.push(dec_clip_i16(dec.cur_pic.mv_l0_y[i]))
+            col_mv_l1_x.push(dec_clip_i16(dec.cur_pic.mv_l1_x[i]))
+            col_mv_l1_y.push(dec_clip_i16(dec.cur_pic.mv_l1_y[i]))
+            col_ref_l0.push(dec.cur_pic.ref_l0[i])
+            col_ref_l1.push(dec.cur_pic.ref_l1[i])
+            col_ref_poc_l0.push(dec.cur_pic.ref_poc_l0[i])
+            col_ref_poc_l1.push(dec.cur_pic.ref_poc_l1[i])
+            col_ref_lt_l0.push(dec.cur_pic.ref_lt_l0[i])
+            col_ref_lt_l1.push(dec.cur_pic.ref_lt_l1[i])
+        }
+    }
+
+    let dpb_pic = DpbPic {
+        in_use: true,
+        pic_id: dec.cur_pic.pic_id,
+        decode_order: dec.next_decode_order,
+        width: dec.cur_pic.width,
+        height: dec.cur_pic.height,
+        crop_left: dec.cur_pic.crop_left,
+        crop_top: dec.cur_pic.crop_top,
+        mb_w: dec.cur_pic.mb_w,
+        mb_h: dec.cur_pic.mb_h,
+        stride_y: dec.cur_pic.stride_y,
+        stride_uv: dec.cur_pic.stride_uv,
+        y: move dec.cur_pic.y,
+        u: move dec.cur_pic.u,
+        v: move dec.cur_pic.v,
+        pts_us: dec.cur_pic.pts_us,
+        poc: cur_poc,
+        frame_num: cur_fn,
+        pic_num: cur_fn.to_i32(),
+        long_term_frame_idx: cur_lt_idx,
+        is_reference: is_ref,
+        is_long_term: cur_is_lt,
+        output_needed: true,
+        full_range: dec.cur_pic.full_range,
+        col_mv_l0_x,
+        col_mv_l0_y,
+        col_mv_l1_x,
+        col_mv_l1_y,
+        col_ref_l0,
+        col_ref_l1,
+        col_ref_poc_l0,
+        col_ref_poc_l1,
+        col_ref_lt_l0,
+        col_ref_lt_l1,
+    }
+    dec.cur_pic.y = Vec.with_capacity_u8(0u64)
+    dec.cur_pic.u = Vec.with_capacity_u8(0u64)
+    dec.cur_pic.v = Vec.with_capacity_u8(0u64)
+    dec.next_decode_order += 1u64
+    dec.cur_pic.active = false
+
+    // Find a free DPB slot (if full, emit lowest-POC first).
+    let free_slot = -1i32
+    for s in 0u64..DEC_MAX_DPB_SLOTS {
+        if !dec.dpb[s].in_use {
+            free_slot = s.to_i32()
+            break
+        }
+    }
+    if free_slot < 0i32 {
+        let _ = dec_dpb_emit_one_lowest_poc(mut dec)
+        dec_dpb_purge_unused(mut dec)
+        for s in 0u64..DEC_MAX_DPB_SLOTS {
+            if !dec.dpb[s].in_use {
+                free_slot = s.to_i32()
+                break
+            }
+        }
+    }
+    if free_slot >= 0i32 {
+        dec.dpb[free_slot.to_u64()] = move dpb_pic
+    }
+
+    // Reorder output emission according to Annex C DPB bumping rules.
+    let (max_reorder, max_dpb) = dec_dpb_limits(sps)
+    while true {
+        let need_cnt = 0u32
+        let occ_cnt = 0u32
+        for s in 0u64..DEC_MAX_DPB_SLOTS {
+            if dec.dpb[s].in_use {
+                occ_cnt += 1u32
+                if dec.dpb[s].output_needed {
+                    need_cnt += 1u32
+                }
+            }
+        }
+        if need_cnt > max_reorder || (occ_cnt > max_dpb && need_cnt > 0u32) {
+            if !dec_dpb_emit_one_lowest_poc(mut dec) {
+                break
+            }
+        } else {
+            break
+        }
+    }
+}
+
+// ============================================================================
+// 4. Motion Vector Prediction, B-Direct Derivation & Motion Compensation
+// ============================================================================
+
+/// Returns `(avail, ref_idx, mv_x, mv_y)` for neighbor 4x4 block `(nx4, ny4)` in list `list` (0 or 1).
+/// `cur_mb_idx` and `decoded_mask` guard against reading undecoded 4x4 blocks inside the current MB.
+priv fn dec_get_mv_neighbor(
+    p: PicState,
+    nx4: i32,
+    ny4: i32,
+    cur_mb_idx: u64,
+    cur_slice_id: i32,
+    decoded_mask: u32,
+    list: u32,
+) -> (bool, i32, i32, i32) {
+    let b4_w = (p.mb_w * 4u32).to_i32()
+    let b4_h = (p.mb_h * 4u32).to_i32()
+    if nx4 < 0i32 || ny4 < 0i32 || nx4 >= b4_w || ny4 >= b4_h {
+        return (false, -1i32, 0i32, 0i32)
+    }
+    let n_mb_x = (nx4 >> 2).to_u64()
+    let n_mb_y = (ny4 >> 2).to_u64()
+    let n_mb_idx = n_mb_y * p.mb_w.to_u64() + n_mb_x
+    if n_mb_idx > cur_mb_idx {
+        return (false, -1i32, 0i32, 0i32)
+    }
+    if n_mb_idx == cur_mb_idx {
+        let lx = (nx4 & 3i32).to_u64()
+        let ly = (ny4 & 3i32).to_u64()
+        let z = DEC_RASTER_TO_Z4[ly * 4u64 + lx]
+        if ((decoded_mask >> z) & 1u32) == 0u32 {
+            return (false, -1i32, 0i32, 0i32)
+        }
+    } else if p.mb_slice_id[n_mb_idx] != cur_slice_id {
+        return (false, -1i32, 0i32, 0i32)
+    }
+
+    if p.mb_is_intra[n_mb_idx] != 0u8 {
+        return (true, -1i32, 0i32, 0i32)
+    }
+    let idx = ny4.to_u64() * b4_w.to_u64() + nx4.to_u64()
+    if list == 0u32 {
+        let r = p.ref_l0[idx].to_i32()
+        if r < 0i32 {
+            (true, -1i32, 0i32, 0i32)
+        } else {
+            (true, r, p.mv_l0_x[idx], p.mv_l0_y[idx])
+        }
+    } else {
+        let r = p.ref_l1[idx].to_i32()
+        if r < 0i32 {
+            (true, -1i32, 0i32, 0i32)
+        } else {
+            (true, r, p.mv_l1_x[idx], p.mv_l1_y[idx])
+        }
+    }
+}
+
+/// Exact ITU-T H.264 Section 8.4.1.3.1 motion vector predictor `(mvp_x, mvp_y)`.
+/// `dir_mode`: `0` = median, `1` = 16x8 top (B), `2` = 16x8 bottom (A),
+///             `3` = 8x16 left (A), `4` = 8x16 right (C/D).
+priv fn dec_get_mv_pred(
+    p: PicState,
+    x4: i32,
+    y4: i32,
+    bw4: i32,
+    cur_mb_idx: u64,
+    cur_slice_id: i32,
+    decoded_mask: u32,
+    list: u32,
+    ref_idx: i32,
+    dir_mode: u32,
+) -> (i32, i32) {
+    let (avail_a, ref_a, mva_x, mva_y) = dec_get_mv_neighbor(p, x4 - 1i32, y4, cur_mb_idx, cur_slice_id, decoded_mask, list)
+    let (avail_b, ref_b, mvb_x, mvb_y) = dec_get_mv_neighbor(p, x4, y4 - 1i32, cur_mb_idx, cur_slice_id, decoded_mask, list)
+    let (avail_c, ref_c, mvc_x, mvc_y) = dec_get_mv_neighbor(p, x4 + bw4, y4 - 1i32, cur_mb_idx, cur_slice_id, decoded_mask, list)
+    if !avail_c {
+        let (ad, rd, mdx, mdy) = dec_get_mv_neighbor(p, x4 - 1i32, y4 - 1i32, cur_mb_idx, cur_slice_id, decoded_mask, list)
+        avail_c = ad
+        ref_c = rd
+        mvc_x = mdx
+        mvc_y = mdy
+    }
+
+    // Directional prediction overrides (Section 8.4.1.3.1)
+    if dir_mode == 1u32 && avail_b && ref_b == ref_idx {
+        return (mvb_x, mvb_y)
+    }
+    if dir_mode == 2u32 && avail_a && ref_a == ref_idx {
+        return (mva_x, mva_y)
+    }
+    if dir_mode == 3u32 && avail_a && ref_a == ref_idx {
+        return (mva_x, mva_y)
+    }
+    if dir_mode == 4u32 && avail_c && ref_c == ref_idx {
+        return (mvc_x, mvc_y)
+    }
+
+    // Special case: B and C unavailable, A available -> use A
+    if avail_a && !avail_b && !avail_c {
+        return (mva_x, mva_y)
+    }
+
+    let ma = if avail_a && ref_a == ref_idx { 1u32 } else { 0u32 }
+    let mb = if avail_b && ref_b == ref_idx { 1u32 } else { 0u32 }
+    let mc = if avail_c && ref_c == ref_idx { 1u32 } else { 0u32 }
+    if ma + mb + mc == 1u32 {
+        if ma == 1u32 {
+            return (mva_x, mva_y)
+        } else if mb == 1u32 {
+            return (mvb_x, mvb_y)
+        } else {
+            return (mvc_x, mvc_y)
+        }
+    }
+
+    (dec_median3(mva_x, mvb_x, mvc_x), dec_median3(mva_y, mvb_y, mvc_y))
+}
+
+/// Fills motion & reference metadata across a `(bw4 x bh4)` rectangle of 4x4 blocks.
+priv fn dec_fill_mv_rect(
+    mut p: PicState,
+    dpb: [DpbPic],
+    refs: SliceRefLists,
+    x4: u32,
+    y4: u32,
+    bw4: u32,
+    bh4: u32,
+    r0: i32,
+    mv0_x: i32,
+    mv0_y: i32,
+    mvd0_x: i32,
+    mvd0_y: i32,
+    r1: i32,
+    mv1_x: i32,
+    mv1_y: i32,
+    mvd1_x: i32,
+    mvd1_y: i32,
+    is_direct: bool,
+) {
+    let pic_id0 = -1i32
+    let poc0 = 0i32
+    let lt0 = 0u8
+    if r0 >= 0i32 && r0.to_u32() < refs.l0_len {
+        let sl = refs.l0_slots[r0.to_u64()]
+        if sl >= 0i32 && dpb[sl.to_u64()].in_use {
+            let rp = dpb[sl.to_u64()]
+            pic_id0 = rp.pic_id
+            poc0 = rp.poc
+            lt0 = if rp.is_long_term { 1u8 } else { 0u8 }
+        }
+    }
+    let pic_id1 = -1i32
+    let poc1 = 0i32
+    let lt1 = 0u8
+    if r1 >= 0i32 && r1.to_u32() < refs.l1_len {
+        let sl = refs.l1_slots[r1.to_u64()]
+        if sl >= 0i32 && dpb[sl.to_u64()].in_use {
+            let rp = dpb[sl.to_u64()]
+            pic_id1 = rp.pic_id
+            poc1 = rp.poc
+            lt1 = if rp.is_long_term { 1u8 } else { 0u8 }
+        }
+    }
+
+    let b4_w = (p.mb_w * 4u32).to_u64()
+    let dir_u8 = if is_direct { 1u8 } else { 0u8 }
+    let dy = 0u32
+    while dy < bh4 {
+        let row = (y4 + dy).to_u64() * b4_w
+        let dx = 0u32
+        while dx < bw4 {
+            let idx = row + (x4 + dx).to_u64()
+            p.ref_l0[idx] = r0.to_i8()
+            p.mv_l0_x[idx] = mv0_x
+            p.mv_l0_y[idx] = mv0_y
+            p.mvd_l0_x[idx] = mvd0_x
+            p.mvd_l0_y[idx] = mvd0_y
+            p.ref_pic_id_l0[idx] = pic_id0
+            p.ref_poc_l0[idx] = poc0
+            p.ref_lt_l0[idx] = lt0
+
+            p.ref_l1[idx] = r1.to_i8()
+            p.mv_l1_x[idx] = mv1_x
+            p.mv_l1_y[idx] = mv1_y
+            p.mvd_l1_x[idx] = mvd1_x
+            p.mvd_l1_y[idx] = mvd1_y
+            p.ref_pic_id_l1[idx] = pic_id1
+            p.ref_poc_l1[idx] = poc1
+            p.ref_lt_l1[idx] = lt1
+
+            p.blk_is_direct[idx] = dir_u8
+            dx += 1u32
+        }
+        dy += 1u32
+    }
+}
+
+/// Marks a `(bw4 x bh4)` local block rectangle inside current MB as decoded in `decoded_mask`.
+priv fn dec_mark_decoded_mask(decoded_mask: u32, lx: u32, ly: u32, bw4: u32, bh4: u32) -> u32 {
+    let m = decoded_mask
+    let dy = 0u32
+    while dy < bh4 {
+        let dx = 0u32
+        while dx < bw4 {
+            let z = DEC_RASTER_TO_Z4[(ly + dy).to_u64() * 4u64 + (lx + dx).to_u64()]
+            m |= 1u32 << z
+            dx += 1u32
+        }
+        dy += 1u32
+    }
+    m
+}
+
+@inline
+priv fn dec_min_pos_ref(a: i32, b: i32) -> i32 {
+    if a < 0i32 {
+        b
+    } else if b < 0i32 {
+        a
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// Computes `colZeroFlag` for Spatial Direct (Section 8.4.1.2.2) at co-located 4x4 `(cx4, cy4)`.
+priv fn dec_spatial_col_zero(dpb: [DpbPic], refs: SliceRefLists, cx4: u32, cy4: u32) -> bool {
+    if refs.l1_len == 0u32 {
+        return false
+    }
+    let sl = refs.l1_slots[0]
+    if sl < 0i32 || !dpb[sl.to_u64()].in_use {
+        return false
+    }
+    let col_pic = dpb[sl.to_u64()]
+    if col_pic.is_long_term {
+        return false
+    }
+    let b4_w = col_pic.mb_w * 4u32
+    let b4_h = col_pic.mb_h * 4u32
+    if cx4 >= b4_w || cy4 >= b4_h {
+        return false
+    }
+    let idx = cy4.to_u64() * b4_w.to_u64() + cx4.to_u64()
+    if idx >= col_pic.col_ref_l0.len() {
+        return false
+    }
+    let r0 = col_pic.col_ref_l0[idx].to_i32()
+    if r0 >= 0i32 {
+        r0 == 0i32
+            && dec_abs_i32(col_pic.col_mv_l0_x[idx].to_i32()) <= 1i32
+            && dec_abs_i32(col_pic.col_mv_l0_y[idx].to_i32()) <= 1i32
+    } else {
+        let r1 = col_pic.col_ref_l1[idx].to_i32()
+        r1 == 0i32
+            && dec_abs_i32(col_pic.col_mv_l1_x[idx].to_i32()) <= 1i32
+            && dec_abs_i32(col_pic.col_mv_l1_y[idx].to_i32()) <= 1i32
+    }
+}
+
+/// Derives Spatial Direct (Section 8.4.1.2.2) or Temporal Direct (Section 8.4.1.2.3)
+/// motion vectors and reference indices for one 8x8 sub-MB `sub_idx` (`0..3`) of `(mb_x, mb_y)`.
+priv fn dec_derive_b_direct_sub8x8(
+    mut p: PicState,
+    dpb: [DpbPic],
+    sps: H264Sps,
+    sh: H264SliceHeader,
+    refs: SliceRefLists,
+    mb_x: u32,
+    mb_y: u32,
+    cur_mb_idx: u64,
+    cur_slice_id: i32,
+    sub_idx: u32,
+) {
+    let mb_x4 = (mb_x * 4u32).to_i32()
+    let mb_y4 = (mb_y * 4u32).to_i32()
+    let sx4 = mb_x * 4u32 + (sub_idx & 1u32) * 2u32
+    let sy4 = mb_y * 4u32 + (sub_idx >> 1) * 2u32
+
+    if sh.direct_spatial_mv_pred_flag {
+        // Spatial Direct ALWAYS uses the 16x16 MB's external neighbors A, B, C/D (decoded_mask = 0).
+        let (_, ra0, _, _) = dec_get_mv_neighbor(p, mb_x4 - 1i32, mb_y4, cur_mb_idx, cur_slice_id, 0u32, 0u32)
+        let (_, rb0, _, _) = dec_get_mv_neighbor(p, mb_x4, mb_y4 - 1i32, cur_mb_idx, cur_slice_id, 0u32, 0u32)
+        let (ac0, rc0, _, _) = dec_get_mv_neighbor(p, mb_x4 + 4i32, mb_y4 - 1i32, cur_mb_idx, cur_slice_id, 0u32, 0u32)
+        if !ac0 {
+            let (_, rd0, _, _) = dec_get_mv_neighbor(p, mb_x4 - 1i32, mb_y4 - 1i32, cur_mb_idx, cur_slice_id, 0u32, 0u32)
+            rc0 = rd0
+        }
+        let r0 = dec_min_pos_ref(ra0, dec_min_pos_ref(rb0, rc0))
+
+        let (_, ra1, _, _) = dec_get_mv_neighbor(p, mb_x4 - 1i32, mb_y4, cur_mb_idx, cur_slice_id, 0u32, 1u32)
+        let (_, rb1, _, _) = dec_get_mv_neighbor(p, mb_x4, mb_y4 - 1i32, cur_mb_idx, cur_slice_id, 0u32, 1u32)
+        let (ac1, rc1, _, _) = dec_get_mv_neighbor(p, mb_x4 + 4i32, mb_y4 - 1i32, cur_mb_idx, cur_slice_id, 0u32, 1u32)
+        if !ac1 {
+            let (_, rd1, _, _) = dec_get_mv_neighbor(p, mb_x4 - 1i32, mb_y4 - 1i32, cur_mb_idx, cur_slice_id, 0u32, 1u32)
+            rc1 = rd1
+        }
+        let r1 = dec_min_pos_ref(ra1, dec_min_pos_ref(rb1, rc1))
+
+        if r0 < 0i32 && r1 < 0i32 {
+            // directZeroPredFlag == 1
+            dec_fill_mv_rect(mut p, dpb, refs, sx4, sy4, 2u32, 2u32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, true)
+            return
+        }
+
+        let (mvp0_x, mvp0_y) = if r0 >= 0i32 {
+            dec_get_mv_pred(p, mb_x4, mb_y4, 4i32, cur_mb_idx, cur_slice_id, 0u32, 0u32, r0, 0u32)
+        } else {
+            (0i32, 0i32)
+        }
+        let (mvp1_x, mvp1_y) = if r1 >= 0i32 {
+            dec_get_mv_pred(p, mb_x4, mb_y4, 4i32, cur_mb_idx, cur_slice_id, 0u32, 1u32, r1, 0u32)
+        } else {
+            (0i32, 0i32)
+        }
+
+        if sps.direct_8x8_inference_flag {
+            let cx4 = mb_x * 4u32 + (sub_idx & 1u32) * 3u32
+            let cy4 = mb_y * 4u32 + (sub_idx >> 1) * 3u32
+            let cz = dec_spatial_col_zero(dpb, refs, cx4, cy4)
+            let mv0_x = if r0 >= 0i32 && !(cz && r0 == 0i32) { mvp0_x } else { 0i32 }
+            let mv0_y = if r0 >= 0i32 && !(cz && r0 == 0i32) { mvp0_y } else { 0i32 }
+            let mv1_x = if r1 >= 0i32 && !(cz && r1 == 0i32) { mvp1_x } else { 0i32 }
+            let mv1_y = if r1 >= 0i32 && !(cz && r1 == 0i32) { mvp1_y } else { 0i32 }
+            dec_fill_mv_rect(mut p, dpb, refs, sx4, sy4, 2u32, 2u32, r0, mv0_x, mv0_y, 0i32, 0i32, r1, mv1_x, mv1_y, 0i32, 0i32, true)
+        } else {
+            let dy = 0u32
+            while dy < 2u32 {
+                let dx = 0u32
+                while dx < 2u32 {
+                    let cx4 = sx4 + dx
+                    let cy4 = sy4 + dy
+                    let cz = dec_spatial_col_zero(dpb, refs, cx4, cy4)
+                    let mv0_x = if r0 >= 0i32 && !(cz && r0 == 0i32) { mvp0_x } else { 0i32 }
+                    let mv0_y = if r0 >= 0i32 && !(cz && r0 == 0i32) { mvp0_y } else { 0i32 }
+                    let mv1_x = if r1 >= 0i32 && !(cz && r1 == 0i32) { mvp1_x } else { 0i32 }
+                    let mv1_y = if r1 >= 0i32 && !(cz && r1 == 0i32) { mvp1_y } else { 0i32 }
+                    dec_fill_mv_rect(mut p, dpb, refs, cx4, cy4, 1u32, 1u32, r0, mv0_x, mv0_y, 0i32, 0i32, r1, mv1_x, mv1_y, 0i32, 0i32, true)
+                    dx += 1u32
+                }
+                dy += 1u32
+            }
+        }
+        return
+    }
+
+    // Temporal Direct (Section 8.4.1.2.3)
+    let step = if sps.direct_8x8_inference_flag { 2u32 } else { 1u32 }
+    let dy = 0u32
+    while dy < 2u32 {
+        let dx = 0u32
+        while dx < 2u32 {
+            let cx4 = if sps.direct_8x8_inference_flag {
+                mb_x * 4u32 + (sub_idx & 1u32) * 3u32
+            } else {
+                sx4 + dx
+            }
+            let cy4 = if sps.direct_8x8_inference_flag {
+                mb_y * 4u32 + (sub_idx >> 1) * 3u32
+            } else {
+                sy4 + dy
+            }
+            let out_r0 = 0i32
+            let out_r1 = 0i32
+            let out_mv0_x = 0i32
+            let out_mv0_y = 0i32
+            let out_mv1_x = 0i32
+            let out_mv1_y = 0i32
+
+            if refs.l1_len > 0u32 && refs.l1_slots[0] >= 0i32 && dpb[refs.l1_slots[0].to_u64()].in_use {
+                let col_pic = dpb[refs.l1_slots[0].to_u64()]
+                let cb4_w = col_pic.mb_w * 4u32
+                let cb4_h = col_pic.mb_h * 4u32
+                if cx4 < cb4_w && cy4 < cb4_h {
+                    let cidx = cy4.to_u64() * cb4_w.to_u64() + cx4.to_u64()
+                    if cidx < col_pic.col_ref_l0.len() {
+                        let cr0 = col_pic.col_ref_l0[cidx].to_i32()
+                        let cr1 = col_pic.col_ref_l1[cidx].to_i32()
+                        if cr0 >= 0i32 || cr1 >= 0i32 {
+                            let mv_col_x = if cr0 >= 0i32 { col_pic.col_mv_l0_x[cidx].to_i32() } else { col_pic.col_mv_l1_x[cidx].to_i32() }
+                            let mv_col_y = if cr0 >= 0i32 { col_pic.col_mv_l0_y[cidx].to_i32() } else { col_pic.col_mv_l1_y[cidx].to_i32() }
+                            let ref_poc_col = if cr0 >= 0i32 { col_pic.col_ref_poc_l0[cidx] } else { col_pic.col_ref_poc_l1[cidx] }
+                            let ref_lt_col = if cr0 >= 0i32 { col_pic.col_ref_lt_l0[cidx] != 0u8 } else { col_pic.col_ref_lt_l1[cidx] != 0u8 }
+
+                            let mapped = 0i32
+                            for i in 0u32..refs.l0_len {
+                                let sl0 = refs.l0_slots[i.to_u64()]
+                                if sl0 >= 0i32 && dpb[sl0.to_u64()].in_use {
+                                    let rp0 = dpb[sl0.to_u64()]
+                                    if rp0.poc == ref_poc_col && rp0.is_long_term == ref_lt_col {
+                                        mapped = i.to_i32()
+                                        break
+                                    }
+                                }
+                            }
+                            out_r0 = mapped
+                            let sl0 = if mapped.to_u32() < refs.l0_len { refs.l0_slots[mapped.to_u64()] } else { -1i32 }
+                            if sl0 >= 0i32 && dpb[sl0.to_u64()].in_use {
+                                let rp0 = dpb[sl0.to_u64()]
+                                let td = dec_clip_i32(col_pic.poc - rp0.poc, -128i32, 127i32)
+                                if rp0.is_long_term || td == 0i32 {
+                                    out_mv0_x = mv_col_x
+                                    out_mv0_y = mv_col_y
+                                    out_mv1_x = 0i32
+                                    out_mv1_y = 0i32
+                                } else {
+                                    let tb = dec_clip_i32(p.poc - rp0.poc, -128i32, 127i32)
+                                    let tx = (16384i32 + (dec_abs_i32(td) >> 1)) / td
+                                    let dsf = dec_clip_i32((tb * tx + 32i32) >> 6, -1024i32, 1023i32)
+                                    out_mv0_x = (dsf * mv_col_x + 128i32) >> 8
+                                    out_mv0_y = (dsf * mv_col_y + 128i32) >> 8
+                                    out_mv1_x = out_mv0_x - mv_col_x
+                                    out_mv1_y = out_mv0_y - mv_col_y
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            dec_fill_mv_rect(mut p, dpb, refs, sx4 + dx, sy4 + dy, step, step, out_r0, out_mv0_x, out_mv0_y, 0i32, 0i32, out_r1, out_mv1_x, out_mv1_y, 0i32, 0i32, true)
+            dx += step
+        }
+        dy += step
+    }
+}
+
+/// Performs Luma + Chroma Motion Compensation and Default/Explicit/Implicit Weighted
+/// Prediction (Section 8.4.2) for one rectangular inter partition `(x4, y4, bw4, bh4)`.
+priv fn dec_mc_partition(
+    mut p: PicState,
+    dpb: [DpbPic],
+    pps: H264Pps,
+    sh: H264SliceHeader,
+    refs: SliceRefLists,
+    x4: u32,
+    y4: u32,
+    bw4: u32,
+    bh4: u32,
+) {
+    let b4_w = (p.mb_w * 4u32).to_u64()
+    let idx = y4.to_u64() * b4_w + x4.to_u64()
+    let r0 = p.ref_l0[idx].to_i32()
+    let r1 = p.ref_l1[idx].to_i32()
+    let use_l0 = r0 >= 0i32
+    let use_l1 = r1 >= 0i32
+    if !use_l0 && !use_l1 {
+        return
+    }
+
+    let px = (x4 * 4u32).to_u64()
+    let py = (y4 * 4u32).to_u64()
+    let bw = (bw4 * 4u32).to_u64()
+    let bh = (bh4 * 4u32).to_u64()
+    let cpx = px >> 1
+    let cpy = py >> 1
+    let cbw = bw >> 1
+    let cbh = bh >> 1
+    let dst_y_off = py * p.stride_y + px
+    let dst_uv_off = cpy * p.stride_uv + cpx
+
+    let is_b = sh.slice_type == H264_SLICE_B
+    let explicit_uni = (!is_b && pps.weighted_pred_flag) || (is_b && pps.weighted_bipred_idc == 1u32)
+    let explicit_bi = is_b && pps.weighted_bipred_idc == 1u32
+    let implicit_bi = is_b && pps.weighted_bipred_idc == 2u32
+
+    let sl0 = if use_l0 && refs.l0_len > 0u32 {
+        let clamped = if r0.to_u32() < refs.l0_len { r0.to_u64() } else { (refs.l0_len - 1u32).to_u64() }
+        refs.l0_slots[clamped]
+    } else {
+        -1i32
+    }
+    let sl1 = if use_l1 && refs.l1_len > 0u32 {
+        let clamped = if r1.to_u32() < refs.l1_len { r1.to_u64() } else { (refs.l1_len - 1u32).to_u64() }
+        refs.l1_slots[clamped]
+    } else {
+        -1i32
+    }
+
+    if use_l0 && !use_l1 {
+        if sl0 < 0i32 || !dpb[sl0.to_u64()].in_use { return }
+        let rp0 = dpb[sl0.to_u64()]
+        let rw = (rp0.mb_w * 16u32).to_i32()
+        let rh = (rp0.mb_h * 16u32).to_i32()
+        let crw = (rp0.mb_w * 8u32).to_i32()
+        let crh = (rp0.mb_h * 8u32).to_i32()
+        let qx = (px.to_i32() << 2) + p.mv_l0_x[idx]
+        let qy = (py.to_i32() << 2) + p.mv_l0_y[idx]
+        let ex = (cpx.to_i32() << 3) + p.mv_l0_x[idx]
+        let ey = (cpy.to_i32() << 3) + p.mv_l0_y[idx]
+
+        if explicit_uni && sh.pred_weight_table.present && r0.to_u64() < sh.pred_weight_table.l0.len() {
+            let we = sh.pred_weight_table.l0[r0.to_u64()]
+            let tmp_y = [0u8; 256]
+            let tmp_u = [0u8; 64]
+            let tmp_v = [0u8; 64]
+            h264_mc_luma(rp0.y.view_of(), rw, rh, rp0.stride_y, qx, qy, bw, bh, mut tmp_y, 0u64, bw)
+            h264_weight_uni(tmp_y, bw, bh, sh.pred_weight_table.luma_log2_weight_denom, we.luma_weight, we.luma_offset, mut p.y.slice_mut(0u64, p.y.len()), dst_y_off, p.stride_y)
+            h264_mc_chroma(rp0.u.view_of(), crw, crh, rp0.stride_uv, ex, ey, cbw, cbh, mut tmp_u, 0u64, cbw)
+            h264_weight_uni(tmp_u, cbw, cbh, sh.pred_weight_table.chroma_log2_weight_denom, we.chroma_weight[0], we.chroma_offset[0], mut p.u.slice_mut(0u64, p.u.len()), dst_uv_off, p.stride_uv)
+            h264_mc_chroma(rp0.v.view_of(), crw, crh, rp0.stride_uv, ex, ey, cbw, cbh, mut tmp_v, 0u64, cbw)
+            h264_weight_uni(tmp_v, cbw, cbh, sh.pred_weight_table.chroma_log2_weight_denom, we.chroma_weight[1], we.chroma_offset[1], mut p.v.slice_mut(0u64, p.v.len()), dst_uv_off, p.stride_uv)
+        } else {
+            h264_mc_luma(rp0.y.view_of(), rw, rh, rp0.stride_y, qx, qy, bw, bh, mut p.y.slice_mut(0u64, p.y.len()), dst_y_off, p.stride_y)
+            h264_mc_chroma(rp0.u.view_of(), crw, crh, rp0.stride_uv, ex, ey, cbw, cbh, mut p.u.slice_mut(0u64, p.u.len()), dst_uv_off, p.stride_uv)
+            h264_mc_chroma(rp0.v.view_of(), crw, crh, rp0.stride_uv, ex, ey, cbw, cbh, mut p.v.slice_mut(0u64, p.v.len()), dst_uv_off, p.stride_uv)
+        }
+        return
+    }
+
+    if !use_l0 && use_l1 {
+        if sl1 < 0i32 || !dpb[sl1.to_u64()].in_use { return }
+        let rp1 = dpb[sl1.to_u64()]
+        let rw = (rp1.mb_w * 16u32).to_i32()
+        let rh = (rp1.mb_h * 16u32).to_i32()
+        let crw = (rp1.mb_w * 8u32).to_i32()
+        let crh = (rp1.mb_h * 8u32).to_i32()
+        let qx = (px.to_i32() << 2) + p.mv_l1_x[idx]
+        let qy = (py.to_i32() << 2) + p.mv_l1_y[idx]
+        let ex = (cpx.to_i32() << 3) + p.mv_l1_x[idx]
+        let ey = (cpy.to_i32() << 3) + p.mv_l1_y[idx]
+
+        if explicit_uni && sh.pred_weight_table.present && r1.to_u64() < sh.pred_weight_table.l1.len() {
+            let we = sh.pred_weight_table.l1[r1.to_u64()]
+            let tmp_y = [0u8; 256]
+            let tmp_u = [0u8; 64]
+            let tmp_v = [0u8; 64]
+            h264_mc_luma(rp1.y.view_of(), rw, rh, rp1.stride_y, qx, qy, bw, bh, mut tmp_y, 0u64, bw)
+            h264_weight_uni(tmp_y, bw, bh, sh.pred_weight_table.luma_log2_weight_denom, we.luma_weight, we.luma_offset, mut p.y.slice_mut(0u64, p.y.len()), dst_y_off, p.stride_y)
+            h264_mc_chroma(rp1.u.view_of(), crw, crh, rp1.stride_uv, ex, ey, cbw, cbh, mut tmp_u, 0u64, cbw)
+            h264_weight_uni(tmp_u, cbw, cbh, sh.pred_weight_table.chroma_log2_weight_denom, we.chroma_weight[0], we.chroma_offset[0], mut p.u.slice_mut(0u64, p.u.len()), dst_uv_off, p.stride_uv)
+            h264_mc_chroma(rp1.v.view_of(), crw, crh, rp1.stride_uv, ex, ey, cbw, cbh, mut tmp_v, 0u64, cbw)
+            h264_weight_uni(tmp_v, cbw, cbh, sh.pred_weight_table.chroma_log2_weight_denom, we.chroma_weight[1], we.chroma_offset[1], mut p.v.slice_mut(0u64, p.v.len()), dst_uv_off, p.stride_uv)
+        } else {
+            h264_mc_luma(rp1.y.view_of(), rw, rh, rp1.stride_y, qx, qy, bw, bh, mut p.y.slice_mut(0u64, p.y.len()), dst_y_off, p.stride_y)
+            h264_mc_chroma(rp1.u.view_of(), crw, crh, rp1.stride_uv, ex, ey, cbw, cbh, mut p.u.slice_mut(0u64, p.u.len()), dst_uv_off, p.stride_uv)
+            h264_mc_chroma(rp1.v.view_of(), crw, crh, rp1.stride_uv, ex, ey, cbw, cbh, mut p.v.slice_mut(0u64, p.v.len()), dst_uv_off, p.stride_uv)
+        }
+        return
+    }
+
+    // Bi-prediction (L0 + L1)
+    if sl0 < 0i32 || sl1 < 0i32 || !dpb[sl0.to_u64()].in_use || !dpb[sl1.to_u64()].in_use { return }
+    let rp0 = dpb[sl0.to_u64()]
+    let rp1 = dpb[sl1.to_u64()]
+
+    let p0_y = [0u8; 256]
+    let p1_y = [0u8; 256]
+    let p0_u = [0u8; 64]
+    let p1_u = [0u8; 64]
+    let p0_v = [0u8; 64]
+    let p1_v = [0u8; 64]
+
+    let rw0 = (rp0.mb_w * 16u32).to_i32()
+    let rh0 = (rp0.mb_h * 16u32).to_i32()
+    let crw0 = (rp0.mb_w * 8u32).to_i32()
+    let crh0 = (rp0.mb_h * 8u32).to_i32()
+    h264_mc_luma(rp0.y.view_of(), rw0, rh0, rp0.stride_y, (px.to_i32() << 2) + p.mv_l0_x[idx], (py.to_i32() << 2) + p.mv_l0_y[idx], bw, bh, mut p0_y, 0u64, bw)
+    h264_mc_chroma(rp0.u.view_of(), crw0, crh0, rp0.stride_uv, (cpx.to_i32() << 3) + p.mv_l0_x[idx], (cpy.to_i32() << 3) + p.mv_l0_y[idx], cbw, cbh, mut p0_u, 0u64, cbw)
+    h264_mc_chroma(rp0.v.view_of(), crw0, crh0, rp0.stride_uv, (cpx.to_i32() << 3) + p.mv_l0_x[idx], (cpy.to_i32() << 3) + p.mv_l0_y[idx], cbw, cbh, mut p0_v, 0u64, cbw)
+
+    let rw1 = (rp1.mb_w * 16u32).to_i32()
+    let rh1 = (rp1.mb_h * 16u32).to_i32()
+    let crw1 = (rp1.mb_w * 8u32).to_i32()
+    let crh1 = (rp1.mb_h * 8u32).to_i32()
+    h264_mc_luma(rp1.y.view_of(), rw1, rh1, rp1.stride_y, (px.to_i32() << 2) + p.mv_l1_x[idx], (py.to_i32() << 2) + p.mv_l1_y[idx], bw, bh, mut p1_y, 0u64, bw)
+    h264_mc_chroma(rp1.u.view_of(), crw1, crh1, rp1.stride_uv, (cpx.to_i32() << 3) + p.mv_l1_x[idx], (cpy.to_i32() << 3) + p.mv_l1_y[idx], cbw, cbh, mut p1_u, 0u64, cbw)
+    h264_mc_chroma(rp1.v.view_of(), crw1, crh1, rp1.stride_uv, (cpx.to_i32() << 3) + p.mv_l1_x[idx], (cpy.to_i32() << 3) + p.mv_l1_y[idx], cbw, cbh, mut p1_v, 0u64, cbw)
+
+    if explicit_bi && sh.pred_weight_table.present
+        && r0.to_u64() < sh.pred_weight_table.l0.len()
+        && r1.to_u64() < sh.pred_weight_table.l1.len()
+    {
+        let w0 = sh.pred_weight_table.l0[r0.to_u64()]
+        let w1 = sh.pred_weight_table.l1[r1.to_u64()]
+        let ld = sh.pred_weight_table.luma_log2_weight_denom
+        let cd = sh.pred_weight_table.chroma_log2_weight_denom
+        h264_weight_bi(p0_y, p1_y, bw, bh, ld, w0.luma_weight, w0.luma_offset, w1.luma_weight, w1.luma_offset, mut p.y.slice_mut(0u64, p.y.len()), dst_y_off, p.stride_y)
+        h264_weight_bi(p0_u, p1_u, cbw, cbh, cd, w0.chroma_weight[0], w0.chroma_offset[0], w1.chroma_weight[0], w1.chroma_offset[0], mut p.u.slice_mut(0u64, p.u.len()), dst_uv_off, p.stride_uv)
+        h264_weight_bi(p0_v, p1_v, cbw, cbh, cd, w0.chroma_weight[1], w0.chroma_offset[1], w1.chroma_weight[1], w1.chroma_offset[1], mut p.v.slice_mut(0u64, p.v.len()), dst_uv_off, p.stride_uv)
+    } else if implicit_bi && !rp0.is_long_term && !rp1.is_long_term {
+        let (w0, w1) = h264_implicit_weights(p.poc, rp0.poc, rp1.poc)
+        h264_weight_bi(p0_y, p1_y, bw, bh, 5u32, w0, 0i32, w1, 0i32, mut p.y.slice_mut(0u64, p.y.len()), dst_y_off, p.stride_y)
+        h264_weight_bi(p0_u, p1_u, cbw, cbh, 5u32, w0, 0i32, w1, 0i32, mut p.u.slice_mut(0u64, p.u.len()), dst_uv_off, p.stride_uv)
+        h264_weight_bi(p0_v, p1_v, cbw, cbh, 5u32, w0, 0i32, w1, 0i32, mut p.v.slice_mut(0u64, p.v.len()), dst_uv_off, p.stride_uv)
+    } else {
+        h264_bipred_avg(p0_y, p1_y, bw, bh, mut p.y.slice_mut(0u64, p.y.len()), dst_y_off, p.stride_y)
+        h264_bipred_avg(p0_u, p1_u, cbw, cbh, mut p.u.slice_mut(0u64, p.u.len()), dst_uv_off, p.stride_uv)
+        h264_bipred_avg(p0_v, p1_v, cbw, cbh, mut p.v.slice_mut(0u64, p.v.len()), dst_uv_off, p.stride_uv)
+    }
+}
+
+/// Runs motion compensation for an 8x8 B-Direct sub-MB (either one 8x8 or four 4x4s).
+priv fn dec_mc_b_direct_sub8x8(
+    mut p: PicState,
+    dpb: [DpbPic],
+    sps: H264Sps,
+    pps: H264Pps,
+    sh: H264SliceHeader,
+    refs: SliceRefLists,
+    mb_x: u32,
+    mb_y: u32,
+    sub_idx: u32,
+) {
+    let sx4 = mb_x * 4u32 + (sub_idx & 1u32) * 2u32
+    let sy4 = mb_y * 4u32 + (sub_idx >> 1) * 2u32
+    if sps.direct_8x8_inference_flag {
+        dec_mc_partition(mut p, dpb, pps, sh, refs, sx4, sy4, 2u32, 2u32)
+    } else {
+        dec_mc_partition(mut p, dpb, pps, sh, refs, sx4, sy4, 1u32, 1u32)
+        dec_mc_partition(mut p, dpb, pps, sh, refs, sx4 + 1u32, sy4, 1u32, 1u32)
+        dec_mc_partition(mut p, dpb, pps, sh, refs, sx4, sy4 + 1u32, 1u32, 1u32)
+        dec_mc_partition(mut p, dpb, pps, sh, refs, sx4 + 1u32, sy4 + 1u32, 1u32, 1u32)
+    }
+}
+
+// ============================================================================
+// 5. Residual Decoding (CAVLC & CABAC) & Macroblock Reconstruction
+// ============================================================================
+
+/// Returns CAVLC `nC` neighbor non-zero count for luma 4x4 block `(x4, y4)` (Section 9.2.1).
+priv fn dec_cavlc_nc_luma(p: PicState, x4: u32, y4: u32, cur_slice_id: i32) -> i32 {
+    let b4_w = (p.mb_w * 4u32).to_u64()
+    let avail_a = false
+    let na = 0i32
+    if x4 > 0u32 {
+        let amb = (y4 >> 2).to_u64() * p.mb_w.to_u64() + ((x4 - 1u32) >> 2).to_u64()
+        if p.mb_slice_id[amb] == cur_slice_id {
+            avail_a = true
+            na = p.nz_y[y4.to_u64() * b4_w + (x4 - 1u32).to_u64()].to_i32()
+        }
+    }
+    let avail_b = false
+    let nb = 0i32
+    if y4 > 0u32 {
+        let bmb = ((y4 - 1u32) >> 2).to_u64() * p.mb_w.to_u64() + (x4 >> 2).to_u64()
+        if p.mb_slice_id[bmb] == cur_slice_id {
+            avail_b = true
+            nb = p.nz_y[(y4 - 1u32).to_u64() * b4_w + x4.to_u64()].to_i32()
+        }
+    }
+    if avail_a && avail_b {
+        (na + nb + 1i32) >> 1
+    } else if avail_a {
+        na
+    } else if avail_b {
+        nb
+    } else {
+        0i32
+    }
+}
+
+/// Returns CAVLC `nC` neighbor non-zero count for chroma 4x4 block `(xc, yc)` (`is_cr`: Cb=false, Cr=true).
+priv fn dec_cavlc_nc_chroma(p: PicState, xc: u32, yc: u32, is_cr: bool, cur_slice_id: i32) -> i32 {
+    let c4_w = (p.mb_w * 2u32).to_u64()
+    let avail_a = false
+    let na = 0i32
+    if xc > 0u32 {
+        let amb = (yc >> 1).to_u64() * p.mb_w.to_u64() + ((xc - 1u32) >> 1).to_u64()
+        if p.mb_slice_id[amb] == cur_slice_id {
+            avail_a = true
+            let idx = yc.to_u64() * c4_w + (xc - 1u32).to_u64()
+            na = if is_cr { p.nz_cr[idx].to_i32() } else { p.nz_cb[idx].to_i32() }
+        }
+    }
+    let avail_b = false
+    let nb = 0i32
+    if yc > 0u32 {
+        let bmb = ((yc - 1u32) >> 1).to_u64() * p.mb_w.to_u64() + (xc >> 1).to_u64()
+        if p.mb_slice_id[bmb] == cur_slice_id {
+            avail_b = true
+            let idx = (yc - 1u32).to_u64() * c4_w + xc.to_u64()
+            nb = if is_cr { p.nz_cr[idx].to_i32() } else { p.nz_cb[idx].to_i32() }
+        }
+    }
+    if avail_a && avail_b {
+        (na + nb + 1i32) >> 1
+    } else if avail_a {
+        na
+    } else if avail_b {
+        nb
+    } else {
+        0i32
+    }
+}
+
+/// Computes CABAC `coded_block_flag` context increment `condA + 2*condB` (Section 9.3.3.1.1.9).
+priv fn dec_cabac_cbf_ctx_dc(
+    p: PicState,
+    mb_x: u32,
+    mb_y: u32,
+    cur_slice_id: i32,
+    cur_is_intra: bool,
+    cat: u32,
+    is_cr: bool,
+) -> u64 {
+    let mb_w = p.mb_w.to_u64()
+    let cond_a = if mb_x > 0u32 {
+        let nidx = mb_y.to_u64() * mb_w + (mb_x - 1u32).to_u64()
+        if p.mb_slice_id[nidx] != cur_slice_id {
+            if cur_is_intra { 1u64 } else { 0u64 }
+        } else if p.mb_is_pcm[nidx] != 0u8 {
+            1u64
+        } else if cat == H264_CTX_CAT_LUMA_DC_16X16 {
+            if p.mb_is_i16x16[nidx] != 0u8 { p.mb_cbf_luma_dc[nidx].to_u64() } else { 0u64 }
+        } else {
+            if is_cr { p.mb_cbf_cr_dc[nidx].to_u64() } else { p.mb_cbf_cb_dc[nidx].to_u64() }
+        }
+    } else {
+        if cur_is_intra { 1u64 } else { 0u64 }
+    }
+
+    let cond_b = if mb_y > 0u32 {
+        let nidx = (mb_y - 1u32).to_u64() * mb_w + mb_x.to_u64()
+        if p.mb_slice_id[nidx] != cur_slice_id {
+            if cur_is_intra { 1u64 } else { 0u64 }
+        } else if p.mb_is_pcm[nidx] != 0u8 {
+            1u64
+        } else if cat == H264_CTX_CAT_LUMA_DC_16X16 {
+            if p.mb_is_i16x16[nidx] != 0u8 { p.mb_cbf_luma_dc[nidx].to_u64() } else { 0u64 }
+        } else {
+            if is_cr { p.mb_cbf_cr_dc[nidx].to_u64() } else { p.mb_cbf_cb_dc[nidx].to_u64() }
+        }
+    } else {
+        if cur_is_intra { 1u64 } else { 0u64 }
+    }
+    cond_a + 2u64 * cond_b
+}
+
+priv fn dec_cabac_cbf_ctx_luma4x4(
+    p: PicState,
+    x4: u32,
+    y4: u32,
+    cur_slice_id: i32,
+    cur_is_intra: bool,
+) -> u64 {
+    let mb_w = p.mb_w.to_u64()
+    let b4_w = mb_w * 4u64
+    let cond_a = if x4 > 0u32 {
+        let nmb = (y4 >> 2).to_u64() * mb_w + ((x4 - 1u32) >> 2).to_u64()
+        if p.mb_slice_id[nmb] != cur_slice_id {
+            if cur_is_intra { 1u64 } else { 0u64 }
+        } else if p.mb_is_pcm[nmb] != 0u8 {
+            1u64
+        } else {
+            p.cbf_y[y4.to_u64() * b4_w + (x4 - 1u32).to_u64()].to_u64()
+        }
+    } else {
+        if cur_is_intra { 1u64 } else { 0u64 }
+    }
+
+    let cond_b = if y4 > 0u32 {
+        let nmb = ((y4 - 1u32) >> 2).to_u64() * mb_w + (x4 >> 2).to_u64()
+        if p.mb_slice_id[nmb] != cur_slice_id {
+            if cur_is_intra { 1u64 } else { 0u64 }
+        } else if p.mb_is_pcm[nmb] != 0u8 {
+            1u64
+        } else {
+            p.cbf_y[(y4 - 1u32).to_u64() * b4_w + x4.to_u64()].to_u64()
+        }
+    } else {
+        if cur_is_intra { 1u64 } else { 0u64 }
+    }
+    cond_a + 2u64 * cond_b
+}
+
+priv fn dec_cabac_cbf_ctx_chroma4x4(
+    p: PicState,
+    xc: u32,
+    yc: u32,
+    is_cr: bool,
+    cur_slice_id: i32,
+    cur_is_intra: bool,
+) -> u64 {
+    let mb_w = p.mb_w.to_u64()
+    let c4_w = mb_w * 2u64
+    let cond_a = if xc > 0u32 {
+        let nmb = (yc >> 1).to_u64() * mb_w + ((xc - 1u32) >> 1).to_u64()
+        if p.mb_slice_id[nmb] != cur_slice_id {
+            if cur_is_intra { 1u64 } else { 0u64 }
+        } else if p.mb_is_pcm[nmb] != 0u8 {
+            1u64
+        } else {
+            let idx = yc.to_u64() * c4_w + (xc - 1u32).to_u64()
+            if is_cr { p.cbf_cr[idx].to_u64() } else { p.cbf_cb[idx].to_u64() }
+        }
+    } else {
+        if cur_is_intra { 1u64 } else { 0u64 }
+    }
+
+    let cond_b = if yc > 0u32 {
+        let nmb = ((yc - 1u32) >> 1).to_u64() * mb_w + (xc >> 1).to_u64()
+        if p.mb_slice_id[nmb] != cur_slice_id {
+            if cur_is_intra { 1u64 } else { 0u64 }
+        } else if p.mb_is_pcm[nmb] != 0u8 {
+            1u64
+        } else {
+            let idx = (yc - 1u32).to_u64() * c4_w + xc.to_u64()
+            if is_cr { p.cbf_cr[idx].to_u64() } else { p.cbf_cb[idx].to_u64() }
+        }
+    } else {
+        if cur_is_intra { 1u64 } else { 0u64 }
+    }
+    cond_a + 2u64 * cond_b
+}
+
+/// Decodes one 4x4 (or 2x2 ChromaDC) residual block into raster order `out_raster`.
+/// Returns non-zero count (`>= 0`) or `-1` on error.
+priv fn dec_residual_block_4x4(
+    use_cabac: bool,
+    mut br: BitReader,
+    mut cabac: CabacDecoder,
+    ctx_cat: u32,
+    cbf_inc: u64,
+    cavlc_nc: i32,
+    start_idx: u32,
+    max_coeff: u32,
+    mut out_raster: [i32],
+) -> i32 {
+    if !use_cabac {
+        for elem in mut out_raster {
+            elem = 0i32
+        }
+        return cavlc_decode_block_raster(mut br, cavlc_nc, start_idx, max_coeff, mut out_raster)
+    }
+    let scan = [0i32; 16]
+    let nz = cabac.decode_residual_block_4x4(ctx_cat, cbf_inc, max_coeff, mut scan)
+    if nz < 0i32 {
+        return -1i32
+    }
+    for elem in mut out_raster {
+        elem = 0i32
+    }
+    if nz == 0i32 {
+        return 0i32
+    }
+    if ctx_cat == H264_CTX_CAT_CHROMA_DC {
+        for i in 0u64..4u64 {
+            out_raster[i] = scan[i]
+        }
+    } else {
+        for i in start_idx..(start_idx + max_coeff) {
+            let r = H264_ZIGZAG_4X4[i.to_u64()].to_u64()
+            out_raster[r] = scan[(i - start_idx).to_u64()]
+        }
+    }
+    nz
+}
+
+/// Decodes one High Profile 8x8 luma residual block (`i8x8` in `0..3`) into raster order `out_raster[0..64]`.
+/// Updates `p.nz_y` and `p.cbf_y` for all four 4x4 sub-blocks of `i8x8`.
+priv fn dec_residual_block_8x8(
+    use_cabac: bool,
+    mut br: BitReader,
+    mut cabac: CabacDecoder,
+    mut p: PicState,
+    mb_x: u32,
+    mb_y: u32,
+    i8x8: u32,
+    cur_slice_id: i32,
+    mut out_raster: [i32],
+) -> i32 {
+    for i in 0u64..64u64 {
+        out_raster[i] = 0i32
+    }
+    let b4_w = (p.mb_w * 4u32).to_u64()
+    let sx4 = mb_x * 4u32 + (i8x8 & 1u32) * 2u32
+    let sy4 = mb_y * 4u32 + (i8x8 >> 1) * 2u32
+
+    if use_cabac {
+        let scan64 = [0i32; 64]
+        let nz = cabac.decode_residual_block_8x8(mut scan64)
+        if nz < 0i32 {
+            return -1i32
+        }
+        for k in 0u64..64u64 {
+            if scan64[k] != 0i32 {
+                let r = H264_ZIGZAG_8X8[k].to_u64()
+                out_raster[r] = scan64[k]
+            }
+        }
+        let flag = if nz > 0i32 { 1u8 } else { 0u8 }
+        let nz_u8 = if nz > 16i32 { 16u8 } else { nz.to_u8() }
+        for dy in 0u32..2u32 {
+            for dx in 0u32..2u32 {
+                let idx = (sy4 + dy).to_u64() * b4_w + (sx4 + dx).to_u64()
+                p.cbf_y[idx] = flag
+                p.nz_y[idx] = nz_u8
+            }
+        }
+        return nz
+    }
+
+    // CAVLC 8x8 (Section 7.3.5.3.2): 4 interleaved 4x4 CAVLC blocks
+    let total_nz = 0i32
+    let sub = 0u32
+    while sub < 4u32 {
+        let bx4 = sx4 + (sub & 1u32)
+        let by4 = sy4 + (sub >> 1)
+        let nc = dec_cavlc_nc_luma(p, bx4, by4, cur_slice_id)
+        let scan16 = [0i32; 16]
+        let nz = cavlc_decode_block(mut br, nc, 16u32, mut scan16)
+        if nz < 0i32 {
+            return -1i32
+        }
+        let idx = by4.to_u64() * b4_w + bx4.to_u64()
+        p.nz_y[idx] = nz.to_u8()
+        p.cbf_y[idx] = if nz > 0i32 { 1u8 } else { 0u8 }
+        total_nz += nz
+        if nz > 0i32 {
+            for k in 0u32..16u32 {
+                let v = scan16[k.to_u64()]
+                if v != 0i32 {
+                    let s8 = (k * 4u32 + sub).to_u64()
+                    let r = H264_ZIGZAG_8X8[s8].to_u64()
+                    out_raster[r] = v
+                }
+            }
+        }
+        sub += 1u32
+    }
+    if total_nz > 0i32 {
+        // For deblocking bS=2 on 8x8 blocks: any non-zero coeff in 8x8 marks all 4 sub-blocks.
+        for dy in 0u32..2u32 {
+            for dx in 0u32..2u32 {
+                let idx = (sy4 + dy).to_u64() * b4_w + (sx4 + dx).to_u64()
+                p.cbf_y[idx] = 1u8
+            }
+        }
+    }
+    total_nz
+}
+
+/// Decodes and adds Chroma DC + AC residuals (`cbp_chroma` in `0..2`) to `p.u` and `p.v`.
+priv fn dec_decode_and_add_chroma_residual(
+    use_cabac: bool,
+    mut br: BitReader,
+    mut cabac: CabacDecoder,
+    mut p: PicState,
+    pps: H264Pps,
+    sc: PpsScalingRaster,
+    mb_x: u32,
+    mb_y: u32,
+    cur_mb_idx: u64,
+    cur_slice_id: i32,
+    cur_is_intra: bool,
+    cbp_chroma: u32,
+    mb_qp_y: i32,
+) -> bool {
+    if cbp_chroma == 0u32 {
+        return true
+    }
+    let qp_cb = h264_chroma_qp(mb_qp_y + pps.chroma_qp_index_offset)
+    let qp_cr = h264_chroma_qp(mb_qp_y + pps.second_chroma_qp_index_offset)
+    let sc_cb_idx = if cur_is_intra { 1u64 } else { 4u64 }
+    let sc_cr_idx = if cur_is_intra { 2u64 } else { 5u64 }
+
+    // 1. Chroma DC (Cb then Cr)
+    let dc_cb = [0i32; 4]
+    let cbf_cb_dc = dec_cabac_cbf_ctx_dc(p, mb_x, mb_y, cur_slice_id, cur_is_intra, H264_CTX_CAT_CHROMA_DC, false)
+    let nz_cb_dc = dec_residual_block_4x4(use_cabac, mut br, mut cabac, H264_CTX_CAT_CHROMA_DC, cbf_cb_dc, -1i32, 0u32, 4u32, mut dc_cb)
+    if nz_cb_dc < 0i32 { return false }
+    p.mb_cbf_cb_dc[cur_mb_idx] = if nz_cb_dc > 0i32 { 1u8 } else { 0u8 }
+    if nz_cb_dc > 0i32 {
+        h264_chroma_dc_ihad2x2(mut dc_cb, qp_cb, sc.s4[sc_cb_idx][0])
+    }
+
+    let dc_cr = [0i32; 4]
+    let cbf_cr_dc = dec_cabac_cbf_ctx_dc(p, mb_x, mb_y, cur_slice_id, cur_is_intra, H264_CTX_CAT_CHROMA_DC, true)
+    let nz_cr_dc = dec_residual_block_4x4(use_cabac, mut br, mut cabac, H264_CTX_CAT_CHROMA_DC, cbf_cr_dc, -1i32, 0u32, 4u32, mut dc_cr)
+    if nz_cr_dc < 0i32 { return false }
+    p.mb_cbf_cr_dc[cur_mb_idx] = if nz_cr_dc > 0i32 { 1u8 } else { 0u8 }
+    if nz_cr_dc > 0i32 {
+        h264_chroma_dc_ihad2x2(mut dc_cr, qp_cr, sc.s4[sc_cr_idx][0])
+    }
+
+    let c4_w = (p.mb_w * 2u32).to_u64()
+    let base_cx = mb_x * 2u32
+    let base_cy = mb_y * 2u32
+
+    // 2. Chroma AC (Cb then Cr) if cbp_chroma == 2, else DC-only add.
+    if cbp_chroma == 2u32 {
+        // Cb AC blocks 0..3
+        for blk in 0u32..4u32 {
+            let lx = blk & 1u32
+            let ly = blk >> 1
+            let xc = base_cx + lx
+            let yc = base_cy + ly
+            let nc = dec_cavlc_nc_chroma(p, xc, yc, false, cur_slice_id)
+            let cbf_inc = dec_cabac_cbf_ctx_chroma4x4(p, xc, yc, false, cur_slice_id, cur_is_intra)
+            let ac = [0i32; 16]
+            let nz = dec_residual_block_4x4(use_cabac, mut br, mut cabac, H264_CTX_CAT_CHROMA_AC, cbf_inc, nc, 1u32, 15u32, mut ac)
+            if nz < 0i32 { return false }
+            let cidx = yc.to_u64() * c4_w + xc.to_u64()
+            p.nz_cb[cidx] = nz.to_u8()
+            p.cbf_cb[cidx] = if nz > 0i32 { 1u8 } else { 0u8 }
+            let dst_off = (yc * 4u32).to_u64() * p.stride_uv + (xc * 4u32).to_u64()
+            if nz > 0i32 {
+                h264_idct4x4_add(ac, qp_cb, sc.s4[sc_cb_idx], true, dc_cb[blk.to_u64()], mut p.u.slice_mut(0u64, p.u.len()), dst_off, p.stride_uv)
+            } else if dc_cb[blk.to_u64()] != 0i32 {
+                h264_idct4x4_dc_add(dc_cb[blk.to_u64()], mut p.u.slice_mut(0u64, p.u.len()), dst_off, p.stride_uv)
+            }
+        }
+        // Cr AC blocks 0..3
+        for blk in 0u32..4u32 {
+            let lx = blk & 1u32
+            let ly = blk >> 1
+            let xc = base_cx + lx
+            let yc = base_cy + ly
+            let nc = dec_cavlc_nc_chroma(p, xc, yc, true, cur_slice_id)
+            let cbf_inc = dec_cabac_cbf_ctx_chroma4x4(p, xc, yc, true, cur_slice_id, cur_is_intra)
+            let ac = [0i32; 16]
+            let nz = dec_residual_block_4x4(use_cabac, mut br, mut cabac, H264_CTX_CAT_CHROMA_AC, cbf_inc, nc, 1u32, 15u32, mut ac)
+            if nz < 0i32 { return false }
+            let cidx = yc.to_u64() * c4_w + xc.to_u64()
+            p.nz_cr[cidx] = nz.to_u8()
+            p.cbf_cr[cidx] = if nz > 0i32 { 1u8 } else { 0u8 }
+            let dst_off = (yc * 4u32).to_u64() * p.stride_uv + (xc * 4u32).to_u64()
+            if nz > 0i32 {
+                h264_idct4x4_add(ac, qp_cr, sc.s4[sc_cr_idx], true, dc_cr[blk.to_u64()], mut p.v.slice_mut(0u64, p.v.len()), dst_off, p.stride_uv)
+            } else if dc_cr[blk.to_u64()] != 0i32 {
+                h264_idct4x4_dc_add(dc_cr[blk.to_u64()], mut p.v.slice_mut(0u64, p.v.len()), dst_off, p.stride_uv)
+            }
+        }
+    } else {
+        // cbp_chroma == 1: DC-only add
+        for blk in 0u32..4u32 {
+            let xc = base_cx + (blk & 1u32)
+            let yc = base_cy + (blk >> 1)
+            let dst_off = (yc * 4u32).to_u64() * p.stride_uv + (xc * 4u32).to_u64()
+            if dc_cb[blk.to_u64()] != 0i32 {
+                h264_idct4x4_dc_add(dc_cb[blk.to_u64()], mut p.u.slice_mut(0u64, p.u.len()), dst_off, p.stride_uv)
+            }
+            if dc_cr[blk.to_u64()] != 0i32 {
+                h264_idct4x4_dc_add(dc_cr[blk.to_u64()], mut p.v.slice_mut(0u64, p.v.len()), dst_off, p.stride_uv)
+            }
+        }
+    }
+    true
+}
+
+/// Checks whether neighbor MB `(nmb_x, nmb_y)` is available for Intra prediction
+/// (same slice, and Intra if `pps.constrained_intra_pred_flag`).
+priv fn dec_intra_mb_avail(
+    p: PicState,
+    pps: H264Pps,
+    nmb_x: i32,
+    nmb_y: i32,
+    cur_slice_id: i32,
+) -> bool {
+    if nmb_x < 0i32 || nmb_y < 0i32 || nmb_x >= p.mb_w.to_i32() || nmb_y >= p.mb_h.to_i32() {
+        return false
+    }
+    let idx = nmb_y.to_u64() * p.mb_w.to_u64() + nmb_x.to_u64()
+    if p.mb_slice_id[idx] != cur_slice_id {
+        return false
+    }
+    if pps.constrained_intra_pred_flag && p.mb_is_intra[idx] == 0u8 {
+        return false
+    }
+    true
+}
+
+/// Returns predicted Intra 4x4/8x8 mode for block at `(x4, y4)` (Section 8.3.1.1).
+priv fn dec_predict_intra_mode(
+    p: PicState,
+    pps: H264Pps,
+    x4: u32,
+    y4: u32,
+    cur_slice_id: i32,
+) -> u32 {
+    let mb_w = p.mb_w.to_u64()
+    let b4_w = mb_w * 4u64
+    let cur_mb_x = x4 >> 2
+    let cur_mb_y = y4 >> 2
+
+    let avail_a = false
+    let mode_a = 2u32
+    if x4 > 0u32 {
+        let ax4 = x4 - 1u32
+        let amb_x = ax4 >> 2
+        if amb_x == cur_mb_x {
+            avail_a = true
+            mode_a = p.intra4x4_mode[y4.to_u64() * b4_w + ax4.to_u64()].to_u32()
+        } else if dec_intra_mb_avail(p, pps, amb_x.to_i32(), cur_mb_y.to_i32(), cur_slice_id) {
+            avail_a = true
+            let nmb = cur_mb_y.to_u64() * mb_w + amb_x.to_u64()
+            mode_a = if p.mb_is_i_nxn[nmb] != 0u8 {
+                p.intra4x4_mode[y4.to_u64() * b4_w + ax4.to_u64()].to_u32()
+            } else {
+                2u32
+            }
+        }
+    }
+
+    let avail_b = false
+    let mode_b = 2u32
+    if y4 > 0u32 {
+        let by4 = y4 - 1u32
+        let bmb_y = by4 >> 2
+        if bmb_y == cur_mb_y {
+            avail_b = true
+            mode_b = p.intra4x4_mode[by4.to_u64() * b4_w + x4.to_u64()].to_u32()
+        } else if dec_intra_mb_avail(p, pps, cur_mb_x.to_i32(), bmb_y.to_i32(), cur_slice_id) {
+            avail_b = true
+            let nmb = bmb_y.to_u64() * mb_w + cur_mb_x.to_u64()
+            mode_b = if p.mb_is_i_nxn[nmb] != 0u8 {
+                p.intra4x4_mode[by4.to_u64() * b4_w + x4.to_u64()].to_u32()
+            } else {
+                2u32
+            }
+        }
+    }
+
+    if !avail_a || !avail_b {
+        2u32
+    } else if mode_a < mode_b {
+        mode_a
+    } else {
+        mode_b
+    }
+}
+
+/// Decodes CABAC/CAVLC `coded_block_pattern` (`luma_cbp | (chroma_cbp << 4)`).
+priv fn dec_read_cbp(
+    use_cabac: bool,
+    mut br: BitReader,
+    mut cabac: CabacDecoder,
+    p: PicState,
+    mb_x: u32,
+    mb_y: u32,
+    cur_slice_id: i32,
+    is_intra: bool,
+) -> i32 {
+    if !use_cabac {
+        let code = br.read_ue()
+        if br.overflow || code >= 48u32 {
+            return -1i32
+        }
+        return if is_intra {
+            H264_CAVLC_CBP_INTRA[code.to_u64()].to_i32()
+        } else {
+            H264_CAVLC_CBP_INTER[code.to_u64()].to_i32()
+        }
+    }
+    let mb_w = p.mb_w.to_u64()
+    let left_cbp = if mb_x > 0u32 {
+        let nidx = mb_y.to_u64() * mb_w + (mb_x - 1u32).to_u64()
+        if p.mb_slice_id[nidx] != cur_slice_id {
+            0x0Fu32
+        } else if p.mb_is_pcm[nidx] != 0u8 {
+            0x2Fu32
+        } else if p.mb_is_skip[nidx] != 0u8 {
+            0x00u32
+        } else {
+            p.mb_cbp[nidx].to_u32()
+        }
+    } else {
+        0x0Fu32
+    }
+    let top_cbp = if mb_y > 0u32 {
+        let nidx = (mb_y - 1u32).to_u64() * mb_w + mb_x.to_u64()
+        if p.mb_slice_id[nidx] != cur_slice_id {
+            0x0Fu32
+        } else if p.mb_is_pcm[nidx] != 0u8 {
+            0x2Fu32
+        } else if p.mb_is_skip[nidx] != 0u8 {
+            0x00u32
+        } else {
+            p.mb_cbp[nidx].to_u32()
+        }
+    } else {
+        0x0Fu32
+    }
+    cabac.decode_cbp(left_cbp, top_cbp).to_i32()
+}
+
+/// Decodes CABAC/CAVLC `transform_size_8x8_flag`.
+priv fn dec_read_transform_8x8_flag(
+    use_cabac: bool,
+    mut br: BitReader,
+    mut cabac: CabacDecoder,
+    p: PicState,
+    mb_x: u32,
+    mb_y: u32,
+    cur_slice_id: i32,
+) -> bool {
+    if !use_cabac {
+        return br.read_u1() != 0u32
+    }
+    let mb_w = p.mb_w.to_u64()
+    let left_8x8 = if mb_x > 0u32 {
+        let nidx = mb_y.to_u64() * mb_w + (mb_x - 1u32).to_u64()
+        p.mb_slice_id[nidx] == cur_slice_id && p.mb_transform_8x8[nidx] != 0u8
+    } else {
+        false
+    }
+    let top_8x8 = if mb_y > 0u32 {
+        let nidx = (mb_y - 1u32).to_u64() * mb_w + mb_x.to_u64()
+        p.mb_slice_id[nidx] == cur_slice_id && p.mb_transform_8x8[nidx] != 0u8
+    } else {
+        false
+    }
+    cabac.decode_transform_size_8x8_flag(CabacNeighborFlags { left: left_8x8, top: top_8x8 })
+}
+
+/// Decodes CABAC/CAVLC `mb_qp_delta` and updates `(cur_qp_y, prev_qp_delta_nz)`.
+priv fn dec_read_mb_qp_delta(
+    use_cabac: bool,
+    mut br: BitReader,
+    mut cabac: CabacDecoder,
+    cur_qp_y: i32,
+    prev_qp_delta_nz: bool,
+) -> (i32, bool) {
+    let delta = if use_cabac {
+        cabac.decode_mb_qp_delta(prev_qp_delta_nz)
+    } else {
+        br.read_se()
+    }
+    let next_qp = ((cur_qp_y + delta) % 52i32 + 52i32) % 52i32
+    (next_qp, delta != 0i32)
+}
+
+/// Decodes `ref_idx_lX` for partition at `(x4, y4)` (`max_ref_minus1 = num_ref_idx_lX_active_minus1`).
+priv fn dec_read_ref_idx(
+    use_cabac: bool,
+    mut br: BitReader,
+    mut cabac: CabacDecoder,
+    p: PicState,
+    x4: u32,
+    y4: u32,
+    cur_slice_id: i32,
+    list: u32,
+    max_ref_minus1: u32,
+) -> i32 {
+    if max_ref_minus1 == 0u32 {
+        return 0i32
+    }
+    if !use_cabac {
+        let v = if max_ref_minus1 == 1u32 {
+            1u32 - br.read_u1()
+        } else {
+            br.read_ue()
+        }
+        return v.to_i32()
+    }
+    let mb_w = p.mb_w.to_u64()
+    let b4_w = mb_w * 4u64
+
+    let left_gt0 = if x4 > 0u32 {
+        let ax4 = x4 - 1u32
+        let nmb = (y4 >> 2).to_u64() * mb_w + (ax4 >> 2).to_u64()
+        let nidx = y4.to_u64() * b4_w + ax4.to_u64()
+        if p.mb_slice_id[nmb] != cur_slice_id
+            || p.mb_is_intra[nmb] != 0u8
+            || p.mb_is_skip[nmb] != 0u8
+            || p.mb_is_direct16[nmb] != 0u8
+            || p.blk_is_direct[nidx] != 0u8
+        {
+            false
+        } else if list == 0u32 {
+            p.ref_l0[nidx] > 0i8
+        } else {
+            p.ref_l1[nidx] > 0i8
+        }
+    } else {
+        false
+    }
+
+    let top_gt0 = if y4 > 0u32 {
+        let by4 = y4 - 1u32
+        let nmb = (by4 >> 2).to_u64() * mb_w + (x4 >> 2).to_u64()
+        let nidx = by4.to_u64() * b4_w + x4.to_u64()
+        if p.mb_slice_id[nmb] != cur_slice_id
+            || p.mb_is_intra[nmb] != 0u8
+            || p.mb_is_skip[nmb] != 0u8
+            || p.mb_is_direct16[nmb] != 0u8
+            || p.blk_is_direct[nidx] != 0u8
+        {
+            false
+        } else if list == 0u32 {
+            p.ref_l0[nidx] > 0i8
+        } else {
+            p.ref_l1[nidx] > 0i8
+        }
+    } else {
+        false
+    }
+
+    cabac.decode_ref_idx(CabacNeighborFlags { left: left_gt0, top: top_gt0 }).to_i32()
+}
+
+/// Decodes `(mvd_x, mvd_y)` for partition at `(x4, y4)` in list `list` (0 or 1).
+priv fn dec_read_mvd(
+    use_cabac: bool,
+    mut br: BitReader,
+    mut cabac: CabacDecoder,
+    p: PicState,
+    x4: u32,
+    y4: u32,
+    cur_slice_id: i32,
+    list: u32,
+) -> (i32, i32) {
+    if !use_cabac {
+        let mx = br.read_se()
+        let my = br.read_se()
+        return (mx, my)
+    }
+    let mb_w = p.mb_w.to_u64()
+    let b4_w = mb_w * 4u64
+
+    let ax = 0u32
+    let ay = 0u32
+    if x4 > 0u32 {
+        let ax4 = x4 - 1u32
+        let nmb = (y4 >> 2).to_u64() * mb_w + (ax4 >> 2).to_u64()
+        if p.mb_slice_id[nmb] == cur_slice_id && p.mb_is_intra[nmb] == 0u8 {
+            let nidx = y4.to_u64() * b4_w + ax4.to_u64()
+            if list == 0u32 {
+                ax = dec_abs_i32(p.mvd_l0_x[nidx]).to_u32()
+                ay = dec_abs_i32(p.mvd_l0_y[nidx]).to_u32()
+            } else {
+                ax = dec_abs_i32(p.mvd_l1_x[nidx]).to_u32()
+                ay = dec_abs_i32(p.mvd_l1_y[nidx]).to_u32()
+            }
+        }
+    }
+
+    let bx = 0u32
+    let by = 0u32
+    if y4 > 0u32 {
+        let by4 = y4 - 1u32
+        let nmb = (by4 >> 2).to_u64() * mb_w + (x4 >> 2).to_u64()
+        if p.mb_slice_id[nmb] == cur_slice_id && p.mb_is_intra[nmb] == 0u8 {
+            let nidx = by4.to_u64() * b4_w + x4.to_u64()
+            if list == 0u32 {
+                bx = dec_abs_i32(p.mvd_l0_x[nidx]).to_u32()
+                by = dec_abs_i32(p.mvd_l0_y[nidx]).to_u32()
+            } else {
+                bx = dec_abs_i32(p.mvd_l1_x[nidx]).to_u32()
+                by = dec_abs_i32(p.mvd_l1_y[nidx]).to_u32()
+            }
+        }
+    }
+
+    let mx = cabac.decode_mvd_comp(false, ax + bx)
+    let my = cabac.decode_mvd_comp(true, ay + by)
+    (mx, my)
+}
+
+/// Decodes one Intra macroblock (`intra_type`: `0 = I_4x4/I_8x8`, `1..24 = I_16x16`, `25 = I_PCM`).
+/// Returns `(ok, next_qp_y, next_prev_qp_delta_nz)`.
+priv fn dec_decode_intra_mb(
+    use_cabac: bool,
+    mut br: BitReader,
+    mut cabac: CabacDecoder,
+    mut p: PicState,
+    pps: H264Pps,
+    sc: PpsScalingRaster,
+    mb_x: u32,
+    mb_y: u32,
+    cur_mb_idx: u64,
+    cur_slice_id: i32,
+    intra_type: u32,
+    cur_qp_y: i32,
+    prev_qp_delta_nz: bool,
+) -> (bool, i32, bool) {
+    let mb_w = p.mb_w.to_u64()
+    let b4_w = mb_w * 4u64
+    let c4_w = mb_w * 2u64
+    p.mb_is_intra[cur_mb_idx] = 1u8
+
+    // --- I_PCM (intra_type == 25) ---
+    if intra_type == 25u32 {
+        p.mb_is_pcm[cur_mb_idx] = 1u8
+        p.mb_cbp[cur_mb_idx] = 0x2Fu8
+        p.mb_qp_y[cur_mb_idx] = 0i32
+        p.mb_cbf_luma_dc[cur_mb_idx] = 1u8
+        p.mb_cbf_cb_dc[cur_mb_idx] = 1u8
+        p.mb_cbf_cr_dc[cur_mb_idx] = 1u8
+
+        let y_base = (mb_y * 16u32).to_u64() * p.stride_y + (mb_x * 16u32).to_u64()
+        let uv_base = (mb_y * 8u32).to_u64() * p.stride_uv + (mb_x * 8u32).to_u64()
+
+        if !use_cabac {
+            br.byte_align()
+            let off = br.byte_offset()
+            if off + 384u64 > br.rbsp.len() {
+                return (false, 0i32, false)
+            }
+            for r in 0u64..16u64 {
+                for c in 0u64..16u64 {
+                    p.y[y_base + r * p.stride_y + c] = br.rbsp[off + r * 16u64 + c]
+                }
+            }
+            for r in 0u64..8u64 {
+                for c in 0u64..8u64 {
+                    p.u[uv_base + r * p.stride_uv + c] = br.rbsp[off + 256u64 + r * 8u64 + c]
+                    p.v[uv_base + r * p.stride_uv + c] = br.rbsp[off + 320u64 + r * 8u64 + c]
+                }
+            }
+            br.bit_pos = (off + 384u64) * 8u64
+        } else {
+            // Byte-align CABAC stream after decode_terminate()==1, copy 384 raw bytes, re-init engine.
+            let byte_pos = (cabac.bit_pos + 7u64) >> 3
+            if byte_pos + 384u64 > cabac.rbsp.len() {
+                return (false, 0i32, false)
+            }
+            for r in 0u64..16u64 {
+                for c in 0u64..16u64 {
+                    p.y[y_base + r * p.stride_y + c] = cabac.rbsp[byte_pos + r * 16u64 + c]
+                }
+            }
+            for r in 0u64..8u64 {
+                for c in 0u64..8u64 {
+                    p.u[uv_base + r * p.stride_uv + c] = cabac.rbsp[byte_pos + 256u64 + r * 8u64 + c]
+                    p.v[uv_base + r * p.stride_uv + c] = cabac.rbsp[byte_pos + 320u64 + r * 8u64 + c]
+                }
+            }
+            cabac.bit_pos = (byte_pos + 384u64) * 8u64
+            cabac.cod_i_range = 510u32
+            let new_off = 0u32
+            for _ in 0u32..9u32 {
+                let total = cabac.rbsp.len() * 8u64
+                let bit = if cabac.bit_pos < total {
+                    let b = cabac.rbsp[cabac.bit_pos >> 3].to_u32()
+                    let sh = 7u32 - (cabac.bit_pos & 7u64).to_u32()
+                    cabac.bit_pos += 1u64
+                    (b >> sh) & 1u32
+                } else {
+                    cabac.overflow = true
+                    0u32
+                }
+                new_off = (new_off << 1) | bit
+            }
+            cabac.cod_i_offset = new_off
+        }
+
+        for dy in 0u32..4u32 {
+            for dx in 0u32..4u32 {
+                let idx = (mb_y * 4u32 + dy).to_u64() * b4_w + (mb_x * 4u32 + dx).to_u64()
+                p.nz_y[idx] = 16u8
+                p.cbf_y[idx] = 1u8
+                p.intra4x4_mode[idx] = 2u8
+            }
+        }
+        for dy in 0u32..2u32 {
+            for dx in 0u32..2u32 {
+                let idx = (mb_y * 2u32 + dy).to_u64() * c4_w + (mb_x * 2u32 + dx).to_u64()
+                p.nz_cb[idx] = 16u8
+                p.nz_cr[idx] = 16u8
+                p.cbf_cb[idx] = 1u8
+                p.cbf_cr[idx] = 1u8
+            }
+        }
+        return (true, 0i32, false)
+    }
+
+    let has_left_mb = dec_intra_mb_avail(p, pps, mb_x.to_i32() - 1i32, mb_y.to_i32(), cur_slice_id)
+    let has_top_mb = dec_intra_mb_avail(p, pps, mb_x.to_i32(), mb_y.to_i32() - 1i32, cur_slice_id)
+    let has_tl_mb = dec_intra_mb_avail(p, pps, mb_x.to_i32() - 1i32, mb_y.to_i32() - 1i32, cur_slice_id)
+    let has_tr_mb = dec_intra_mb_avail(p, pps, mb_x.to_i32() + 1i32, mb_y.to_i32() - 1i32, cur_slice_id)
+
+    let next_qp = cur_qp_y
+    let next_qp_nz = prev_qp_delta_nz
+
+    // --- I_NxN (I_4x4 or High Profile I_8x8, intra_type == 0) ---
+    if intra_type == 0u32 {
+        p.mb_is_i_nxn[cur_mb_idx] = 1u8
+        let is_8x8 = if pps.transform_8x8_mode_flag {
+            dec_read_transform_8x8_flag(use_cabac, mut br, mut cabac, p, mb_x, mb_y, cur_slice_id)
+        } else {
+            false
+        }
+        p.mb_transform_8x8[cur_mb_idx] = if is_8x8 { 1u8 } else { 0u8 }
+
+        let modes4 = [2u32; 16]
+        let modes8 = [2u32; 4]
+
+        if is_8x8 {
+            for i8 in 0u32..4u32 {
+                let x4 = mb_x * 4u32 + (i8 & 1u32) * 2u32
+                let y4 = mb_y * 4u32 + (i8 >> 1) * 2u32
+                let pred_m = dec_predict_intra_mode(p, pps, x4, y4, cur_slice_id)
+                let m = if use_cabac {
+                    cabac.decode_intra4x4_pred_mode(pred_m)
+                } else if br.read_u1() != 0u32 {
+                    pred_m
+                } else {
+                    let rem = br.read_bits(3u32)
+                    if rem >= pred_m { rem + 1u32 } else { rem }
+                }
+                modes8[i8.to_u64()] = m
+                for dy in 0u32..2u32 {
+                    for dx in 0u32..2u32 {
+                        p.intra4x4_mode[(y4 + dy).to_u64() * b4_w + (x4 + dx).to_u64()] = m.to_u8()
+                    }
+                }
+            }
+        } else {
+            for blk in 0u32..16u32 {
+                let bx = DEC_BLK4_X[blk.to_u64()]
+                let by = DEC_BLK4_Y[blk.to_u64()]
+                let x4 = mb_x * 4u32 + bx
+                let y4 = mb_y * 4u32 + by
+                let pred_m = dec_predict_intra_mode(p, pps, x4, y4, cur_slice_id)
+                let m = if use_cabac {
+                    cabac.decode_intra4x4_pred_mode(pred_m)
+                } else if br.read_u1() != 0u32 {
+                    pred_m
+                } else {
+                    let rem = br.read_bits(3u32)
+                    if rem >= pred_m { rem + 1u32 } else { rem }
+                }
+                modes4[blk.to_u64()] = m
+                p.intra4x4_mode[y4.to_u64() * b4_w + x4.to_u64()] = m.to_u8()
+            }
+        }
+
+        // Decode intra_chroma_pred_mode
+        let chroma_mode = if use_cabac {
+            let left_ch = if mb_x > 0u32 {
+                let n = mb_y.to_u64() * mb_w + (mb_x - 1u32).to_u64()
+                p.mb_slice_id[n] == cur_slice_id && p.mb_is_intra[n] != 0u8 && p.mb_is_pcm[n] == 0u8 && p.mb_chroma_mode[n] != 0u8
+            } else { false }
+            let top_ch = if mb_y > 0u32 {
+                let n = (mb_y - 1u32).to_u64() * mb_w + mb_x.to_u64()
+                p.mb_slice_id[n] == cur_slice_id && p.mb_is_intra[n] != 0u8 && p.mb_is_pcm[n] == 0u8 && p.mb_chroma_mode[n] != 0u8
+            } else { false }
+            cabac.decode_intra_chroma_pred_mode(CabacNeighborFlags { left: left_ch, top: top_ch })
+        } else {
+            br.read_ue()
+        }
+        if chroma_mode > 3u32 { return (false, next_qp, next_qp_nz) }
+        p.mb_chroma_mode[cur_mb_idx] = chroma_mode.to_u8()
+
+        // Decode CBP
+        let cbp_i32 = dec_read_cbp(use_cabac, mut br, mut cabac, p, mb_x, mb_y, cur_slice_id, true)
+        if cbp_i32 < 0i32 { return (false, next_qp, next_qp_nz) }
+        let cbp = cbp_i32.to_u32()
+        let cbp_luma = cbp & 0x0Fu32
+        let cbp_chroma = (cbp >> 4) & 3u32
+        p.mb_cbp[cur_mb_idx] = cbp.to_u8()
+
+        if cbp != 0u32 {
+            let (nq, nnz) = dec_read_mb_qp_delta(use_cabac, mut br, mut cabac, cur_qp_y, prev_qp_delta_nz)
+            next_qp = nq
+            next_qp_nz = nnz
+        } else {
+            next_qp_nz = false
+        }
+        p.mb_qp_y[cur_mb_idx] = next_qp
+
+        // Reconstruct Luma (interleaving prediction + residual per block so subsequent blocks use reconstructed borders!)
+        if is_8x8 {
+            for i8 in 0u32..4u32 {
+                let sx = (i8 & 1u32) * 8u32
+                let sy = (i8 >> 1) * 8u32
+                let dst_off = (mb_y * 16u32 + sy).to_u64() * p.stride_y + (mb_x * 16u32 + sx).to_u64()
+                let ht = if i8 < 2u32 { has_top_mb } else { true }
+                let hl = if (i8 & 1u32) == 0u32 { has_left_mb } else { true }
+                let htl = if i8 == 0u32 { has_tl_mb } else if i8 == 1u32 { has_top_mb } else if i8 == 2u32 { has_left_mb } else { true }
+                let htr = if i8 == 0u32 { has_top_mb } else if i8 == 1u32 { has_tr_mb } else if i8 == 2u32 { true } else { false }
+                h264_intra8x8_pred(modes8[i8.to_u64()], mut p.y.slice_mut(0u64, p.y.len()), dst_off, p.stride_y, ht, hl, htr, htl)
+
+                if ((cbp_luma >> i8) & 1u32) != 0u32 {
+                    let c8 = [0i32; 64]
+                    let nz = dec_residual_block_8x8(use_cabac, mut br, mut cabac, mut p, mb_x, mb_y, i8, cur_slice_id, mut c8)
+                    if nz < 0i32 { return (false, next_qp, next_qp_nz) }
+                    if nz > 0i32 {
+                        h264_idct8x8_add(c8, next_qp, sc.s8[0], mut p.y.slice_mut(0u64, p.y.len()), dst_off, p.stride_y)
+                    }
+                }
+            }
+        } else {
+            for blk in 0u32..16u32 {
+                let bx = DEC_BLK4_X[blk.to_u64()]
+                let by = DEC_BLK4_Y[blk.to_u64()]
+                let x4 = mb_x * 4u32 + bx
+                let y4 = mb_y * 4u32 + by
+                let dst_off = (y4 * 4u32).to_u64() * p.stride_y + (x4 * 4u32).to_u64()
+
+                let ht = if by == 0u32 { has_top_mb } else { true }
+                let hl = if bx == 0u32 { has_left_mb } else { true }
+                let htl = if bx == 0u32 && by == 0u32 {
+                    has_tl_mb
+                } else if by == 0u32 {
+                    has_top_mb
+                } else if bx == 0u32 {
+                    has_left_mb
+                } else {
+                    true
+                }
+                let htr = if by == 0u32 {
+                    if bx < 3u32 { has_top_mb } else { has_tr_mb }
+                } else if bx == 3u32 {
+                    false
+                } else if bx == 1u32 && (by == 1u32 || by == 3u32) {
+                    false
+                } else {
+                    true
+                }
+
+                h264_intra4x4_pred(modes4[blk.to_u64()], mut p.y.slice_mut(0u64, p.y.len()), dst_off, p.stride_y, ht, hl, htr, htl)
+
+                let i8 = blk >> 2
+                if ((cbp_luma >> i8) & 1u32) != 0u32 {
+                    let nc = dec_cavlc_nc_luma(p, x4, y4, cur_slice_id)
+                    let cbf_inc = dec_cabac_cbf_ctx_luma4x4(p, x4, y4, cur_slice_id, true)
+                    let c4 = [0i32; 16]
+                    let nz = dec_residual_block_4x4(use_cabac, mut br, mut cabac, H264_CTX_CAT_LUMA_4X4, cbf_inc, nc, 0u32, 16u32, mut c4)
+                    if nz < 0i32 { return (false, next_qp, next_qp_nz) }
+                    let idx4 = y4.to_u64() * b4_w + x4.to_u64()
+                    p.nz_y[idx4] = nz.to_u8()
+                    p.cbf_y[idx4] = if nz > 0i32 { 1u8 } else { 0u8 }
+                    if nz > 0i32 {
+                        h264_idct4x4_add(c4, next_qp, sc.s4[0], false, 0i32, mut p.y.slice_mut(0u64, p.y.len()), dst_off, p.stride_y)
+                    }
+                }
+            }
+        }
+
+        // Chroma 8x8 prediction + residual
+        let uv_off = (mb_y * 8u32).to_u64() * p.stride_uv + (mb_x * 8u32).to_u64()
+        h264_intra_chroma8x8_pred(chroma_mode, mut p.u.slice_mut(0u64, p.u.len()), uv_off, p.stride_uv, has_top_mb, has_left_mb)
+        h264_intra_chroma8x8_pred(chroma_mode, mut p.v.slice_mut(0u64, p.v.len()), uv_off, p.stride_uv, has_top_mb, has_left_mb)
+        let ok_ch = dec_decode_and_add_chroma_residual(use_cabac, mut br, mut cabac, mut p, pps, sc, mb_x, mb_y, cur_mb_idx, cur_slice_id, true, cbp_chroma, next_qp)
+        return (ok_ch, next_qp, next_qp_nz)
+    }
+
+    // --- I_16x16 (intra_type in 1..24) ---
+    p.mb_is_i16x16[cur_mb_idx] = 1u8
+    let t = intra_type - 1u32
+    let pred_mode = t & 3u32
+    let cbp_chroma = (t >> 2) % 3u32
+    let cbp_luma = if t >= 12u32 { 15u32 } else { 0u32 }
+    p.mb_cbp[cur_mb_idx] = (cbp_luma | (cbp_chroma << 4)).to_u8()
+
+    let chroma_mode = if use_cabac {
+        let left_ch = if mb_x > 0u32 {
+            let n = mb_y.to_u64() * mb_w + (mb_x - 1u32).to_u64()
+            p.mb_slice_id[n] == cur_slice_id && p.mb_is_intra[n] != 0u8 && p.mb_is_pcm[n] == 0u8 && p.mb_chroma_mode[n] != 0u8
+        } else { false }
+        let top_ch = if mb_y > 0u32 {
+            let n = (mb_y - 1u32).to_u64() * mb_w + mb_x.to_u64()
+            p.mb_slice_id[n] == cur_slice_id && p.mb_is_intra[n] != 0u8 && p.mb_is_pcm[n] == 0u8 && p.mb_chroma_mode[n] != 0u8
+        } else { false }
+        cabac.decode_intra_chroma_pred_mode(CabacNeighborFlags { left: left_ch, top: top_ch })
+    } else {
+        br.read_ue()
+    }
+    if chroma_mode > 3u32 { return (false, next_qp, next_qp_nz) }
+    p.mb_chroma_mode[cur_mb_idx] = chroma_mode.to_u8()
+
+    let (nq, nnz) = dec_read_mb_qp_delta(use_cabac, mut br, mut cabac, cur_qp_y, prev_qp_delta_nz)
+    next_qp = nq
+    next_qp_nz = nnz
+    p.mb_qp_y[cur_mb_idx] = next_qp
+
+    // Luma 16x16 prediction
+    let y_off = (mb_y * 16u32).to_u64() * p.stride_y + (mb_x * 16u32).to_u64()
+    h264_intra16x16_pred(pred_mode, mut p.y.slice_mut(0u64, p.y.len()), y_off, p.stride_y, has_top_mb, has_left_mb)
+
+    // Luma 16x16 DC (always coded for I_16x16)
+    let dc16 = [0i32; 16]
+    let nc_dc = dec_cavlc_nc_luma(p, mb_x * 4u32, mb_y * 4u32, cur_slice_id)
+    let cbf_dc_inc = dec_cabac_cbf_ctx_dc(p, mb_x, mb_y, cur_slice_id, true, H264_CTX_CAT_LUMA_DC_16X16, false)
+    let nz_dc = dec_residual_block_4x4(use_cabac, mut br, mut cabac, H264_CTX_CAT_LUMA_DC_16X16, cbf_dc_inc, nc_dc, 0u32, 16u32, mut dc16)
+    if nz_dc < 0i32 { return (false, next_qp, next_qp_nz) }
+    p.mb_cbf_luma_dc[cur_mb_idx] = if nz_dc > 0i32 { 1u8 } else { 0u8 }
+    if nz_dc > 0i32 {
+        h264_luma_dc_ihad4x4(mut dc16, next_qp, sc.s4[0][0])
+    }
+
+    // Luma 16x16 AC (if cbp_luma != 0) or DC-only add
+    if cbp_luma != 0u32 {
+        for blk in 0u32..16u32 {
+            let bx = DEC_BLK4_X[blk.to_u64()]
+            let by = DEC_BLK4_Y[blk.to_u64()]
+            let x4 = mb_x * 4u32 + bx
+            let y4 = mb_y * 4u32 + by
+            let nc = dec_cavlc_nc_luma(p, x4, y4, cur_slice_id)
+            let cbf_inc = dec_cabac_cbf_ctx_luma4x4(p, x4, y4, cur_slice_id, true)
+            let ac = [0i32; 16]
+            let nz = dec_residual_block_4x4(use_cabac, mut br, mut cabac, H264_CTX_CAT_LUMA_AC_16X16, cbf_inc, nc, 1u32, 15u32, mut ac)
+            if nz < 0i32 { return (false, next_qp, next_qp_nz) }
+            let idx4 = y4.to_u64() * b4_w + x4.to_u64()
+            p.nz_y[idx4] = nz.to_u8()
+            p.cbf_y[idx4] = if nz > 0i32 { 1u8 } else { 0u8 }
+            let dc_val = dc16[(by * 4u32 + bx).to_u64()]
+            let dst_off = (y4 * 4u32).to_u64() * p.stride_y + (x4 * 4u32).to_u64()
+            if nz > 0i32 {
+                h264_idct4x4_add(ac, next_qp, sc.s4[0], true, dc_val, mut p.y.slice_mut(0u64, p.y.len()), dst_off, p.stride_y)
+            } else if dc_val != 0i32 {
+                h264_idct4x4_dc_add(dc_val, mut p.y.slice_mut(0u64, p.y.len()), dst_off, p.stride_y)
+            }
+        }
+    } else if nz_dc > 0i32 {
+        for blk in 0u32..16u32 {
+            let bx = DEC_BLK4_X[blk.to_u64()]
+            let by = DEC_BLK4_Y[blk.to_u64()]
+            let dc_val = dc16[(by * 4u32 + bx).to_u64()]
+            if dc_val != 0i32 {
+                let dst_off = ((mb_y * 4u32 + by) * 4u32).to_u64() * p.stride_y + ((mb_x * 4u32 + bx) * 4u32).to_u64()
+                h264_idct4x4_dc_add(dc_val, mut p.y.slice_mut(0u64, p.y.len()), dst_off, p.stride_y)
+            }
+        }
+    }
+
+    // Chroma 8x8 prediction + residual
+    let uv_off = (mb_y * 8u32).to_u64() * p.stride_uv + (mb_x * 8u32).to_u64()
+    h264_intra_chroma8x8_pred(chroma_mode, mut p.u.slice_mut(0u64, p.u.len()), uv_off, p.stride_uv, has_top_mb, has_left_mb)
+    h264_intra_chroma8x8_pred(chroma_mode, mut p.v.slice_mut(0u64, p.v.len()), uv_off, p.stride_uv, has_top_mb, has_left_mb)
+    let ok_ch = dec_decode_and_add_chroma_residual(use_cabac, mut br, mut cabac, mut p, pps, sc, mb_x, mb_y, cur_mb_idx, cur_slice_id, true, cbp_chroma, next_qp)
+    (ok_ch, next_qp, next_qp_nz)
+}
+
+/// Decodes and adds Inter residual (CBP + optional `transform_size_8x8_flag` + `mb_qp_delta` + Luma + Chroma).
+/// Returns `(ok, next_qp_y, next_prev_qp_delta_nz)`.
+priv fn dec_decode_inter_residual(
+    use_cabac: bool,
+    mut br: BitReader,
+    mut cabac: CabacDecoder,
+    mut p: PicState,
+    pps: H264Pps,
+    sc: PpsScalingRaster,
+    mb_x: u32,
+    mb_y: u32,
+    cur_mb_idx: u64,
+    cur_slice_id: i32,
+    no_sub_mb_lt_8x8: bool,
+    cur_qp_y: i32,
+    prev_qp_delta_nz: bool,
+) -> (bool, i32, bool) {
+    let cbp_i32 = dec_read_cbp(use_cabac, mut br, mut cabac, p, mb_x, mb_y, cur_slice_id, false)
+    if cbp_i32 < 0i32 { return (false, cur_qp_y, prev_qp_delta_nz) }
+    let cbp = cbp_i32.to_u32()
+    let cbp_luma = cbp & 0x0Fu32
+    let cbp_chroma = (cbp >> 4) & 3u32
+    p.mb_cbp[cur_mb_idx] = cbp.to_u8()
+
+    let is_8x8 = if pps.transform_8x8_mode_flag && cbp_luma != 0u32 && no_sub_mb_lt_8x8 {
+        dec_read_transform_8x8_flag(use_cabac, mut br, mut cabac, p, mb_x, mb_y, cur_slice_id)
+    } else {
+        false
+    }
+    p.mb_transform_8x8[cur_mb_idx] = if is_8x8 { 1u8 } else { 0u8 }
+
+    if cbp == 0u32 {
+        p.mb_qp_y[cur_mb_idx] = cur_qp_y
+        return (true, cur_qp_y, false)
+    }
+
+    let (next_qp, next_qp_nz) = dec_read_mb_qp_delta(use_cabac, mut br, mut cabac, cur_qp_y, prev_qp_delta_nz)
+    p.mb_qp_y[cur_mb_idx] = next_qp
+
+    let b4_w = (p.mb_w * 4u32).to_u64()
+    if cbp_luma != 0u32 {
+        if is_8x8 {
+            for i8 in 0u32..4u32 {
+                if ((cbp_luma >> i8) & 1u32) != 0u32 {
+                    let c8 = [0i32; 64]
+                    let nz = dec_residual_block_8x8(use_cabac, mut br, mut cabac, mut p, mb_x, mb_y, i8, cur_slice_id, mut c8)
+                    if nz < 0i32 { return (false, next_qp, next_qp_nz) }
+                    if nz > 0i32 {
+                        let dst_off = (mb_y * 16u32 + (i8 >> 1) * 8u32).to_u64() * p.stride_y + (mb_x * 16u32 + (i8 & 1u32) * 8u32).to_u64()
+                        h264_idct8x8_add(c8, next_qp, sc.s8[1], mut p.y.slice_mut(0u64, p.y.len()), dst_off, p.stride_y)
+                    }
+                }
+            }
+        } else {
+            for blk in 0u32..16u32 {
+                let i8 = blk >> 2
+                if ((cbp_luma >> i8) & 1u32) != 0u32 {
+                    let x4 = mb_x * 4u32 + DEC_BLK4_X[blk.to_u64()]
+                    let y4 = mb_y * 4u32 + DEC_BLK4_Y[blk.to_u64()]
+                    let nc = dec_cavlc_nc_luma(p, x4, y4, cur_slice_id)
+                    let cbf_inc = dec_cabac_cbf_ctx_luma4x4(p, x4, y4, cur_slice_id, false)
+                    let c4 = [0i32; 16]
+                    let nz = dec_residual_block_4x4(use_cabac, mut br, mut cabac, H264_CTX_CAT_LUMA_4X4, cbf_inc, nc, 0u32, 16u32, mut c4)
+                    if nz < 0i32 { return (false, next_qp, next_qp_nz) }
+                    let idx4 = y4.to_u64() * b4_w + x4.to_u64()
+                    p.nz_y[idx4] = nz.to_u8()
+                    p.cbf_y[idx4] = if nz > 0i32 { 1u8 } else { 0u8 }
+                    if nz > 0i32 {
+                        let dst_off = (y4 * 4u32).to_u64() * p.stride_y + (x4 * 4u32).to_u64()
+                        h264_idct4x4_add(c4, next_qp, sc.s4[3], false, 0i32, mut p.y.slice_mut(0u64, p.y.len()), dst_off, p.stride_y)
+                    }
+                }
+            }
+        }
+    }
+
+    let ok_ch = dec_decode_and_add_chroma_residual(use_cabac, mut br, mut cabac, mut p, pps, sc, mb_x, mb_y, cur_mb_idx, cur_slice_id, false, cbp_chroma, next_qp)
+    (ok_ch, next_qp, next_qp_nz)
+}
+
+/// Decodes one `P_Skip` or `B_Skip` macroblock.
+priv fn dec_decode_skip_mb(
+    mut p: PicState,
+    dpb: [DpbPic],
+    sps: H264Sps,
+    pps: H264Pps,
+    sh: H264SliceHeader,
+    refs: SliceRefLists,
+    mb_x: u32,
+    mb_y: u32,
+    cur_mb_idx: u64,
+    cur_slice_id: i32,
+    cur_qp_y: i32,
+) {
+    p.mb_is_skip[cur_mb_idx] = 1u8
+    p.mb_qp_y[cur_mb_idx] = cur_qp_y
+
+    if sh.slice_type == H264_SLICE_B {
+        p.mb_is_direct16[cur_mb_idx] = 1u8
+        for sub in 0u32..4u32 {
+            dec_derive_b_direct_sub8x8(mut p, dpb, sps, sh, refs, mb_x, mb_y, cur_mb_idx, cur_slice_id, sub)
+            dec_mc_b_direct_sub8x8(mut p, dpb, sps, pps, sh, refs, mb_x, mb_y, sub)
+        }
+        return
+    }
+
+    // P_Skip (Section 8.4.1.1)
+    let x4 = (mb_x * 4u32).to_i32()
+    let y4 = (mb_y * 4u32).to_i32()
+    let (avail_a, ref_a, mva_x, mva_y) = dec_get_mv_neighbor(p, x4 - 1i32, y4, cur_mb_idx, cur_slice_id, 0u32, 0u32)
+    let (avail_b, ref_b, mvb_x, mvb_y) = dec_get_mv_neighbor(p, x4, y4 - 1i32, cur_mb_idx, cur_slice_id, 0u32, 0u32)
+    let zero_mv = !avail_a || !avail_b
+        || (ref_a == 0i32 && mva_x == 0i32 && mva_y == 0i32)
+        || (ref_b == 0i32 && mvb_x == 0i32 && mvb_y == 0i32)
+    let (mvx, mvy) = if zero_mv {
+        (0i32, 0i32)
+    } else {
+        dec_get_mv_pred(p, x4, y4, 4i32, cur_mb_idx, cur_slice_id, 0u32, 0u32, 0i32, 0u32)
+    }
+    dec_fill_mv_rect(mut p, dpb, refs, mb_x * 4u32, mb_y * 4u32, 4u32, 4u32, 0i32, mvx, mvy, 0i32, 0i32, -1i32, 0i32, 0i32, 0i32, 0i32, false)
+    dec_mc_partition(mut p, dpb, pps, sh, refs, mb_x * 4u32, mb_y * 4u32, 4u32, 4u32)
+}
+
+/// Decodes one Inter macroblock in a P-slice (`mb_type` in `0..4`).
+priv fn dec_decode_p_inter_mb(
+    use_cabac: bool,
+    mut br: BitReader,
+    mut cabac: CabacDecoder,
+    mut p: PicState,
+    dpb: [DpbPic],
+    pps: H264Pps,
+    sc: PpsScalingRaster,
+    sh: H264SliceHeader,
+    refs: SliceRefLists,
+    mb_x: u32,
+    mb_y: u32,
+    cur_mb_idx: u64,
+    cur_slice_id: i32,
+    mb_type: u32,
+    cur_qp_y: i32,
+    prev_qp_delta_nz: bool,
+) -> (bool, i32, bool) {
+    let bx4 = mb_x * 4u32
+    let by4 = mb_y * 4u32
+    let no_sub_lt_8x8 = true
+    let mask = 0u32
+
+    if mb_type == 0u32 {
+        // P_L0_16x16
+        let r0 = dec_read_ref_idx(use_cabac, mut br, mut cabac, p, bx4, by4, cur_slice_id, 0u32, sh.num_ref_idx_l0_active_minus1)
+        let (mvp_x, mvp_y) = dec_get_mv_pred(p, bx4.to_i32(), by4.to_i32(), 4i32, cur_mb_idx, cur_slice_id, 0u32, 0u32, r0, 0u32)
+        let (dx, dy) = dec_read_mvd(use_cabac, mut br, mut cabac, p, bx4, by4, cur_slice_id, 0u32)
+        dec_fill_mv_rect(mut p, dpb, refs, bx4, by4, 4u32, 4u32, r0, mvp_x + dx, mvp_y + dy, dx, dy, -1i32, 0i32, 0i32, 0i32, 0i32, false)
+        dec_mc_partition(mut p, dpb, pps, sh, refs, bx4, by4, 4u32, 4u32)
+    } else if mb_type == 1u32 {
+        // P_L0_L0_16x8
+        let r0_0 = dec_read_ref_idx(use_cabac, mut br, mut cabac, p, bx4, by4, cur_slice_id, 0u32, sh.num_ref_idx_l0_active_minus1)
+        dec_fill_mv_rect(mut p, dpb, refs, bx4, by4, 4u32, 2u32, r0_0, 0i32, 0i32, 0i32, 0i32, -1i32, 0i32, 0i32, 0i32, 0i32, false)
+        let r0_1 = dec_read_ref_idx(use_cabac, mut br, mut cabac, p, bx4, by4 + 2u32, cur_slice_id, 0u32, sh.num_ref_idx_l0_active_minus1)
+
+        let (p0x, p0y) = dec_get_mv_pred(p, bx4.to_i32(), by4.to_i32(), 4i32, cur_mb_idx, cur_slice_id, 0u32, 0u32, r0_0, 1u32)
+        let (d0x, d0y) = dec_read_mvd(use_cabac, mut br, mut cabac, p, bx4, by4, cur_slice_id, 0u32)
+        dec_fill_mv_rect(mut p, dpb, refs, bx4, by4, 4u32, 2u32, r0_0, p0x + d0x, p0y + d0y, d0x, d0y, -1i32, 0i32, 0i32, 0i32, 0i32, false)
+        mask = dec_mark_decoded_mask(mask, 0u32, 0u32, 4u32, 2u32)
+
+        let (p1x, p1y) = dec_get_mv_pred(p, bx4.to_i32(), (by4 + 2u32).to_i32(), 4i32, cur_mb_idx, cur_slice_id, mask, 0u32, r0_1, 2u32)
+        let (d1x, d1y) = dec_read_mvd(use_cabac, mut br, mut cabac, p, bx4, by4 + 2u32, cur_slice_id, 0u32)
+        dec_fill_mv_rect(mut p, dpb, refs, bx4, by4 + 2u32, 4u32, 2u32, r0_1, p1x + d1x, p1y + d1y, d1x, d1y, -1i32, 0i32, 0i32, 0i32, 0i32, false)
+
+        dec_mc_partition(mut p, dpb, pps, sh, refs, bx4, by4, 4u32, 2u32)
+        dec_mc_partition(mut p, dpb, pps, sh, refs, bx4, by4 + 2u32, 4u32, 2u32)
+    } else if mb_type == 2u32 {
+        // P_L0_L0_8x16
+        let r0_0 = dec_read_ref_idx(use_cabac, mut br, mut cabac, p, bx4, by4, cur_slice_id, 0u32, sh.num_ref_idx_l0_active_minus1)
+        dec_fill_mv_rect(mut p, dpb, refs, bx4, by4, 2u32, 4u32, r0_0, 0i32, 0i32, 0i32, 0i32, -1i32, 0i32, 0i32, 0i32, 0i32, false)
+        let r0_1 = dec_read_ref_idx(use_cabac, mut br, mut cabac, p, bx4 + 2u32, by4, cur_slice_id, 0u32, sh.num_ref_idx_l0_active_minus1)
+
+        let (p0x, p0y) = dec_get_mv_pred(p, bx4.to_i32(), by4.to_i32(), 2i32, cur_mb_idx, cur_slice_id, 0u32, 0u32, r0_0, 3u32)
+        let (d0x, d0y) = dec_read_mvd(use_cabac, mut br, mut cabac, p, bx4, by4, cur_slice_id, 0u32)
+        dec_fill_mv_rect(mut p, dpb, refs, bx4, by4, 2u32, 4u32, r0_0, p0x + d0x, p0y + d0y, d0x, d0y, -1i32, 0i32, 0i32, 0i32, 0i32, false)
+        mask = dec_mark_decoded_mask(mask, 0u32, 0u32, 2u32, 4u32)
+
+        let (p1x, p1y) = dec_get_mv_pred(p, (bx4 + 2u32).to_i32(), by4.to_i32(), 2i32, cur_mb_idx, cur_slice_id, mask, 0u32, r0_1, 4u32)
+        let (d1x, d1y) = dec_read_mvd(use_cabac, mut br, mut cabac, p, bx4 + 2u32, by4, cur_slice_id, 0u32)
+        dec_fill_mv_rect(mut p, dpb, refs, bx4 + 2u32, by4, 2u32, 4u32, r0_1, p1x + d1x, p1y + d1y, d1x, d1y, -1i32, 0i32, 0i32, 0i32, 0i32, false)
+
+        dec_mc_partition(mut p, dpb, pps, sh, refs, bx4, by4, 2u32, 4u32)
+        dec_mc_partition(mut p, dpb, pps, sh, refs, bx4 + 2u32, by4, 2u32, 4u32)
+    } else {
+        // P_8x8 (3) or P_8x8ref0 (4)
+        let sub_types = [0u32; 4]
+        for s in 0u32..4u32 {
+            let st = if use_cabac { cabac.decode_sub_mb_type_p() } else { br.read_ue() }
+            if st > 3u32 { return (false, cur_qp_y, prev_qp_delta_nz) }
+            sub_types[s.to_u64()] = st
+            if st != 0u32 { no_sub_lt_8x8 = false }
+        }
+        let r0s = [0i32; 4]
+        if mb_type == 3u32 {
+            for s in 0u32..4u32 {
+                let sx4 = bx4 + (s & 1u32) * 2u32
+                let sy4 = by4 + (s >> 1) * 2u32
+                let r = dec_read_ref_idx(use_cabac, mut br, mut cabac, p, sx4, sy4, cur_slice_id, 0u32, sh.num_ref_idx_l0_active_minus1)
+                r0s[s.to_u64()] = r
+                dec_fill_mv_rect(mut p, dpb, refs, sx4, sy4, 2u32, 2u32, r, 0i32, 0i32, 0i32, 0i32, -1i32, 0i32, 0i32, 0i32, 0i32, false)
+            }
+        }
+        for s in 0u32..4u32 {
+            let slx = (s & 1u32) * 2u32
+            let sly = (s >> 1) * 2u32
+            let st = sub_types[s.to_u64()]
+            let r = r0s[s.to_u64()]
+            let pw = if st == 0u32 || st == 1u32 { 2u32 } else { 1u32 }
+            let ph = if st == 0u32 || st == 2u32 { 2u32 } else { 1u32 }
+            let nparts = if st == 0u32 { 1u32 } else if st == 3u32 { 4u32 } else { 2u32 }
+            for pi in 0u32..nparts {
+                let ox = if st == 2u32 { pi } else if st == 3u32 { pi & 1u32 } else { 0u32 }
+                let oy = if st == 1u32 { pi } else if st == 3u32 { pi >> 1 } else { 0u32 }
+                let px4 = bx4 + slx + ox
+                let py4 = by4 + sly + oy
+                let (mpx, mpy) = dec_get_mv_pred(p, px4.to_i32(), py4.to_i32(), pw.to_i32(), cur_mb_idx, cur_slice_id, mask, 0u32, r, 0u32)
+                let (dx, dy) = dec_read_mvd(use_cabac, mut br, mut cabac, p, px4, py4, cur_slice_id, 0u32)
+                dec_fill_mv_rect(mut p, dpb, refs, px4, py4, pw, ph, r, mpx + dx, mpy + dy, dx, dy, -1i32, 0i32, 0i32, 0i32, 0i32, false)
+                mask = dec_mark_decoded_mask(mask, slx + ox, sly + oy, pw, ph)
+                dec_mc_partition(mut p, dpb, pps, sh, refs, px4, py4, pw, ph)
+            }
+        }
+    }
+
+    dec_decode_inter_residual(use_cabac, mut br, mut cabac, mut p, pps, sc, mb_x, mb_y, cur_mb_idx, cur_slice_id, no_sub_lt_8x8, cur_qp_y, prev_qp_delta_nz)
+}
+
+/// Decodes one Inter macroblock in a B-slice (`mb_type` in `0..22`).
+priv fn dec_decode_b_inter_mb(
+    use_cabac: bool,
+    mut br: BitReader,
+    mut cabac: CabacDecoder,
+    mut p: PicState,
+    dpb: [DpbPic],
+    sps: H264Sps,
+    pps: H264Pps,
+    sc: PpsScalingRaster,
+    sh: H264SliceHeader,
+    refs: SliceRefLists,
+    mb_x: u32,
+    mb_y: u32,
+    cur_mb_idx: u64,
+    cur_slice_id: i32,
+    mb_type: u32,
+    cur_qp_y: i32,
+    prev_qp_delta_nz: bool,
+) -> (bool, i32, bool) {
+    let bx4 = mb_x * 4u32
+    let by4 = mb_y * 4u32
+    let no_sub_lt_8x8 = true
+
+    if mb_type == 0u32 {
+        // B_Direct_16x16
+        p.mb_is_direct16[cur_mb_idx] = 1u8
+        no_sub_lt_8x8 = sps.direct_8x8_inference_flag
+        for sub in 0u32..4u32 {
+            dec_derive_b_direct_sub8x8(mut p, dpb, sps, sh, refs, mb_x, mb_y, cur_mb_idx, cur_slice_id, sub)
+            dec_mc_b_direct_sub8x8(mut p, dpb, sps, pps, sh, refs, mb_x, mb_y, sub)
+        }
+    } else if mb_type <= 3u32 {
+        // B_L0_16x16 (1), B_L1_16x16 (2), B_Bi_16x16 (3)
+        let dir = mb_type
+        let r0 = if (dir & DEC_PRED_L0) != 0u32 {
+            dec_read_ref_idx(use_cabac, mut br, mut cabac, p, bx4, by4, cur_slice_id, 0u32, sh.num_ref_idx_l0_active_minus1)
+        } else { -1i32 }
+        let r1 = if (dir & DEC_PRED_L1) != 0u32 {
+            dec_read_ref_idx(use_cabac, mut br, mut cabac, p, bx4, by4, cur_slice_id, 1u32, sh.num_ref_idx_l1_active_minus1)
+        } else { -1i32 }
+        let mv0_x = 0i32; let mv0_y = 0i32; let d0_x = 0i32; let d0_y = 0i32
+        if r0 >= 0i32 {
+            let (px, py) = dec_get_mv_pred(p, bx4.to_i32(), by4.to_i32(), 4i32, cur_mb_idx, cur_slice_id, 0u32, 0u32, r0, 0u32)
+            let (dx, dy) = dec_read_mvd(use_cabac, mut br, mut cabac, p, bx4, by4, cur_slice_id, 0u32)
+            d0_x = dx; d0_y = dy; mv0_x = px + dx; mv0_y = py + dy
+        }
+        let mv1_x = 0i32; let mv1_y = 0i32; let d1_x = 0i32; let d1_y = 0i32
+        if r1 >= 0i32 {
+            let (px, py) = dec_get_mv_pred(p, bx4.to_i32(), by4.to_i32(), 4i32, cur_mb_idx, cur_slice_id, 0u32, 1u32, r1, 0u32)
+            let (dx, dy) = dec_read_mvd(use_cabac, mut br, mut cabac, p, bx4, by4, cur_slice_id, 1u32)
+            d1_x = dx; d1_y = dy; mv1_x = px + dx; mv1_y = py + dy
+        }
+        dec_fill_mv_rect(mut p, dpb, refs, bx4, by4, 4u32, 4u32, r0, mv0_x, mv0_y, d0_x, d0_y, r1, mv1_x, mv1_y, d1_x, d1_y, false)
+        dec_mc_partition(mut p, dpb, pps, sh, refs, bx4, by4, 4u32, 4u32)
+    } else if mb_type <= 21u32 {
+        // 16x8 (even mb_type) or 8x16 (odd mb_type)
+        let is_8x16 = (mb_type & 1u32) != 0u32
+        let tidx = (mb_type - 4u32).to_u64()
+        let dir0 = DEC_B_PART0_DIR[tidx]
+        let dir1 = DEC_B_PART1_DIR[tidx]
+        let bw4 = if is_8x16 { 2u32 } else { 4u32 }
+        let bh4 = if is_8x16 { 4u32 } else { 2u32 }
+        let p1_lx = if is_8x16 { 2u32 } else { 0u32 }
+        let p1_ly = if is_8x16 { 0u32 } else { 2u32 }
+        let p1_x4 = bx4 + p1_lx
+        let p1_y4 = by4 + p1_ly
+        let dm0 = if is_8x16 { 3u32 } else { 1u32 }
+        let dm1 = if is_8x16 { 4u32 } else { 2u32 }
+
+        // 1. ref_idx_l0[0..1]
+        let r0_0 = if (dir0 & DEC_PRED_L0) != 0u32 {
+            dec_read_ref_idx(use_cabac, mut br, mut cabac, p, bx4, by4, cur_slice_id, 0u32, sh.num_ref_idx_l0_active_minus1)
+        } else { -1i32 }
+        dec_fill_mv_rect(mut p, dpb, refs, bx4, by4, bw4, bh4, r0_0, 0i32, 0i32, 0i32, 0i32, -1i32, 0i32, 0i32, 0i32, 0i32, false)
+        let r0_1 = if (dir1 & DEC_PRED_L0) != 0u32 {
+            dec_read_ref_idx(use_cabac, mut br, mut cabac, p, p1_x4, p1_y4, cur_slice_id, 0u32, sh.num_ref_idx_l0_active_minus1)
+        } else { -1i32 }
+
+        // 2. ref_idx_l1[0..1]
+        let r1_0 = if (dir0 & DEC_PRED_L1) != 0u32 {
+            dec_read_ref_idx(use_cabac, mut br, mut cabac, p, bx4, by4, cur_slice_id, 1u32, sh.num_ref_idx_l1_active_minus1)
+        } else { -1i32 }
+        dec_fill_mv_rect(mut p, dpb, refs, bx4, by4, bw4, bh4, r0_0, 0i32, 0i32, 0i32, 0i32, r1_0, 0i32, 0i32, 0i32, 0i32, false)
+        let r1_1 = if (dir1 & DEC_PRED_L1) != 0u32 {
+            dec_read_ref_idx(use_cabac, mut br, mut cabac, p, p1_x4, p1_y4, cur_slice_id, 1u32, sh.num_ref_idx_l1_active_minus1)
+        } else { -1i32 }
+
+        // 3. mvd_l0[0..1]
+        let mv0_0x = 0i32; let mv0_0y = 0i32; let d0_0x = 0i32; let d0_0y = 0i32
+        if r0_0 >= 0i32 {
+            let (px, py) = dec_get_mv_pred(p, bx4.to_i32(), by4.to_i32(), bw4.to_i32(), cur_mb_idx, cur_slice_id, 0u32, 0u32, r0_0, dm0)
+            let (dx, dy) = dec_read_mvd(use_cabac, mut br, mut cabac, p, bx4, by4, cur_slice_id, 0u32)
+            d0_0x = dx; d0_0y = dy; mv0_0x = px + dx; mv0_0y = py + dy
+        }
+        dec_fill_mv_rect(mut p, dpb, refs, bx4, by4, bw4, bh4, r0_0, mv0_0x, mv0_0y, d0_0x, d0_0y, r1_0, 0i32, 0i32, 0i32, 0i32, false)
+        let mask0 = dec_mark_decoded_mask(0u32, 0u32, 0u32, bw4, bh4)
+
+        let mv0_1x = 0i32; let mv0_1y = 0i32; let d0_1x = 0i32; let d0_1y = 0i32
+        if r0_1 >= 0i32 {
+            let (px, py) = dec_get_mv_pred(p, p1_x4.to_i32(), p1_y4.to_i32(), bw4.to_i32(), cur_mb_idx, cur_slice_id, mask0, 0u32, r0_1, dm1)
+            let (dx, dy) = dec_read_mvd(use_cabac, mut br, mut cabac, p, p1_x4, p1_y4, cur_slice_id, 0u32)
+            d0_1x = dx; d0_1y = dy; mv0_1x = px + dx; mv0_1y = py + dy
+        }
+
+        // 4. mvd_l1[0..1]
+        let mv1_0x = 0i32; let mv1_0y = 0i32; let d1_0x = 0i32; let d1_0y = 0i32
+        if r1_0 >= 0i32 {
+            let (px, py) = dec_get_mv_pred(p, bx4.to_i32(), by4.to_i32(), bw4.to_i32(), cur_mb_idx, cur_slice_id, 0u32, 1u32, r1_0, dm0)
+            let (dx, dy) = dec_read_mvd(use_cabac, mut br, mut cabac, p, bx4, by4, cur_slice_id, 1u32)
+            d1_0x = dx; d1_0y = dy; mv1_0x = px + dx; mv1_0y = py + dy
+        }
+        dec_fill_mv_rect(mut p, dpb, refs, bx4, by4, bw4, bh4, r0_0, mv0_0x, mv0_0y, d0_0x, d0_0y, r1_0, mv1_0x, mv1_0y, d1_0x, d1_0y, false)
+
+        let mv1_1x = 0i32; let mv1_1y = 0i32; let d1_1x = 0i32; let d1_1y = 0i32
+        if r1_1 >= 0i32 {
+            let (px, py) = dec_get_mv_pred(p, p1_x4.to_i32(), p1_y4.to_i32(), bw4.to_i32(), cur_mb_idx, cur_slice_id, mask0, 1u32, r1_1, dm1)
+            let (dx, dy) = dec_read_mvd(use_cabac, mut br, mut cabac, p, p1_x4, p1_y4, cur_slice_id, 1u32)
+            d1_1x = dx; d1_1y = dy; mv1_1x = px + dx; mv1_1y = py + dy
+        }
+        dec_fill_mv_rect(mut p, dpb, refs, p1_x4, p1_y4, bw4, bh4, r0_1, mv0_1x, mv0_1y, d0_1x, d0_1y, r1_1, mv1_1x, mv1_1y, d1_1x, d1_1y, false)
+
+        dec_mc_partition(mut p, dpb, pps, sh, refs, bx4, by4, bw4, bh4)
+        dec_mc_partition(mut p, dpb, pps, sh, refs, p1_x4, p1_y4, bw4, bh4)
+    } else {
+        // B_8x8 (mb_type == 22)
+        let sub_types = [0u32; 4]
+        for s in 0u32..4u32 {
+            let st = if use_cabac { cabac.decode_sub_mb_type_b() } else { br.read_ue() }
+            if st > 12u32 { return (false, cur_qp_y, prev_qp_delta_nz) }
+            sub_types[s.to_u64()] = st
+            if st == 0u32 {
+                if !sps.direct_8x8_inference_flag { no_sub_lt_8x8 = false }
+            } else if st > 3u32 {
+                no_sub_lt_8x8 = false
+            }
+        }
+
+        // First derive any B_Direct_8x8 sub-MBs (sets blk_is_direct=1, mvd=0, ref/mv).
+        for s in 0u32..4u32 {
+            if sub_types[s.to_u64()] == 0u32 {
+                dec_derive_b_direct_sub8x8(mut p, dpb, sps, sh, refs, mb_x, mb_y, cur_mb_idx, cur_slice_id, s)
+            }
+        }
+
+        // Read ref_idx_l0[0..3] for non-direct L0 sub-MBs.
+        let r0s = [-1i32; 4]
+        for s in 0u32..4u32 {
+            let st = sub_types[s.to_u64()]
+            let dir = DEC_B_SUB_DIR[st.to_u64()]
+            if st != 0u32 && (dir & DEC_PRED_L0) != 0u32 {
+                let sx4 = bx4 + (s & 1u32) * 2u32
+                let sy4 = by4 + (s >> 1) * 2u32
+                let r = dec_read_ref_idx(use_cabac, mut br, mut cabac, p, sx4, sy4, cur_slice_id, 0u32, sh.num_ref_idx_l0_active_minus1)
+                r0s[s.to_u64()] = r
+                // Write ref_l0 immediately so subsequent sub-MBs see it in CABAC ref_idx context.
+                let b4_w = (p.mb_w * 4u32).to_u64()
+                for dy in 0u32..2u32 {
+                    for dx in 0u32..2u32 {
+                        p.ref_l0[(sy4 + dy).to_u64() * b4_w + (sx4 + dx).to_u64()] = r.to_i8()
+                    }
+                }
+            }
+        }
+
+        // Read ref_idx_l1[0..3] for non-direct L1 sub-MBs.
+        let r1s = [-1i32; 4]
+        for s in 0u32..4u32 {
+            let st = sub_types[s.to_u64()]
+            let dir = DEC_B_SUB_DIR[st.to_u64()]
+            if st != 0u32 && (dir & DEC_PRED_L1) != 0u32 {
+                let sx4 = bx4 + (s & 1u32) * 2u32
+                let sy4 = by4 + (s >> 1) * 2u32
+                let r = dec_read_ref_idx(use_cabac, mut br, mut cabac, p, sx4, sy4, cur_slice_id, 1u32, sh.num_ref_idx_l1_active_minus1)
+                r1s[s.to_u64()] = r
+                let b4_w = (p.mb_w * 4u32).to_u64()
+                for dy in 0u32..2u32 {
+                    for dx in 0u32..2u32 {
+                        p.ref_l1[(sy4 + dy).to_u64() * b4_w + (sx4 + dx).to_u64()] = r.to_i8()
+                    }
+                }
+            }
+        }
+
+        let b4_w = (p.mb_w * 4u32).to_u64()
+        // Read mvd_l0[0..3][0..n-1] and compute L0 MVs in strict decode order!
+        let mask_l0 = 0u32
+        for s in 0u32..4u32 {
+            let slx = (s & 1u32) * 2u32
+            let sly = (s >> 1) * 2u32
+            let st = sub_types[s.to_u64()]
+            let dir = DEC_B_SUB_DIR[st.to_u64()]
+            if st != 0u32 && (dir & DEC_PRED_L0) != 0u32 {
+                let pw = DEC_B_SUB_BW4[st.to_u64()]
+                let ph = DEC_B_SUB_BH4[st.to_u64()]
+                let nparts = (2u32 / pw) * (2u32 / ph)
+                let r = r0s[s.to_u64()]
+                for pi in 0u32..nparts {
+                    let ox = if pw == 1u32 && ph == 2u32 { pi } else if pw == 1u32 && ph == 1u32 { pi & 1u32 } else { 0u32 }
+                    let oy = if pw == 2u32 && ph == 1u32 { pi } else if pw == 1u32 && ph == 1u32 { pi >> 1 } else { 0u32 }
+                    let px4 = bx4 + slx + ox
+                    let py4 = by4 + sly + oy
+                    let (mpx, mpy) = dec_get_mv_pred(p, px4.to_i32(), py4.to_i32(), pw.to_i32(), cur_mb_idx, cur_slice_id, mask_l0, 0u32, r, 0u32)
+                    let (dx, dy) = dec_read_mvd(use_cabac, mut br, mut cabac, p, px4, py4, cur_slice_id, 0u32)
+                    let pic_id0 = -1i32; let poc0 = 0i32; let lt0 = 0u8
+                    if r >= 0i32 && r.to_u32() < refs.l0_len {
+                        let sl = refs.l0_slots[r.to_u64()]
+                        if sl >= 0i32 && dpb[sl.to_u64()].in_use {
+                            let rp = dpb[sl.to_u64()]
+                            pic_id0 = rp.pic_id; poc0 = rp.poc; lt0 = if rp.is_long_term { 1u8 } else { 0u8 }
+                        }
+                    }
+                    for ry in 0u32..ph {
+                        for rx in 0u32..pw {
+                            let idx = (py4 + ry).to_u64() * b4_w + (px4 + rx).to_u64()
+                            p.mv_l0_x[idx] = mpx + dx
+                            p.mv_l0_y[idx] = mpy + dy
+                            p.mvd_l0_x[idx] = dx
+                            p.mvd_l0_y[idx] = dy
+                            p.ref_pic_id_l0[idx] = pic_id0
+                            p.ref_poc_l0[idx] = poc0
+                            p.ref_lt_l0[idx] = lt0
+                        }
+                    }
+                    mask_l0 = dec_mark_decoded_mask(mask_l0, slx + ox, sly + oy, pw, ph)
+                }
+            } else {
+                mask_l0 = dec_mark_decoded_mask(mask_l0, slx, sly, 2u32, 2u32)
+            }
+        }
+
+        // Read mvd_l1[0..3][0..n-1] and compute L1 MVs in strict decode order!
+        let mask_l1 = 0u32
+        for s in 0u32..4u32 {
+            let slx = (s & 1u32) * 2u32
+            let sly = (s >> 1) * 2u32
+            let st = sub_types[s.to_u64()]
+            let dir = DEC_B_SUB_DIR[st.to_u64()]
+            if st != 0u32 && (dir & DEC_PRED_L1) != 0u32 {
+                let pw = DEC_B_SUB_BW4[st.to_u64()]
+                let ph = DEC_B_SUB_BH4[st.to_u64()]
+                let nparts = (2u32 / pw) * (2u32 / ph)
+                let r = r1s[s.to_u64()]
+                for pi in 0u32..nparts {
+                    let ox = if pw == 1u32 && ph == 2u32 { pi } else if pw == 1u32 && ph == 1u32 { pi & 1u32 } else { 0u32 }
+                    let oy = if pw == 2u32 && ph == 1u32 { pi } else if pw == 1u32 && ph == 1u32 { pi >> 1 } else { 0u32 }
+                    let px4 = bx4 + slx + ox
+                    let py4 = by4 + sly + oy
+                    let (mpx, mpy) = dec_get_mv_pred(p, px4.to_i32(), py4.to_i32(), pw.to_i32(), cur_mb_idx, cur_slice_id, mask_l1, 1u32, r, 0u32)
+                    let (dx, dy) = dec_read_mvd(use_cabac, mut br, mut cabac, p, px4, py4, cur_slice_id, 1u32)
+                    let pic_id1 = -1i32; let poc1 = 0i32; let lt1 = 0u8
+                    if r >= 0i32 && r.to_u32() < refs.l1_len {
+                        let sl = refs.l1_slots[r.to_u64()]
+                        if sl >= 0i32 && dpb[sl.to_u64()].in_use {
+                            let rp = dpb[sl.to_u64()]
+                            pic_id1 = rp.pic_id; poc1 = rp.poc; lt1 = if rp.is_long_term { 1u8 } else { 0u8 }
+                        }
+                    }
+                    for ry in 0u32..ph {
+                        for rx in 0u32..pw {
+                            let idx = (py4 + ry).to_u64() * b4_w + (px4 + rx).to_u64()
+                            p.mv_l1_x[idx] = mpx + dx
+                            p.mv_l1_y[idx] = mpy + dy
+                            p.mvd_l1_x[idx] = dx
+                            p.mvd_l1_y[idx] = dy
+                            p.ref_pic_id_l1[idx] = pic_id1
+                            p.ref_poc_l1[idx] = poc1
+                            p.ref_lt_l1[idx] = lt1
+                        }
+                    }
+                    mask_l1 = dec_mark_decoded_mask(mask_l1, slx + ox, sly + oy, pw, ph)
+                }
+            } else {
+                mask_l1 = dec_mark_decoded_mask(mask_l1, slx, sly, 2u32, 2u32)
+            }
+        }
+
+        // Motion-compensate all 4 sub-MBs.
+        for s in 0u32..4u32 {
+            let slx = (s & 1u32) * 2u32
+            let sly = (s >> 1) * 2u32
+            let st = sub_types[s.to_u64()]
+            if st == 0u32 {
+                dec_mc_b_direct_sub8x8(mut p, dpb, sps, pps, sh, refs, mb_x, mb_y, s)
+            } else {
+                let pw = DEC_B_SUB_BW4[st.to_u64()]
+                let ph = DEC_B_SUB_BH4[st.to_u64()]
+                let nparts = (2u32 / pw) * (2u32 / ph)
+                for pi in 0u32..nparts {
+                    let ox = if pw == 1u32 && ph == 2u32 { pi } else if pw == 1u32 && ph == 1u32 { pi & 1u32 } else { 0u32 }
+                    let oy = if pw == 2u32 && ph == 1u32 { pi } else if pw == 1u32 && ph == 1u32 { pi >> 1 } else { 0u32 }
+                    dec_mc_partition(mut p, dpb, pps, sh, refs, bx4 + slx + ox, by4 + sly + oy, pw, ph)
+                }
+            }
+        }
+    }
+
+    dec_decode_inter_residual(use_cabac, mut br, mut cabac, mut p, pps, sc, mb_x, mb_y, cur_mb_idx, cur_slice_id, no_sub_lt_8x8, cur_qp_y, prev_qp_delta_nz)
+}
+
+/// Decodes all macroblocks in one slice (CAVLC or CABAC).
+priv fn dec_decode_slice_data(
+    mut p: PicState,
+    dpb: [DpbPic],
+    sps: H264Sps,
+    pps: H264Pps,
+    sc: PpsScalingRaster,
+    sh: H264SliceHeader,
+    refs: SliceRefLists,
+    mut br: BitReader,
+) -> bool {
+    let total_mbs = p.mb_w.to_u64() * p.mb_h.to_u64()
+    let cur_mb = sh.first_mb_in_slice.to_u64()
+    if cur_mb >= total_mbs {
+        return false
+    }
+    let slice_id = p.next_slice_id
+    p.next_slice_id += 1i32
+
+    let use_cabac = pps.entropy_coding_mode_flag
+    let cabac = if use_cabac {
+        br.byte_align()
+        CabacDecoder.init(br.rbsp.view_of(), br.byte_offset(), sh.slice_type, sh.slice_qp_y, sh.cabac_init_idc)
+    } else {
+        let empty = [0u8; 2]
+        CabacDecoder.init(empty, 0u64, H264_SLICE_I, 26i32, 0u32)
+    }
+
+    let cur_qp_y = sh.slice_qp_y
+    let prev_qp_delta_nz = false
+    let alpha_off = sh.slice_alpha_c0_offset_div2 * 2i32
+    let beta_off = sh.slice_beta_offset_div2 * 2i32
+    let deb_idc = sh.disable_deblocking_filter_idc.to_u8()
+    let is_i_slice = sh.slice_type == H264_SLICE_I || sh.slice_type == H264_SLICE_SI
+    let is_b_slice = sh.slice_type == H264_SLICE_B
+    let mb_w_u64 = p.mb_w.to_u64()
+
+    while cur_mb < total_mbs {
+        if !use_cabac {
+            // CAVLC skip run before non-skip MB in P/B slices.
+            if !is_i_slice {
+                let skip_run = br.read_ue()
+                if br.overflow { return false }
+                let s = 0u32
+                while s < skip_run && cur_mb < total_mbs {
+                    let mb_x = (cur_mb % mb_w_u64).to_u32()
+                    let mb_y = (cur_mb / mb_w_u64).to_u32()
+                    p.mb_slice_id[cur_mb] = slice_id
+                    p.mb_deblock_idc[cur_mb] = deb_idc
+                    p.mb_alpha_off[cur_mb] = alpha_off
+                    p.mb_beta_off[cur_mb] = beta_off
+                    dec_decode_skip_mb(mut p, dpb, sps, pps, sh, refs, mb_x, mb_y, cur_mb, slice_id, cur_qp_y)
+                    prev_qp_delta_nz = false
+                    cur_mb += 1u64
+                    s += 1u32
+                }
+                if cur_mb >= total_mbs || !br.more_rbsp_data() {
+                    break
+                }
+            }
+        }
+
+        let mb_x = (cur_mb % mb_w_u64).to_u32()
+        let mb_y = (cur_mb / mb_w_u64).to_u32()
+        p.mb_slice_id[cur_mb] = slice_id
+        p.mb_deblock_idc[cur_mb] = deb_idc
+        p.mb_alpha_off[cur_mb] = alpha_off
+        p.mb_beta_off[cur_mb] = beta_off
+
+        if use_cabac && !is_i_slice {
+            let left_ns = if mb_x > 0u32 {
+                let n = cur_mb - 1u64
+                p.mb_slice_id[n] == slice_id && p.mb_is_skip[n] == 0u8
+            } else { false }
+            let top_ns = if mb_y > 0u32 {
+                let n = cur_mb - mb_w_u64
+                p.mb_slice_id[n] == slice_id && p.mb_is_skip[n] == 0u8
+            } else { false }
+            if cabac.decode_mb_skip_flag(is_b_slice, CabacNeighborFlags { left: left_ns, top: top_ns }) {
+                dec_decode_skip_mb(mut p, dpb, sps, pps, sh, refs, mb_x, mb_y, cur_mb, slice_id, cur_qp_y)
+                prev_qp_delta_nz = false
+                cur_mb += 1u64
+                if cabac.decode_terminate() != 0u32 {
+                    break
+                }
+                continue
+            }
+        }
+
+        // Decode mb_type
+        let mb_type = if !use_cabac {
+            let t = br.read_ue()
+            if br.overflow { return false }
+            t
+        } else if is_i_slice {
+            let inc0 = (if mb_x > 0u32 && p.mb_slice_id[cur_mb - 1u64] == slice_id && p.mb_is_i_nxn[cur_mb - 1u64] == 0u8 { 1u64 } else { 0u64 })
+                + (if mb_y > 0u32 && p.mb_slice_id[cur_mb - mb_w_u64] == slice_id && p.mb_is_i_nxn[cur_mb - mb_w_u64] == 0u8 { 1u64 } else { 0u64 })
+            cabac.decode_mb_type_i(inc0)
+        } else if is_b_slice {
+            let inc0 = (if mb_x > 0u32 && p.mb_slice_id[cur_mb - 1u64] == slice_id && p.mb_is_skip[cur_mb - 1u64] == 0u8 && p.mb_is_direct16[cur_mb - 1u64] == 0u8 { 1u64 } else { 0u64 })
+                + (if mb_y > 0u32 && p.mb_slice_id[cur_mb - mb_w_u64] == slice_id && p.mb_is_skip[cur_mb - mb_w_u64] == 0u8 && p.mb_is_direct16[cur_mb - mb_w_u64] == 0u8 { 1u64 } else { 0u64 })
+            cabac.decode_mb_type_b(inc0)
+        } else {
+            cabac.decode_mb_type_p()
+        }
+
+        let ok = false
+        if is_i_slice {
+            if mb_type > 25u32 { return false }
+            let (r_ok, nq, nnz) = dec_decode_intra_mb(use_cabac, mut br, mut cabac, mut p, pps, sc, mb_x, mb_y, cur_mb, slice_id, mb_type, cur_qp_y, prev_qp_delta_nz)
+            ok = r_ok; cur_qp_y = nq; prev_qp_delta_nz = nnz
+        } else if is_b_slice {
+            if mb_type >= 23u32 {
+                let it = mb_type - 23u32
+                if it > 25u32 { return false }
+                let (r_ok, nq, nnz) = dec_decode_intra_mb(use_cabac, mut br, mut cabac, mut p, pps, sc, mb_x, mb_y, cur_mb, slice_id, it, cur_qp_y, prev_qp_delta_nz)
+                ok = r_ok; cur_qp_y = nq; prev_qp_delta_nz = nnz
+            } else {
+                let (r_ok, nq, nnz) = dec_decode_b_inter_mb(use_cabac, mut br, mut cabac, mut p, dpb, sps, pps, sc, sh, refs, mb_x, mb_y, cur_mb, slice_id, mb_type, cur_qp_y, prev_qp_delta_nz)
+                ok = r_ok; cur_qp_y = nq; prev_qp_delta_nz = nnz
+            }
+        } else {
+            if mb_type >= 5u32 {
+                let it = mb_type - 5u32
+                if it > 25u32 { return false }
+                let (r_ok, nq, nnz) = dec_decode_intra_mb(use_cabac, mut br, mut cabac, mut p, pps, sc, mb_x, mb_y, cur_mb, slice_id, it, cur_qp_y, prev_qp_delta_nz)
+                ok = r_ok; cur_qp_y = nq; prev_qp_delta_nz = nnz
+            } else {
+                let (r_ok, nq, nnz) = dec_decode_p_inter_mb(use_cabac, mut br, mut cabac, mut p, dpb, pps, sc, sh, refs, mb_x, mb_y, cur_mb, slice_id, mb_type, cur_qp_y, prev_qp_delta_nz)
+                ok = r_ok; cur_qp_y = nq; prev_qp_delta_nz = nnz
+            }
+        }
+
+        if !ok {
+            return false
+        }
+        cur_mb += 1u64
+
+        if use_cabac {
+            if cabac.decode_terminate() != 0u32 {
+                break
+            }
+        } else if is_i_slice && !br.more_rbsp_data() {
+            break
+        }
+    }
+    true
+}
+
+// ============================================================================
+// 6. Section 8.7 In-Loop Deblocking Filter (Full Picture)
+// ============================================================================
+
+/// Computes exact ITU-T H.264 Section 8.7.2.1 boundary strength `bS` (`0..4`) between
+/// adjacent 4x4 blocks `p_idx` and `q_idx` (`is_mb_edge`: true on MB boundary `edge == 0`).
+priv fn dec_compute_bs(
+    p: PicState,
+    mb_p: u64,
+    mb_q: u64,
+    blk_p: u64,
+    blk_q: u64,
+    is_mb_edge: bool,
+) -> u8 {
+    if p.mb_is_intra[mb_p] != 0u8 || p.mb_is_intra[mb_q] != 0u8 {
+        return if is_mb_edge { 4u8 } else { 3u8 }
+    }
+    if p.cbf_y[blk_p] != 0u8 || p.cbf_y[blk_q] != 0u8 {
+        return 2u8
+    }
+
+    let p0 = p.ref_pic_id_l0[blk_p]
+    let p1 = p.ref_pic_id_l1[blk_p]
+    let q0 = p.ref_pic_id_l0[blk_q]
+    let q1 = p.ref_pic_id_l1[blk_q]
+    let np = (if p0 >= 0i32 { 1u32 } else { 0u32 }) + (if p1 >= 0i32 { 1u32 } else { 0u32 })
+    let nq = (if q0 >= 0i32 { 1u32 } else { 0u32 }) + (if q1 >= 0i32 { 1u32 } else { 0u32 })
+    if np != nq {
+        return 1u8
+    }
+    if np == 0u32 {
+        return 0u8
+    }
+    if np == 1u32 {
+        let pp = if p0 >= 0i32 { p0 } else { p1 }
+        let qp = if q0 >= 0i32 { q0 } else { q1 }
+        if pp != qp {
+            return 1u8
+        }
+        let pmx = if p0 >= 0i32 { p.mv_l0_x[blk_p] } else { p.mv_l1_x[blk_p] }
+        let pmy = if p0 >= 0i32 { p.mv_l0_y[blk_p] } else { p.mv_l1_y[blk_p] }
+        let qmx = if q0 >= 0i32 { p.mv_l0_x[blk_q] } else { p.mv_l1_x[blk_q] }
+        let qmy = if q0 >= 0i32 { p.mv_l0_y[blk_q] } else { p.mv_l1_y[blk_q] }
+        return if dec_abs_i32(pmx - qmx) >= 4i32 || dec_abs_i32(pmy - qmy) >= 4i32 { 1u8 } else { 0u8 }
+    }
+
+    // Both blocks are bi-predicted (np == 2 && nq == 2): check direct and swapped pairs.
+    let direct_ref = p0 == q0 && p1 == q1
+    let swap_ref = p0 == q1 && p1 == q0
+    if !direct_ref && !swap_ref {
+        return 1u8
+    }
+    let pm0x = p.mv_l0_x[blk_p]; let pm0y = p.mv_l0_y[blk_p]
+    let pm1x = p.mv_l1_x[blk_p]; let pm1y = p.mv_l1_y[blk_p]
+    let qm0x = p.mv_l0_x[blk_q]; let qm0y = p.mv_l0_y[blk_q]
+    let qm1x = p.mv_l1_x[blk_q]; let qm1y = p.mv_l1_y[blk_q]
+
+    let direct_mv = direct_ref
+        && dec_abs_i32(pm0x - qm0x) < 4i32 && dec_abs_i32(pm0y - qm0y) < 4i32
+        && dec_abs_i32(pm1x - qm1x) < 4i32 && dec_abs_i32(pm1y - qm1y) < 4i32
+    let swap_mv = swap_ref
+        && dec_abs_i32(pm0x - qm1x) < 4i32 && dec_abs_i32(pm0y - qm1y) < 4i32
+        && dec_abs_i32(pm1x - qm0x) < 4i32 && dec_abs_i32(pm1y - qm0y) < 4i32
+    if direct_mv || swap_mv { 0u8 } else { 1u8 }
+}
+
+/// Runs Section 8.7 in-loop deblocking across the entire reconstructed picture in MB raster order.
+priv fn dec_deblock_picture(mut p: PicState, pps: H264Pps) {
+    let mb_w = p.mb_w
+    let mb_h = p.mb_h
+    let mb_w_u64 = mb_w.to_u64()
+    let b4_w = mb_w_u64 * 4u64
+
+    let mb_y = 0u32
+    while mb_y < mb_h {
+        let mb_x = 0u32
+        while mb_x < mb_w {
+            let mb_idx = mb_y.to_u64() * mb_w_u64 + mb_x.to_u64()
+            let idc = p.mb_deblock_idc[mb_idx]
+            if idc != 1u8 {
+                let alpha_off = p.mb_alpha_off[mb_idx]
+                let beta_off = p.mb_beta_off[mb_idx]
+                let is_8x8 = p.mb_transform_8x8[mb_idx] != 0u8
+                let qp_q = p.mb_qp_y[mb_idx]
+                let qp_cb_q = h264_chroma_qp(qp_q + pps.chroma_qp_index_offset)
+                let qp_cr_q = h264_chroma_qp(qp_q + pps.second_chroma_qp_index_offset)
+
+                // 1. Vertical edges (left-to-right: edge_x = 0, 1, 2, 3)
+                for edge_x in 0u32..4u32 {
+                    if edge_x == 0u32 {
+                        if mb_x == 0u32 { continue }
+                        let left_mb = mb_idx - 1u64
+                        if idc == 2u8 && p.mb_slice_id[left_mb] != p.mb_slice_id[mb_idx] {
+                            continue
+                        }
+                        let bs = [0u8; 4]
+                        for row4 in 0u32..4u32 {
+                            let y4 = (mb_y * 4u32 + row4).to_u64()
+                            let x4_q = (mb_x * 4u32).to_u64()
+                            bs[row4.to_u64()] = dec_compute_bs(p, left_mb, mb_idx, y4 * b4_w + (x4_q - 1u64), y4 * b4_w + x4_q, true)
+                        }
+                        let qp_p = p.mb_qp_y[left_mb]
+                        let qp_av_y = (qp_p + qp_q + 1i32) >> 1
+                        let y_edge = (mb_y * 16u32).to_u64() * p.stride_y + (mb_x * 16u32).to_u64()
+                        h264_deblock_luma_edge_v(mut p.y.slice_mut(0u64, p.y.len()), y_edge, p.stride_y, bs, qp_av_y, alpha_off, beta_off)
+
+                        let qp_av_cb = (h264_chroma_qp(qp_p + pps.chroma_qp_index_offset) + qp_cb_q + 1i32) >> 1
+                        let qp_av_cr = (h264_chroma_qp(qp_p + pps.second_chroma_qp_index_offset) + qp_cr_q + 1i32) >> 1
+                        let uv_edge = (mb_y * 8u32).to_u64() * p.stride_uv + (mb_x * 8u32).to_u64()
+                        h264_deblock_chroma_edge_v(mut p.u.slice_mut(0u64, p.u.len()), uv_edge, p.stride_uv, bs, qp_av_cb, alpha_off, beta_off)
+                        h264_deblock_chroma_edge_v(mut p.v.slice_mut(0u64, p.v.len()), uv_edge, p.stride_uv, bs, qp_av_cr, alpha_off, beta_off)
+                    } else {
+                        if is_8x8 && (edge_x == 1u32 || edge_x == 3u32) {
+                            continue
+                        }
+                        let bs = [0u8; 4]
+                        for row4 in 0u32..4u32 {
+                            let y4 = (mb_y * 4u32 + row4).to_u64()
+                            let x4_q = (mb_x * 4u32 + edge_x).to_u64()
+                            bs[row4.to_u64()] = dec_compute_bs(p, mb_idx, mb_idx, y4 * b4_w + (x4_q - 1u64), y4 * b4_w + x4_q, false)
+                        }
+                        let y_edge = (mb_y * 16u32).to_u64() * p.stride_y + (mb_x * 16u32 + edge_x * 4u32).to_u64()
+                        h264_deblock_luma_edge_v(mut p.y.slice_mut(0u64, p.y.len()), y_edge, p.stride_y, bs, qp_q, alpha_off, beta_off)
+                        if edge_x == 2u32 {
+                            let uv_edge = (mb_y * 8u32).to_u64() * p.stride_uv + (mb_x * 8u32 + 4u32).to_u64()
+                            h264_deblock_chroma_edge_v(mut p.u.slice_mut(0u64, p.u.len()), uv_edge, p.stride_uv, bs, qp_cb_q, alpha_off, beta_off)
+                            h264_deblock_chroma_edge_v(mut p.v.slice_mut(0u64, p.v.len()), uv_edge, p.stride_uv, bs, qp_cr_q, alpha_off, beta_off)
+                        }
+                    }
+                }
+
+                // 2. Horizontal edges (top-to-bottom: edge_y = 0, 1, 2, 3)
+                for edge_y in 0u32..4u32 {
+                    if edge_y == 0u32 {
+                        if mb_y == 0u32 { continue }
+                        let top_mb = mb_idx - mb_w_u64
+                        if idc == 2u8 && p.mb_slice_id[top_mb] != p.mb_slice_id[mb_idx] {
+                            continue
+                        }
+                        let bs = [0u8; 4]
+                        for col4 in 0u32..4u32 {
+                            let x4 = (mb_x * 4u32 + col4).to_u64()
+                            let y4_q = (mb_y * 4u32).to_u64()
+                            bs[col4.to_u64()] = dec_compute_bs(p, top_mb, mb_idx, (y4_q - 1u64) * b4_w + x4, y4_q * b4_w + x4, true)
+                        }
+                        let qp_p = p.mb_qp_y[top_mb]
+                        let qp_av_y = (qp_p + qp_q + 1i32) >> 1
+                        let y_edge = (mb_y * 16u32).to_u64() * p.stride_y + (mb_x * 16u32).to_u64()
+                        h264_deblock_luma_edge_h(mut p.y.slice_mut(0u64, p.y.len()), y_edge, p.stride_y, bs, qp_av_y, alpha_off, beta_off)
+
+                        let qp_av_cb = (h264_chroma_qp(qp_p + pps.chroma_qp_index_offset) + qp_cb_q + 1i32) >> 1
+                        let qp_av_cr = (h264_chroma_qp(qp_p + pps.second_chroma_qp_index_offset) + qp_cr_q + 1i32) >> 1
+                        let uv_edge = (mb_y * 8u32).to_u64() * p.stride_uv + (mb_x * 8u32).to_u64()
+                        h264_deblock_chroma_edge_h(mut p.u.slice_mut(0u64, p.u.len()), uv_edge, p.stride_uv, bs, qp_av_cb, alpha_off, beta_off)
+                        h264_deblock_chroma_edge_h(mut p.v.slice_mut(0u64, p.v.len()), uv_edge, p.stride_uv, bs, qp_av_cr, alpha_off, beta_off)
+                    } else {
+                        if is_8x8 && (edge_y == 1u32 || edge_y == 3u32) {
+                            continue
+                        }
+                        let bs = [0u8; 4]
+                        for col4 in 0u32..4u32 {
+                            let x4 = (mb_x * 4u32 + col4).to_u64()
+                            let y4_q = (mb_y * 4u32 + edge_y).to_u64()
+                            bs[col4.to_u64()] = dec_compute_bs(p, mb_idx, mb_idx, (y4_q - 1u64) * b4_w + x4, y4_q * b4_w + x4, false)
+                        }
+                        let y_edge = (mb_y * 16u32 + edge_y * 4u32).to_u64() * p.stride_y + (mb_x * 16u32).to_u64()
+                        h264_deblock_luma_edge_h(mut p.y.slice_mut(0u64, p.y.len()), y_edge, p.stride_y, bs, qp_q, alpha_off, beta_off)
+                        if edge_y == 2u32 {
+                            let uv_edge = (mb_y * 8u32 + 4u32).to_u64() * p.stride_uv + (mb_x * 8u32).to_u64()
+                            h264_deblock_chroma_edge_h(mut p.u.slice_mut(0u64, p.u.len()), uv_edge, p.stride_uv, bs, qp_cb_q, alpha_off, beta_off)
+                            h264_deblock_chroma_edge_h(mut p.v.slice_mut(0u64, p.v.len()), uv_edge, p.stride_uv, bs, qp_cr_q, alpha_off, beta_off)
+                        }
+                    }
+                }
+            }
+            mb_x += 1u32
+        }
+        mb_y += 1u32
+    }
+}
+
+// ============================================================================
+// 7. Public Pure-Blood `H264Decoder` API
+// ============================================================================
+
+/// Creates a new Pure-Blood H.264 decoder (Baseline, Main, and High Profile).
+pub fn H264Decoder.new() -> H264Decoder {
+    let sps_table = Vec.with_capacity<Option<H264Sps>>(DEC_MAX_SPS)
+    for _ in 0u64..DEC_MAX_SPS {
+        sps_table.push(.None)
+    }
+    let pps_table = Vec.with_capacity<Option<H264Pps>>(DEC_MAX_PPS)
+    let pps_scaling = Vec.with_capacity<PpsScalingRaster>(DEC_MAX_PPS)
+    for _ in 0u64..DEC_MAX_PPS {
+        pps_table.push(.None)
+        pps_scaling.push(dec_empty_pps_scaling())
+    }
+    let dpb = Vec.with_capacity<DpbPic>(DEC_MAX_DPB_SLOTS)
+    for _ in 0u64..DEC_MAX_DPB_SLOTS {
+        dpb.push(dec_empty_dpb_pic())
+    }
+
+    H264Decoder {
+        nal_len_size: 4u32,
+        sps_table,
+        pps_table,
+        pps_scaling,
+        dpb,
+        output_queue: Vec.with_capacity<H264Frame>(16u64),
+        output_head: 0u64,
+        cur_pic: dec_empty_pic_state(),
+        next_pic_id: 1i32,
+        next_decode_order: 0u64,
+        prev_poc_msb: 0i32,
+        prev_poc_lsb: 0u32,
+        prev_frame_num: 0u32,
+        prev_frame_num_offset: 0i32,
+        max_long_term_frame_idx: -1i32,
+        active_width: 0u32,
+        active_height: 0u32,
+        active_mb_w: 0u32,
+        active_mb_h: 0u32,
+        last_sps_id: 0u32,
+        has_active_sps: false,
+    }
+}
+
+priv fn dec_ingest_sps_nalu(mut dec: H264Decoder, nal: [u8]) -> bool {
+    if nal.len() < 2u64 {
+        return false
+    }
+    let rbsp = h264_rbsp_from_ebsp(nal[1u64..nal.len()])
+    let .Some(sps) = parse_sps(rbsp.view_of()) else {
+        return false
+    }
+    let id = sps.seq_parameter_set_id.to_u64()
+    if id >= DEC_MAX_SPS {
+        return false
+    }
+    dec.sps_table[id] = .Some(move sps)
+    true
+}
+
+priv fn dec_ingest_pps_nalu(mut dec: H264Decoder, nal: [u8]) -> bool {
+    if nal.len() < 2u64 {
+        return false
+    }
+    let rbsp = h264_rbsp_from_ebsp(nal[1u64..nal.len()])
+    let .Some(pps) = parse_pps(rbsp.view_of(), dec.sps_table.view_of()) else {
+        return false
+    }
+    let id = pps.pic_parameter_set_id.to_u64()
+    if id >= DEC_MAX_PPS {
+        return false
+    }
+    let sc = dec_build_pps_scaling(pps)
+    dec.pps_scaling[id] = sc
+    dec.pps_table[id] = .Some(move pps)
+    true
+}
+
+/// Configures the decoder from an ISO/IEC 14496-15 `avcC` extradata buffer (MP4/MOV).
+pub fn H264Decoder.configure_avcc(mut dec: H264Decoder, avcc: [u8]) -> bool {
+    let (nls, sps_list, pps_list) = h264_parse_avcc_extradata(avcc)
+    if nls == 0u32 {
+        return false
+    }
+    dec.nal_len_size = nls
+    let ok_sps = false
+    for i in 0u64..sps_list.len() {
+        if dec_ingest_sps_nalu(mut dec, sps_list[i].view_of()) {
+            ok_sps = true
+        }
+    }
+    let ok_pps = false
+    for i in 0u64..pps_list.len() {
+        if dec_ingest_pps_nalu(mut dec, pps_list[i].view_of()) {
+            ok_pps = true
+        }
+    }
+    ok_sps && ok_pps
+}
+
+/// Configures the decoder from an Annex-B extradata buffer (start-code delimited SPS/PPS).
+pub fn H264Decoder.configure_annexb(mut dec: H264Decoder, extradata: [u8]) -> bool {
+    let nalus = h264_split_nalus(extradata, 0u32)
+    let ok_sps = false
+    let ok_pps = false
+    for i in 0u64..nalus.len() {
+        let (off, len) = nalus[i]
+        if len < 2u64 { continue }
+        let hdr = h264_parse_nal_header(extradata[off])
+        let slice = extradata[off..(off + len)]
+        if hdr.nal_unit_type == H264_NAL_SPS {
+            if dec_ingest_sps_nalu(mut dec, slice) { ok_sps = true }
+        } else if hdr.nal_unit_type == H264_NAL_PPS {
+            if dec_ingest_pps_nalu(mut dec, slice) { ok_pps = true }
+        }
+    }
+    ok_sps && ok_pps
+}
+
+priv fn dec_finalize_active_picture(mut dec: H264Decoder) {
+    if !dec.cur_pic.active {
+        return
+    }
+    let pps_idx = dec.cur_pic.pps_id.to_u64()
+    if pps_idx < dec.pps_table.len() {
+        if dec.pps_table[pps_idx] is .Some(pps) {
+            dec_deblock_picture(mut dec.cur_pic, pps)
+        }
+    }
+    dec_dpb_finish_picture(mut dec)
+}
+
+/// Pushes one H.264 access-unit packet (`is_annexb == true` for Annex-B start codes,
+/// `false` for AVCC length-prefixed samples) with presentation timestamp `pts_us`.
+/// Returns `>= 0` (number of decoded frames currently queued for `pop_frame`), or `< 0` on error.
+/// Mid-stream SPS resolution changes automatically flush prior DPB frames cleanly.
+pub fn H264Decoder.push_packet(mut dec: H264Decoder, pkt: [u8], pts_us: i64, is_annexb: bool) -> i32 {
+    let nls = if is_annexb { 0u32 } else { dec.nal_len_size }
+    let nalus = h264_split_nalus(pkt, nls)
+
+    for i in 0u64..nalus.len() {
+        let (off, len) = nalus[i]
+        if len < 1u64 { continue }
+        let hdr = h264_parse_nal_header(pkt[off])
+        if hdr.forbidden_zero_bit != 0u32 { continue }
+        let nalu = pkt[off..(off + len)]
+
+        if hdr.nal_unit_type == H264_NAL_SPS {
+            if !dec_ingest_sps_nalu(mut dec, nalu) {
+                return -1i32
+            }
+        } else if hdr.nal_unit_type == H264_NAL_PPS {
+            if !dec_ingest_pps_nalu(mut dec, nalu) {
+                return -2i32
+            }
+        } else if hdr.nal_unit_type == H264_NAL_SLICE || hdr.nal_unit_type == H264_NAL_IDR_SLICE {
+            if len < 2u64 { return -3i32 }
+            let rbsp = h264_rbsp_from_ebsp(nalu[1u64..len])
+            let br = BitReader.new(move rbsp)
+            // Peek pps_id to resolve PPS & SPS before full slice header parse.
+            let peek_br = BitReader.from_slice(br.rbsp.view_of())
+            let _fmb = peek_br.read_ue()
+            let _rst = peek_br.read_ue()
+            let pps_id = peek_br.read_ue()
+            if peek_br.overflow || pps_id.to_u64() >= DEC_MAX_PPS {
+                return -4i32
+            }
+            let .Some(pps) = dec.pps_table[pps_id.to_u64()] else {
+                return -5i32
+            }
+            let sps_idx = pps.seq_parameter_set_id.to_u64()
+            if sps_idx >= DEC_MAX_SPS {
+                return -6i32
+            }
+            let .Some(sps) = dec.sps_table[sps_idx] else {
+                return -6i32
+            }
+            let .Some(sh) = parse_slice_header(mut br, hdr.nal_ref_idc, hdr.nal_unit_type, sps, pps) else {
+                return -7i32
+            }
+
+            let is_new_pic = !dec.cur_pic.active
+                || sh.first_mb_in_slice == 0u32
+                || sh.frame_num != dec.cur_pic.frame_num
+                || (hdr.nal_unit_type == H264_NAL_IDR_SLICE && !dec.cur_pic.is_idr)
+
+            if is_new_pic {
+                if dec.cur_pic.active {
+                    dec_finalize_active_picture(mut dec)
+                }
+
+                // Detect mid-stream resolution switch and flush prior DPB frames cleanly.
+                let new_w = sps.cropped_width()
+                let new_h = sps.cropped_height()
+                let new_mb_w = sps.mb_width()
+                let new_mb_h = sps.mb_height()
+                if dec.has_active_sps
+                    && (new_w != dec.active_width
+                        || new_h != dec.active_height
+                        || new_mb_w != dec.active_mb_w
+                        || new_mb_h != dec.active_mb_h)
+                {
+                    dec_dpb_flush_output(mut dec)
+                    for s in 0u64..DEC_MAX_DPB_SLOTS {
+                        dec.dpb[s] = dec_empty_dpb_pic()
+                    }
+                    dec.prev_poc_msb = 0i32
+                    dec.prev_poc_lsb = 0u32
+                    dec.prev_frame_num = 0u32
+                    dec.prev_frame_num_offset = 0i32
+                    dec.max_long_term_frame_idx = -1i32
+                }
+                dec.active_width = new_w
+                dec.active_height = new_h
+                dec.active_mb_w = new_mb_w
+                dec.active_mb_h = new_mb_h
+                dec.last_sps_id = sps.seq_parameter_set_id
+                dec.has_active_sps = true
+
+                let (poc, poc_msb, fn_off) = dec_derive_poc(dec, sps, sh, hdr)
+                let pic_id = dec.next_pic_id
+                dec.next_pic_id += 1i32
+                dec_init_pic_state(mut dec.cur_pic, pic_id, sps, pps_id, sh, hdr, pts_us, poc, poc_msb, fn_off)
+            }
+
+            let refs = dec_build_ref_lists(mut dec, sps, sh, dec.cur_pic.poc)
+            let sc = dec.pps_scaling[pps_id.to_u64()]
+            let ok = dec_decode_slice_data(mut dec.cur_pic, dec.dpb.view_of(), sps, pps, sc, sh, refs, mut br)
+            if !ok {
+                dec.cur_pic.active = false
+                return -8i32
+            }
+        }
+    }
+
+    if dec.cur_pic.active {
+        dec_finalize_active_picture(mut dec)
+    }
+
+    let queued = if dec.output_queue.len() > dec.output_head {
+        dec.output_queue.len() - dec.output_head
+    } else {
+        0u64
+    }
+    queued.to_i32()
+}
+
+/// Flushes all remaining reordered frames in the DPB into the output queue in strict ascending POC order.
+pub fn H264Decoder.flush(mut dec: H264Decoder) {
+    if dec.cur_pic.active {
+        dec_finalize_active_picture(mut dec)
+    }
+    dec_dpb_flush_output(mut dec)
+}
+
+/// Pops the next decoded, cropped `H264Frame` in display (ascending POC) order.
+pub fn H264Decoder.pop_frame(mut dec: H264Decoder) -> Option<H264Frame> {
+    if dec.output_head >= dec.output_queue.len() {
+        dec.output_queue.clear()
+        dec.output_head = 0u64
+        return .None
+    }
+    let idx = dec.output_head
+    dec.output_head += 1u64
+    let frame = dec_clone_frame(dec.output_queue[idx])
+    if dec.output_head >= dec.output_queue.len() {
+        dec.output_queue.clear()
+        dec.output_head = 0u64
+    }
+    .Some(move frame)
+}
+
+// ============================================================================
+// 8. Comprehensive Unit & Bit-Exact Integration Tests
+// ============================================================================
+
+test "h264_decode round-trips Pure-Blood H264Encoder with 0 mismatched bytes" {
+    let w = 178u32
+    let h = 114u32
+    let cw = w / 2u32
+    let ch = h / 2u32
+    let enc = H264Encoder.with_gop(w, h, 30u32, 24i32, 4u32)
+    let dec = H264Decoder.new()
+
+    // Test both configure_avcc and configure_annexb
+    let avcc = enc.extradata_avcc()
+    let dec_avcc = H264Decoder.new()
+    assert dec_avcc.configure_avcc(avcc.view_of())
+
+    let extra_annexb = enc.extradata_annexb()
+    assert dec.configure_annexb(extra_annexb.view_of())
+
+    let y_in = dec_alloc_u8((w * h).to_u64(), 0u8)
+    let u_in = dec_alloc_u8((cw * ch).to_u64(), 128u8)
+    let v_in = dec_alloc_u8((cw * ch).to_u64(), 128u8)
+
+    let total_bytes = 0u64
+    let mismatches = 0u64
+
+    for fi in 0u32..8u32 {
+        for r in 0u32..h {
+            for c in 0u32..w {
+                let v = ((c * 3u32 + r * 5u32 + fi * 17u32) & 0xFFu32).to_u8()
+                y_in[(r * w + c).to_u64()] = v
+            }
+        }
+        for r in 0u32..ch {
+            for c in 0u32..cw {
+                u_in[(r * cw + c).to_u64()] = ((80u32 + c + fi * 7u32) & 0xFFu32).to_u8()
+                v_in[(r * cw + c).to_u64()] = ((160u32 + r + fi * 11u32) & 0xFFu32).to_u8()
+            }
+        }
+
+        let (pkt, _is_key) = enc.encode_yuv420p(y_in.view_of(), w.to_u64(), u_in.view_of(), cw.to_u64(), v_in.view_of(), cw.to_u64(), false)
+        let q = dec.push_packet(pkt.view_of(), fi.to_i64() * 33333i64, true)
+        assert q == 1i32
+        let .Some(frame) = dec.pop_frame() else {
+            assert false
+            return
+        }
+        assert frame.width == w && frame.height == h
+        let rec_y = enc.reconstructed_y()
+        let rec_u = enc.reconstructed_u()
+        let rec_v = enc.reconstructed_v()
+        let enc_sy = enc.padded_stride_y()
+        let enc_suv = enc.padded_stride_uv()
+
+        for r in 0u64..h.to_u64() {
+            for c in 0u64..w.to_u64() {
+                total_bytes += 1u64
+                if frame.y[r * w.to_u64() + c] != rec_y[r * enc_sy + c] {
+                    mismatches += 1u64
+                }
+            }
+        }
+        for r in 0u64..ch.to_u64() {
+            for c in 0u64..cw.to_u64() {
+                total_bytes += 2u64
+                if frame.u[r * cw.to_u64() + c] != rec_u[r * enc_suv + c] {
+                    mismatches += 1u64
+                }
+                if frame.v[r * cw.to_u64() + c] != rec_v[r * enc_suv + c] {
+                    mismatches += 1u64
+                }
+            }
+        }
+    }
+    assert total_bytes == 8u64 * ((w * h) + 2u32 * (cw * ch)).to_u64()
+    assert mismatches == 0u64
+}
+
+test "h264_decode handles mid-stream Annex-B resolution switch with 0 mismatched bytes" {
+    let dec = H264Decoder.new()
+    let enc1 = H264Encoder.with_gop(194u32, 130u32, 30u32, 26i32, 4u32)
+    let enc2 = H264Encoder.with_gop(98u32, 66u32, 30u32, 26i32, 4u32)
+
+    let y1 = dec_alloc_u8(194u64 * 130u64, 0u8)
+    let u1 = dec_alloc_u8(97u64 * 65u64, 128u8)
+    let v1 = dec_alloc_u8(97u64 * 65u64, 128u8)
+    for i in 0u32..4u32 {
+        for r in 0u32..130u32 {
+            for c in 0u32..194u32 {
+                y1[(r * 194u32 + c).to_u64()] = ((c * 2u32 + r * 3u32 + i * 19u32) & 0xFFu32).to_u8()
+            }
+        }
+        let (pkt, _) = enc1.encode_yuv420p(y1.view_of(), 194u64, u1.view_of(), 97u64, v1.view_of(), 97u64, false)
+        let q = dec.push_packet(pkt.view_of(), i.to_i64() * 33333i64, true)
+        assert q == 1i32
+        let .Some(f) = dec.pop_frame() else { assert false; return }
+        assert f.width == 194u32 && f.height == 130u32
+        let rec_y = enc1.reconstructed_y()
+        let sy = enc1.padded_stride_y()
+        for r in 0u64..130u64 {
+            for c in 0u64..194u64 {
+                assert f.y[r * 194u64 + c] == rec_y[r * sy + c]
+            }
+        }
+    }
+
+    let y2 = dec_alloc_u8(98u64 * 66u64, 0u8)
+    let u2 = dec_alloc_u8(49u64 * 33u64, 128u8)
+    let v2 = dec_alloc_u8(49u64 * 33u64, 128u8)
+    for i in 0u32..4u32 {
+        for r in 0u32..66u32 {
+            for c in 0u32..98u32 {
+                y2[(r * 98u32 + c).to_u64()] = ((c * 5u32 + r * 7u32 + i * 29u32) & 0xFFu32).to_u8()
+            }
+        }
+        let (pkt, _) = enc2.encode_yuv420p(y2.view_of(), 98u64, u2.view_of(), 49u64, v2.view_of(), 49u64, false)
+        let q = dec.push_packet(pkt.view_of(), (i + 4u32).to_i64() * 33333i64, true)
+        assert q == 1i32
+        let .Some(f) = dec.pop_frame() else { assert false; return }
+        assert f.width == 98u32 && f.height == 66u32
+        let rec_y = enc2.reconstructed_y()
+        let sy = enc2.padded_stride_y()
+        for r in 0u64..66u64 {
+            for c in 0u64..98u64 {
+                assert f.y[r * 98u64 + c] == rec_y[r * sy + c]
+            }
+        }
+    }
+}
+
+test "h264_decode decodes real person-bicycle-car-detection.mp4 in POC order" {
+    provide { std.sys.Host } {
+        let mp4_bytes = try { std.sys.Fs.read(".deps/samples/person-bicycle-car-detection.mp4")? } catch { std.sys.IoError { .. } => Vec.with_capacity_u8(0u64) }
+        if mp4_bytes.len() == 0u64 {
+            return
+        }
+        let (rc, vid, _aud) = mp4_parse_tracks(mp4_bytes.view_of())
+        assert rc == 0i32 && vid.valid && vid.codec_id == DEMUX_CODEC_H264
+        let extra = mp4_bytes.view_of()[vid.extra_start..(vid.extra_start + vid.extra_len)]
+        let dec = H264Decoder.new()
+        assert dec.configure_avcc(extra)
+
+        let vsamples = Vec.with_capacity<Mp4Sample>(vid.sample_count)
+        assert mp4_build_track_samples(mp4_bytes.view_of(), vid, false, mut vsamples) == 0i32
+
+        let decoded = 0u64
+        let last_poc = -2147483647i32
+        let limit = if 32u64 < vsamples.len() { 32u64 } else { vsamples.len() }
+        for si in 0u64..limit {
+            let s = vsamples[si]
+            let pkt = mp4_bytes.view_of()[s.offset..(s.offset + s.size.to_u64())]
+            assert dec.push_packet(pkt, s.pts_us, false) >= 0i32
+            while decoded < 20u64 {
+                let opt = dec.pop_frame()
+                if opt is .Some(frame) {
+                    assert frame.width == 768u32 && frame.height == 432u32
+                    assert frame.y.len() == 768u64 * 432u64
+                    assert frame.u.len() == 384u64 * 216u64
+                    assert frame.v.len() == 384u64 * 216u64
+                    if frame.poc < last_poc {
+                        assert frame.poc == 0i32
+                    }
+                    last_poc = frame.poc
+                    decoded += 1u64
+                } else {
+                    break
+                }
+            }
+            if decoded >= 20u64 {
+                break
+            }
+        }
+        dec.flush()
+        while decoded < 20u64 {
+            let opt = dec.pop_frame()
+            if opt is .Some(frame) {
+                assert frame.width == 768u32 && frame.height == 432u32
+                decoded += 1u64
+            } else {
+                break
+            }
+        }
+        assert decoded == 20u64
+    }
+}
+
+test "h264_decode POC types 0/1/2, RefPicList construction/swap, and DPB marking" {
+    let dec = H264Decoder.new()
+    // Verify POC Type 0 MSB wraparound (MaxPicOrderCntLsb = 16, half = 8)
+    let sps0 = H264Sps {
+        profile_idc: 100u32, constraint_set_flags: 0u32, level_idc: 31u32, seq_parameter_set_id: 0u32,
+        chroma_format_idc: 1u32, separate_colour_plane_flag: false, bit_depth_luma_minus8: 0u32, bit_depth_chroma_minus8: 0u32,
+        qpprime_y_zero_transform_bypass_flag: false, seq_scaling_matrix_present_flag: false,
+        scaling_list_4x4: [[16u8; 16]; 6], scaling_list_8x8: [[16u8; 64]; 2],
+        log2_max_frame_num_minus4: 0u32, pic_order_cnt_type: 0u32, log2_max_pic_order_cnt_lsb_minus4: 0u32,
+        delta_pic_order_always_zero_flag: false, offset_for_non_ref_pic: 0i32, offset_for_top_to_bottom_field: 0i32,
+        offset_for_ref_frame: Vec.with_capacity<i32>(0u64), max_num_ref_frames: 4u32,
+        gaps_in_frame_num_value_allowed_flag: false, pic_width_in_mbs_minus1: 1u32, pic_height_in_map_units_minus1: 1u32,
+        frame_mbs_only_flag: true, mb_adaptive_frame_field_flag: false, direct_8x8_inference_flag: true,
+        frame_cropping_flag: false, frame_crop_left_offset: 0u32, frame_crop_right_offset: 0u32,
+        frame_crop_top_offset: 0u32, frame_crop_bottom_offset: 0u32, vui_parameters_present_flag: false,
+        video_full_range_flag: false, colour_primaries: 2u32, transfer_characteristics: 2u32, matrix_coefficients: 2u32,
+        timing_info_present_flag: false, num_units_in_tick: 0u32, time_scale: 0u32, fixed_frame_rate_flag: false,
+        bitstream_restriction_flag: false, max_num_reorder_frames: 16u32, max_dec_frame_buffering: 16u32,
+    }
+    let sh0 = H264SliceHeader {
+        first_mb_in_slice: 0u32, raw_slice_type: 0u32, slice_type: H264_SLICE_P, pic_parameter_set_id: 0u32,
+        colour_plane_id: 0u32, frame_num: 1u32, field_pic_flag: false, bottom_field_flag: false, idr_pic_id: 0u32,
+        pic_order_cnt_lsb: 2u32, delta_pic_order_cnt_bottom: 0i32, delta_pic_order_cnt: [0i32; 2],
+        redundant_pic_cnt: 0u32, direct_spatial_mv_pred_flag: true, num_ref_idx_active_override_flag: false,
+        num_ref_idx_l0_active_minus1: 3u32, num_ref_idx_l1_active_minus1: 3u32,
+        ref_pic_list_mod_l0: Vec.with_capacity<H264RefPicListMod>(0u64),
+        ref_pic_list_mod_l1: Vec.with_capacity<H264RefPicListMod>(0u64),
+        pred_weight_table: H264PredWeightTable {
+            present: false, luma_log2_weight_denom: 0u32, chroma_log2_weight_denom: 0u32,
+            l0: Vec.with_capacity<H264WeightEntry>(0u64), l1: Vec.with_capacity<H264WeightEntry>(0u64),
+        },
+        no_output_of_prior_pics_flag: false, long_term_reference_flag: false, adaptive_ref_pic_marking_mode_flag: false,
+        mmco_ops: Vec.with_capacity<H264MmcoOp>(0u64), cabac_init_idc: 0u32, slice_qp_delta: 0i32, slice_qp_y: 26i32,
+        sp_for_switch_flag: false, slice_qs_delta: 0i32, disable_deblocking_filter_idc: 0u32,
+        slice_alpha_c0_offset_div2: 0i32, slice_beta_offset_div2: 0i32, slice_group_change_cycle: 0u32, header_bit_len: 0u64,
+    }
+    let hdr_ref = H264NalHeader { forbidden_zero_bit: 0u32, nal_ref_idc: 2u32, nal_unit_type: H264_NAL_SLICE }
+    dec.prev_poc_msb = 0i32
+    dec.prev_poc_lsb = 14u32
+    let (poc_wrap, msb_wrap, _) = dec_derive_poc(dec, sps0, sh0, hdr_ref)
+    assert poc_wrap == 18i32 && msb_wrap == 16i32
+
+    // Verify POC Type 2 non-ref vs ref
+    let sps2 = sps0
+    sps2.pic_order_cnt_type = 2u32
+    dec.prev_frame_num = 15u32
+    dec.prev_frame_num_offset = 0i32
+    let hdr_nonref = H264NalHeader { forbidden_zero_bit: 0u32, nal_ref_idc: 0u32, nal_unit_type: H264_NAL_SLICE }
+    let (poc2_ref, _, fn_off2) = dec_derive_poc(dec, sps2, sh0, hdr_ref)
+    let (poc2_nr, _, _) = dec_derive_poc(dec, sps2, sh0, hdr_nonref)
+    assert fn_off2 == 16i32 && poc2_ref == 34i32 && poc2_nr == 33i32
+
+    // Verify B-slice RefPicList L0/L1 identical-list swap (Section 8.2.4.2.3)
+    let p_a = dec_empty_dpb_pic()
+    p_a.in_use = true; p_a.is_reference = true; p_a.poc = 2i32; p_a.frame_num = 1u32; p_a.pic_num = 1i32
+    let p_b = dec_empty_dpb_pic()
+    p_b.in_use = true; p_b.is_reference = true; p_b.poc = 4i32; p_b.frame_num = 2u32; p_b.pic_num = 2i32
+    dec.dpb[0] = move p_a
+    dec.dpb[1] = move p_b
+    let sh_b = sh0
+    sh_b.slice_type = H264_SLICE_B
+    sh_b.frame_num = 3u32
+    let refs_b = dec_build_ref_lists(mut dec, sps0, sh_b, 6i32)
+    // Both refs have POC < 6 -> L0 = [slot1(poc=4), slot0(poc=2)], L1 starts identical -> swaps to [slot0, slot1]!
+    assert refs_b.l0_len == 2u32 && refs_b.l0_slots[0] == 1i32 && refs_b.l0_slots[1] == 0i32
+    assert refs_b.l1_len == 2u32 && refs_b.l1_slots[0] == 0i32 && refs_b.l1_slots[1] == 1i32
+
+    // Verify invalid/empty extradata fails cleanly without panicking
+    let bad_dec = H264Decoder.new()
+    let empty_buf = Vec.with_capacity_u8(0u64)
+    assert !bad_dec.configure_avcc(empty_buf.view_of())
+    assert !bad_dec.configure_annexb(empty_buf.view_of())
+    assert bad_dec.pop_frame() is .None
+}
