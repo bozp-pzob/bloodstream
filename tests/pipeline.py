@@ -233,7 +233,7 @@ def file_test(tmp):
 
     # Validate examples/*.json schema strictly matches schedule.blood parse_pipeline_config keys.
     allowed_config_keys = {
-        "input", "count", "output", "decode_only", "cuda", "host_filter", "latest",
+        "input", "count", "output", "color", "decode_only", "cuda", "host_filter", "latest",
         "av_sync", "metrics", "retries", "filter", "tee", "sink", "onnx", "aot", "sgie",
         "onnx_threads", "onnx_workers", "aot_size", "motion_threshold", "infer_interval",
         "track", "osd", "infer_log", "reconfig", "multi_in", "batch_size",
@@ -659,8 +659,8 @@ def onnx(tmp):
     m4 = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", log4)}
     assert m4["frames"] == 30 and m4["infer_frames"] == 1 and m4["infer_skipped"] == 29
 
-    # Pure-Blood AOT SqueezeNet 1.1 matches ONNX Runtime squeezenet1.1-7.onnx
-    # top-1 class and milli-logit score with zero libonnxruntime.so dependency.
+    # Pure-Blood AOT SqueezeNet 1.1 matches Pure-Blood in-memory ONNX compiler (`--onnx`)
+    # top-1 class and milli-logit score with zero external library dependency.
     sq_onnx = Path(".deps/models/squeezenet1.1-7.onnx")
     sq_aot = Path(".deps/models/squeezenet1.1.veinsw")
     if sq_onnx.exists() and sq_aot.exists():
@@ -681,8 +681,8 @@ def onnx(tmp):
         log_lines = (tmp / "aot.jsonl").read_text().splitlines()
         assert len(log_lines) == 60 and '"top1":' in log_lines[-1] and '"pts_us":1966667' in log_lines[-1]
 
-    # Pure-Blood AOT YOLOv8n (.bsy/.veinsy) runs stock YOLOv8n with zero libonnxruntime.so
-    # and matches ONNX Runtime detections at 640x640.
+    # Pure-Blood AOT YOLOv8n (.bsy) matches Pure-Blood in-memory ONNX compiler (`--onnx`)
+    # detections at 640x640 with zero external library dependency.
     y_onnx = Path(".deps/models/yolov8n_640.onnx")
     y_aot = Path(".deps/models/yolov8n.veinsy")
     sample_vid = Path(".deps/samples/person-bicycle-car-detection.mp4")

@@ -110,7 +110,7 @@ cp -Rp examples/. "$PKG_DIR/examples/"
 cp -p scripts/demo.sh "$PKG_DIR/scripts/demo.sh"
 chmod +x "$PKG_DIR/scripts/demo.sh"
 
-for doc in LICENSE THIRD_PARTY_NOTICES.md README.md CHANGELOG.md; do
+for doc in LICENSE THIRD_PARTY_NOTICES.md README.md BENCHMARKS.md RELEASE_NOTES.md CHANGELOG.md; do
   cp -p "$doc" "$PKG_DIR/$doc"
 done
 

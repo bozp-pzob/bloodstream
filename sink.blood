@@ -34,7 +34,7 @@ pub fn parse_sink_spec(spec: str) -> SinkKind fails { StreamError } {
         let (cols, rows) = parse_preview_dims(spec[8..])?
         return .Preview { cols, rows }
     }
-    if spec.starts_with("rtsp://") || spec.starts_with("rtsps://") {
+    if spec.starts_with("rtsp://") {
         return .Rtsp { url: spec.clone() }
     }
     if spec.starts_with("mp4:") {

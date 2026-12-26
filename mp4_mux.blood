@@ -265,7 +265,7 @@ priv fn bloodstream_h264_build_avcc(extradata: [u8], mut out_avcc: [u8]) -> i64 
 /// Converts an encoded H.264 access unit packet into 4-byte big-endian
 /// length-prefixed AVCC NALUs for MP4 `mdat`. Accepts both Annex-B
 /// (`00 00 01` / `00 00 00 01`) and already-AVCC packets.
-priv fn bloodstream_h264_packet_to_avcc(pkt: [u8], mut out_avcc: [u8]) -> i64 {
+pub fn bloodstream_h264_packet_to_avcc(pkt: [u8], mut out_avcc: [u8]) -> i64 {
     if pkt.len() == 0 {
         return 0i64
     }
@@ -325,7 +325,7 @@ priv fn bloodstream_h264_packet_to_avcc(pkt: [u8], mut out_avcc: [u8]) -> i64 {
 /// Returns a guaranteed upper-bound buffer size (in bytes) for
 /// `bloodstream_mp4_build_faststart_prefix` so the caller can allocate once
 /// with zero retries.
-priv fn bloodstream_mp4_header_size(
+pub fn bloodstream_mp4_header_size(
     sample_count: u64,
     keyframe_count: u64,
     avcc_len: u64,
@@ -535,7 +535,7 @@ priv fn write_stsz(mut out: [u8], pos: u64, sample_sizes: [u32]) -> u64 {
 /// offset where the `mdat` payload starts (equal to the returned prefix length).
 /// Returns prefix byte length (> 0), or negative on invalid arguments / buffer
 /// overflow.
-priv fn bloodstream_mp4_build_faststart_prefix(
+pub fn bloodstream_mp4_build_faststart_prefix(
     width: u32,
     height: u32,
     timescale: u32,

@@ -199,8 +199,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(
         description="Compile SqueezeNet 1.1 ONNX into pure-Blood Winograd+AVX2 binary (.bsw)"
     )
-    ap.add_argument("src", nargs="?", default=".deps/models/squeezenet1.1-7.onnx", help="Input SqueezeNet 1.1 .onnx path")
-    ap.add_argument("dst", nargs="?", default=".deps/models/squeezenet1.1.bsw", help="Output .bsw path")
+    ap.add_argument("src", help="Input SqueezeNet 1.1 .onnx path")
+    ap.add_argument("dst", help="Output .bsw path")
     args = ap.parse_args()
     src = Path(args.src)
     dst = Path(args.dst)

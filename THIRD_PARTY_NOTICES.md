@@ -15,6 +15,6 @@ The compiled `bloodstream` binary has **zero external library dependencies** bey
 2. **Blood Compiler (`anomalyco/blood`)**
    - Used as the build toolchain (`blood build --release`). See https://github.com/anomalyco/blood for toolchain licensing.
 
-3. **Optional Python Utilities (`tools/`, `tests/`, `scripts/demo.sh`)**
-   - Not required to build or run `bloodstream` (including `bloodstream compile` and `--onnx`).
+3. **Optional Python Utilities (`tools/`, `tests/`)**
+   - Not required to build or run `bloodstream` (including `scripts/demo.sh`, `bloodstream compile`, and `--onnx`).
    - `tools/compile_yolov8.py` (Python 3 + NumPy) is provided optionally for building specialized `.bsy` YOLOv8n bundles; `tests/pipeline.py` uses `ffmpeg` CLI and `mediamtx` only as external test oracles during development and CI.

@@ -1231,7 +1231,7 @@ test "pure_decoder live loopback RTSP/TCP open, decode, retryable EOF (-2), and 
                         let enc = H264Encoder.new(64u32, 48u32, 30u32, 26i32)
                         let extra = enc.extradata_annexb()
                         let sdp_buf = pd_zero_bytes(4096u64)
-                        let sdp_len = nio_sdp_build_h264(extra.view_of(), mut sdp_buf.slice_mut(0u64, 4096u64))
+                        let sdp_len = bloodstream_sdp_build_h264(extra.view_of(), 64u32, 48u32, mut sdp_buf.slice_mut(0u64, 4096u64))
 
                         let rx = std.bytes.Bytes.with_capacity(4096u64)
                         let off = 0u64
@@ -1261,7 +1261,7 @@ test "pure_decoder live loopback RTSP/TCP open, decode, retryable EOF (-2), and 
                             let v = (60u64 + fi * 80u64).to_u8()
                             for k in 0u64..gray.len() { gray[k] = v }
                             let (au, _) = enc.encode_gray8(gray.view_of(), 64u64, fi == 0u64)
-                            let n = nio_rtp_h264_packetize_interleaved(
+                            let n = bloodstream_rtp_h264_packetize_interleaved(
                                 au.view_of(),
                                 0u32,
                                 96u32,

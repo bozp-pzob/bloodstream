@@ -1,12 +1,12 @@
 namespace bloodstream
 
-// Pure-Blood Full-Color Multi-Camera DeepStream Pipeline (`--color --multi-in`).
+// Pure-Blood Full-Color Multi-Camera Pipeline (`--color --multi-in`).
 //
 // Executes the complete full-color multi-camera video & AI pipeline in Pure Blood:
 //   Decode x N (Rgb24) -> StreamMux (Rgb24) -> Batched PGIE (VNY80006 native RGB24
-//      / VNY80005 vpmaddwd / VNY80004 Turbo / .veinsm RGB)
-//   -> DeepStream --infer-interval N (Kalman predict on skipped frames)
-//   -> Per-Stream ByteTrack[0..N] -> Optional SGIE (.veinsm ROI cascade)
+//      / VNY80005 vpmaddwd / VNY80004 Turbo / .bsm RGB)
+//   -> --infer-interval N (Kalman predict on skipped frames)
+//   -> Per-Stream ByteTrack[0..N] -> Optional SGIE (.bsm ROI cascade)
 //   -> StreamTilerRgb24 (1x2 / 2x2 / 3x3 / 4x4) + Native Per-Cell Color OSD + Global HUD
 //   -> Sink (mp4 / rtsp_rgb24 / preview_rgb24 / ppm|pgm / fake)
 //
@@ -519,8 +519,37 @@ pub fn StreamTilerRgb24.draw_cell_osd_rgb24(
         let oy2 = if cy2 < y_end { cy2 + 1 } else { y_end }
         rgb24_draw_rect_outline(mut tiler.canvas, ox1, oy1, ox2, oy2, 1, dark)
         rgb24_draw_rect_outline(mut tiler.canvas, cx1, cy1, cx2, cy2, 2, color)
+    }
 
-        // 3. Native-resolution 5x7 colored label pill clamped inside the cell.
+    // 3. Second pass: native-resolution 5x7 colored label pills with zero-alloc anti-collision
+    //    stacking so later boxes never slice through earlier labels and nearby pills never overlap.
+    let placed_x1 = [0u64; 64]
+    let placed_y1 = [0u64; 64]
+    let placed_x2 = [0u64; 64]
+    let placed_y2 = [0u64; 64]
+    let placed_n = 0u64
+    for i in 0u64..tracks.len() {
+        let b = tracks[i]
+        if b.x2 <= b.x1 || b.y2 <= b.y1 { continue }
+        let bx1 = if b.x1 < 0 { 0u64 } else if b.x1.to_u64() >= src_w { src_w - 1 } else { b.x1.to_u64() }
+        let by1 = if b.y1 < 0 { 0u64 } else if b.y1.to_u64() >= src_h { src_h - 1 } else { b.y1.to_u64() }
+        let bx2 = if b.x2 <= 0 { 1u64 } else if b.x2.to_u64() > src_w { src_w } else { b.x2.to_u64() }
+        let by2 = if b.y2 <= 0 { 1u64 } else if b.y2.to_u64() > src_h { src_h } else { b.y2.to_u64() }
+        if bx2 <= bx1 || by2 <= by1 { continue }
+
+        let cx1 = x0 + (bx1 * cw) / src_w
+        let cy1 = y0 + (by1 * ch) / src_h
+        let raw_x2 = x0 + (bx2 * cw) / src_w
+        let raw_y2 = y0 + (by2 * ch) / src_h
+        let cx2 = if raw_x2 <= cx1 {
+            if cx1 + 1 <= x_end { cx1 + 1 } else { x_end }
+        } else if raw_x2 > x_end { x_end } else { raw_x2 }
+        let cy2 = if raw_y2 <= cy1 {
+            if cy1 + 1 <= y_end { cy1 + 1 } else { y_end }
+        } else if raw_y2 > y_end { y_end } else { raw_y2 }
+        if cx2 <= cx1 || cy2 <= cy1 { continue }
+
+        let color = osd_class_color(b.cls)
         let full_len = format_track_label(b, mut label_buf)
         let draw_len = if full_len <= max_chars { full_len } else { max_chars }
         if draw_len > 0 && ch >= 11 {
@@ -529,7 +558,32 @@ pub fn StreamTilerRgb24.draw_cell_osd_rgb24(
             let pill_x = if cx1 + pill_w <= x_end { cx1 } else if pill_w <= cw { x_end - pill_w } else { x0 }
             let pill_y = if cy1 >= y0 + pill_h { cy1 - pill_h } else if cy1 + pill_h <= y_end { cy1 } else { y0 }
             let pill_x2 = if pill_x + pill_w <= x_end { pill_x + pill_w } else { x_end }
+            for _ in 0u64..5 {
+                let py2 = if pill_y + pill_h <= y_end { pill_y + pill_h } else { y_end }
+                let hit = for k in 0u64..placed_n {
+                    if pill_x < placed_x2[k] && pill_x2 > placed_x1[k] && pill_y < placed_y2[k] && py2 > placed_y1[k] {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !hit { break }
+                if pill_y >= y0 + pill_h + 1 {
+                    pill_y = pill_y - (pill_h + 1)
+                } else if py2 + pill_h + 1 <= y_end {
+                    pill_y = py2 + 1
+                } else {
+                    break
+                }
+            }
             let pill_y2 = if pill_y + pill_h <= y_end { pill_y + pill_h } else { y_end }
+            if placed_n < 64u64 {
+                placed_x1[placed_n] = pill_x
+                placed_y1[placed_n] = pill_y
+                placed_x2[placed_n] = pill_x2
+                placed_y2[placed_n] = pill_y2
+                placed_n += 1u64
+            }
             rgb24_fill_rect(mut tiler.canvas, pill_x, pill_y, pill_x2, pill_y2, color)
             let luma = color.r.to_u64() * 77 + color.g.to_u64() * 150 + color.b.to_u64() * 29
             let fg = if luma > 34000 { dark } else { white }
@@ -561,7 +615,7 @@ pub fn StreamTilerRgb24.draw_global_hud_rgb24(
 ) {
     let w = tiler.canvas.width
     let h = tiler.canvas.height
-    if w == 0 || h == 0 { return }
+    if w == 0 || h == 0 || fps_tenths == 0xFFFF_FFFF_FFFF_FFFFu64 { return }
     let dark = Rgb { r: 16, g: 18, b: 22 }
     let white = Rgb { r: 250, g: 250, b: 252 }
     let accent = Rgb { r: 46, g: 230, b: 112 }
@@ -895,7 +949,7 @@ priv fn infer_graph_rgb24_batch(
 }
 
 // ============================================================================
-// Multi-Camera Full-Color DeepStream Stage & Orchestrator
+// Multi-Camera Full-Color Stage & Orchestrator
 // ============================================================================
 
 @derive(Copy)
@@ -907,6 +961,7 @@ priv struct MultiColorStageConfig {
     infer_interval: u64
     track_enabled: bool
     osd_enabled: bool
+    no_hud: bool
     tile_enabled: bool
     tile_w: u64
     tile_h: u64
@@ -932,7 +987,7 @@ priv struct MultiColorOutcome {
     log_rows: Vec<InferLogRow>
 }
 
-priv fn run_multi_color_deepstream_stage(
+priv fn run_multi_color_stage(
     cfg: MultiColorStageConfig,
     pgie_kind: MultiColorPgieKind,
     rgb_weights: YoloRgbWeights,
@@ -992,7 +1047,7 @@ priv fn run_multi_color_deepstream_stage(
         }
     }
 
-    let sgie_sc = if has_sgie { GraphScratch.new(sgie_model.slot_elems.view_of()) } else { GraphScratch.new([16u64]) }
+    let sgie_sc = if has_sgie { GraphScratch.for_model(sgie_model) } else { GraphScratch.new([16u64]) }
     defer GraphScratch.release(move sgie_sc)
     let sgie_ts = std.sync.Channel.new<GraphThreadScratch>(pool_cap)
     defer std.sync.Channel.release(move sgie_ts)
@@ -1293,7 +1348,7 @@ priv fn run_multi_color_deepstream_stage(
             0u64
         }
         if cfg.tile_enabled {
-            if cfg.osd_enabled {
+            if cfg.osd_enabled && !cfg.no_hud {
                 tiler.draw_global_hud_rgb24(cfg.num_streams, fps_tenths, st.total_active_objects())
             }
             if batch_max_pts >= 0 && batch_max_pts > last_canvas_pts {
@@ -1349,7 +1404,7 @@ priv fn run_multi_color_deepstream_stage(
     }
 }
 
-/// Top-level Pure-Blood Full-Color Multi-Camera DeepStream pipeline invoked
+/// Top-level Pure-Blood Full-Color Multi-Camera pipeline invoked
 /// from `main.blood` when `--color` is combined with `--multi-in` / `--in`.
 priv fn run_multi_color_pipeline(
     multi_inputs: [str],
@@ -1369,6 +1424,7 @@ priv fn run_multi_color_pipeline(
     infer_interval: u64,
     track: bool,
     osd: bool,
+    no_hud: bool,
     metrics_enabled: bool,
     batch_size: u64,
     batch_timeout_us: u64,
@@ -1441,13 +1497,22 @@ priv fn run_multi_color_pipeline(
                 tb_weights = YoloTurboWeights.from_bytes(raw.view_of())?
                 pgie_kind = .Turbo
             } else {
-                std.sys.Stdio.eprintln("multi-stream --color .veinsy requires VNY80006 (turbo-rgb), VNY80007 (vpmadd-rgb), VNY80005 (vpmadd), or VNY80004 (turbo)")
+                std.sys.Stdio.eprintln("multi-stream --color .bsy requires VNY80006 (turbo-rgb), VNY80007 (vpmadd-rgb), VNY80005 (vpmadd), or VNY80004 (turbo)")
                 fail StreamError {}
             }
         }
     }
     let has_sgie = !sgie_model_path.is_empty()
-    let sgie_model = if has_sgie { GraphModel.load(sgie_model_path)? } else { mp_empty_graph_model() }
+    let sgie_model = if has_sgie {
+        let sm = GraphModel.load(sgie_model_path)?
+        if sm.head_kind != GRAPH_HEAD_CLASSIFIER {
+            std.sys.Stdio.eprintln("--sgie requires a classifier .bsm model")
+            fail StreamError {}
+        }
+        sm
+    } else {
+        mp_empty_graph_model()
+    }
 
     let num_streams = multi_inputs.len()
     let max_b = batch_size
@@ -1474,6 +1539,7 @@ priv fn run_multi_color_pipeline(
         infer_interval,
         track_enabled: track,
         osd_enabled: osd,
+        no_hud,
         tile_enabled,
         tile_w,
         tile_h,
@@ -1502,7 +1568,7 @@ priv fn run_multi_color_pipeline(
         let (out_res, ss_res, sm_res) = try {
             if sink is .Mp4 { .. } {
                 let sink_task = fork { run_mp4_sink_rgb24(mp4_path, tile_w, tile_h, metrics_enabled, sink_ready, sink_free)? }
-                let oc = run_multi_color_deepstream_stage(
+                let oc = run_multi_color_stage(
                     stage_cfg, pgie_kind, rgb_weights, vp_weights, tb_weights, graph_model, has_sgie, sgie_model,
                     zones, lines, mux_ready, in_free, sink_ready, sink_free,
                 )
@@ -1513,7 +1579,7 @@ priv fn run_multi_color_pipeline(
                 (oc, ss0, sm0)
             } else if sink is .Rtsp { .. } {
                 let sink_task = fork { run_rtsp_sink_rgb24(rtsp_url, tile_w, tile_h, metrics_enabled, sink_ready, sink_free)? }
-                let oc = run_multi_color_deepstream_stage(
+                let oc = run_multi_color_stage(
                     stage_cfg, pgie_kind, rgb_weights, vp_weights, tb_weights, graph_model, has_sgie, sgie_model,
                     zones, lines, mux_ready, in_free, sink_ready, sink_free,
                 )
@@ -1530,7 +1596,7 @@ priv fn run_multi_color_pipeline(
                         std.sys.IoError { .. } => fail StreamError {},
                     }
                 }
-                let oc = run_multi_color_deepstream_stage(
+                let oc = run_multi_color_stage(
                     stage_cfg, pgie_kind, rgb_weights, vp_weights, tb_weights, graph_model, has_sgie, sgie_model,
                     zones, lines, mux_ready, in_free, sink_ready, sink_free,
                 )
@@ -1540,7 +1606,7 @@ priv fn run_multi_color_pipeline(
                 }
                 (oc, ss0, sm0)
             } else {
-                let oc = run_multi_color_deepstream_stage(
+                let oc = run_multi_color_stage(
                     stage_cfg, pgie_kind, rgb_weights, vp_weights, tb_weights, graph_model, has_sgie, sgie_model,
                     zones, lines, mux_ready, in_free, sink_ready, sink_free,
                 )
@@ -1633,11 +1699,11 @@ priv fn run_multi_color_pipeline(
 }
 
 // ============================================================================
-// Gray8 Multi-Stream Native MP4 Orchestrator (reuses `run_multi_deepstream_stage`)
+// Gray8 Multi-Stream Native MP4 Orchestrator (reuses `run_multi_stage`)
 // ============================================================================
 
 /// Multi-stream Gray8 pipeline recording tiled output directly to H.264 `.mp4`
-/// via `run_mp4_sink_gray8` while reusing `run_multi_deepstream_stage`.
+/// via `run_mp4_sink_gray8` while reusing `run_multi_stage`.
 priv fn run_multi_gray8_mp4_pipeline(
     multi_inputs: [str],
     count: u64,
@@ -1656,6 +1722,7 @@ priv fn run_multi_gray8_mp4_pipeline(
     infer_interval: u64,
     track: bool,
     osd: bool,
+    no_hud: bool,
     metrics_enabled: bool,
     batch_size: u64,
     batch_timeout_us: u64,
@@ -1713,13 +1780,22 @@ priv fn run_multi_gray8_mp4_pipeline(
                 tb_weights = YoloTurboWeights.from_bytes(raw.view_of())?
                 pgie_kind = .Turbo
             } else {
-                std.sys.Stdio.eprintln("multi-stream .veinsy requires VNY80004 (turbo) or VNY80005 (vpmadd)")
+                std.sys.Stdio.eprintln("multi-stream .bsy requires VNY80004 (turbo) or VNY80005 (vpmadd)")
                 fail StreamError {}
             }
         }
     }
     let has_sgie = !sgie_model_path.is_empty()
-    let sgie_model = if has_sgie { GraphModel.load(sgie_model_path)? } else { mp_empty_graph_model() }
+    let sgie_model = if has_sgie {
+        let sm = GraphModel.load(sgie_model_path)?
+        if sm.head_kind != GRAPH_HEAD_CLASSIFIER {
+            std.sys.Stdio.eprintln("--sgie requires a classifier .bsm model")
+            fail StreamError {}
+        }
+        sm
+    } else {
+        mp_empty_graph_model()
+    }
 
     let num_streams = multi_inputs.len()
     let max_b = batch_size
@@ -1771,7 +1847,7 @@ priv fn run_multi_gray8_mp4_pipeline(
 
         let (out_res, ss_res, sm_res) = try {
             let sink_task = fork { run_mp4_sink_gray8(mp4_path, tile_w, tile_h, metrics_enabled, sink_ready, sink_free)? }
-            let oc = run_multi_deepstream_stage(
+            let oc = run_multi_stage(
                 stage_cfg, pgie_kind, vp_weights, tb_weights, graph_model, has_sgie, sgie_model,
                 zones, lines, mux_ready, in_free, sink_ready, sink_free,
             )

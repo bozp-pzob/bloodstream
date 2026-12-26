@@ -4154,6 +4154,18 @@ pub fn H264Decoder.push_packet(mut dec: H264Decoder, pkt: [u8], pts_us: i64, is_
             let .Some(sh) = parse_slice_header(mut br, hdr.nal_ref_idc, hdr.nal_unit_type, sps, pps) else {
                 return -7i32
             }
+            // Explicit 8-bit 4:2:0 progressive / single-slice-group guard (reject unsupported
+            // 10-bit, 4:2:2/4:4:4, interlaced PAFF/MBAFF, FMO, or SP/SI slices cleanly).
+            if sps.chroma_format_idc != 1u32
+                || sps.bit_depth_luma_minus8 > 0u32
+                || sps.bit_depth_chroma_minus8 > 0u32
+                || !sps.frame_mbs_only_flag
+                || pps.num_slice_groups_minus1 > 0u32
+                || sh.slice_type == H264_SLICE_SP
+                || sh.slice_type == H264_SLICE_SI
+            {
+                return -9i32
+            }
 
             let is_new_pic = !dec.cur_pic.active
                 || sh.first_mb_in_slice == 0u32

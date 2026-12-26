@@ -1,4 +1,5 @@
 {
+  "color": true,
   "input": "sample.mp4",
   "count": 300,
   "aot": "models/yolov8n_vpmadd_rgb.bsy",

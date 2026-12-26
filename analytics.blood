@@ -1,6 +1,6 @@
 namespace bloodstream
 
-// Pure-Blood Spatial Analytics Engine (`nvdsanalytics` equivalent).
+// Pure-Blood Spatial Analytics Engine (polygon zones + directional tripwires).
 //
 // Provides real-time zone occupancy / unique-ID / dwell-frame tracking for
 // axis-aligned rectangles and general polygons (exact integer ray-casting)
@@ -653,6 +653,14 @@ pub fn inject_analytics_json(line: str, analytics_json: str) -> str {
     }
     let prefix = line[0..line.len() - 2]
     "${prefix},\"analytics\":${analytics_json}}\n"
+}
+
+pub fn inject_wall_us_json(line: str, wall_us: u64) -> str {
+    if !line.ends_with("}\n") {
+        return line.clone()
+    }
+    let prefix = line[0..line.len() - 2]
+    "${prefix},\"wall_us\":${wall_us}}\n"
 }
 
 // ============================================================================

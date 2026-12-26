@@ -1,11 +1,11 @@
 namespace bloodstream
 
-// Pure-Blood DeepStream Multi-Camera Orchestration & General `.veinsm` Detector Pool.
+// Pure-Blood Multi-Camera Orchestration & General `.bsm` Detector Pool.
 //
-// Executes the complete DeepStream multi-camera pipeline in 100% Pure Blood:
-//   Decode x N -> StreamMux -> Batched PGIE (V5 vpmadd / V4 FP32 / general .veinsm)
-//              -> DeepStream --infer-interval N (Kalman predict on skipped frames)
-//              -> Per-Stream ByteTrack[0..N] -> Optional SGIE (.veinsm ROI cascade)
+// Executes the complete multi-camera pipeline in 100% Pure Blood:
+//   Decode x N -> StreamMux -> Batched PGIE (V5 vpmadd / V4 FP32 / general .bsm)
+//              -> --infer-interval N (Kalman predict on skipped frames)
+//              -> Per-Stream ByteTrack[0..N] -> Optional SGIE (.bsm ROI cascade)
 //              -> StreamTiler (2x2 / 3x3 / 4x4) + Per-Cell Native SIMD OSD + Global HUD
 //              -> Sink (rtsp / preview / file .pgm|.ppm / fake)
 
@@ -228,7 +228,7 @@ pub fn run_aot_graph_det_pool(
     defer std.sync.Channel.close(post_ready)
     let model = GraphModel.load(model_path)?
     if model.head_kind != MP_GRAPH_HEAD_DETECT {
-        std.sys.Stdio.eprintln("--track/--osd requires a detection .veinsm model")
+        std.sys.Stdio.eprintln("--track/--osd requires a detection .bsm model")
         fail StreamError {}
     }
     let eff_threads = if threads == 0 { 1u32 } else { threads }
@@ -241,7 +241,7 @@ pub fn run_aot_graph_det_pool(
 // ============================================================================
 
 /// Holds independent per-stream ByteTrack trackers, active tracked boxes,
-/// per-stream sequence counters (for DeepStream `--infer-interval N`), and
+/// per-stream sequence counters (for `--infer-interval N`), and
 /// per-stream source frame dimensions across `N` concurrent cameras.
 pub struct MultiStreamState {
     pub num_streams: u64
@@ -491,7 +491,7 @@ priv fn format_multi_analytics_summary(
     (total_in, total_out, zone_hits, out)
 }
 
-priv fn run_multi_deepstream_stage(
+priv fn run_multi_stage(
     cfg: MultiStageConfig,
     pgie_kind: MultiPgieKind,
     vp_weights: YoloVpmaddWeights,
@@ -547,7 +547,7 @@ priv fn run_multi_deepstream_stage(
     }
 
     // Pre-allocate optional `--sgie` workspace only when enabled.
-    let sgie_sc = if has_sgie { GraphScratch.new(sgie_model.slot_elems.view_of()) } else { GraphScratch.new([16u64]) }
+    let sgie_sc = if has_sgie { GraphScratch.for_model(sgie_model) } else { GraphScratch.new([16u64]) }
     defer GraphScratch.release(move sgie_sc)
     let sgie_ts = std.sync.Channel.new<GraphThreadScratch>(pool_cap)
     defer std.sync.Channel.release(move sgie_ts)
@@ -898,7 +898,7 @@ priv fn dummy_turbo_weights() -> YoloTurboWeights {
     }
 }
 
-/// Top-level pure-Blood DeepStream Multi-Camera pipeline invoked from `main.blood`.
+/// Top-level pure-Blood Multi-Camera pipeline invoked from `main.blood`.
 priv fn run_multi_stream_pipeline(
     multi_inputs: [str],
     count: u64,
@@ -984,13 +984,22 @@ priv fn run_multi_stream_pipeline(
                 tb_weights = YoloTurboWeights.from_bytes(raw.view_of())?
                 pgie_kind = .Turbo
             } else {
-                std.sys.Stdio.eprintln("multi-stream .veinsy requires VNY80004 (turbo) or VNY80005 (vpmadd)")
+                std.sys.Stdio.eprintln("multi-stream .bsy requires VNY80004 (turbo) or VNY80005 (vpmadd)")
                 fail StreamError {}
             }
         }
     }
     let has_sgie = !sgie_model_path.is_empty()
-    let sgie_model = if has_sgie { GraphModel.load(sgie_model_path)? } else { mp_empty_graph_model() }
+    let sgie_model = if has_sgie {
+        let sm = GraphModel.load(sgie_model_path)?
+        if sm.head_kind != GRAPH_HEAD_CLASSIFIER {
+            std.sys.Stdio.eprintln("--sgie requires a classifier .bsm model")
+            fail StreamError {}
+        }
+        sm
+    } else {
+        mp_empty_graph_model()
+    }
 
     let num_streams = multi_inputs.len()
     let max_b = batch_size
@@ -1055,7 +1064,7 @@ priv fn run_multi_stream_pipeline(
         let (out_res, ss_res, sm_res) = try {
             if sink is .Rtsp { .. } {
                 let sink_task = fork { run_rtsp_sink(rtsp_url, tile_w, tile_h, metrics_enabled, sink_ready, sink_free)? }
-                let oc = run_multi_deepstream_stage(
+                let oc = run_multi_stage(
                     stage_cfg, pgie_kind, vp_weights, tb_weights, graph_model, has_sgie, sgie_model,
                     zones, lines, mux_ready, in_free, sink_ready, sink_free,
                 )
@@ -1072,7 +1081,7 @@ priv fn run_multi_stream_pipeline(
                         std.sys.IoError { .. } => fail StreamError {},
                     }
                 }
-                let oc = run_multi_deepstream_stage(
+                let oc = run_multi_stage(
                     stage_cfg, pgie_kind, vp_weights, tb_weights, graph_model, has_sgie, sgie_model,
                     zones, lines, mux_ready, in_free, sink_ready, sink_free,
                 )
@@ -1082,7 +1091,7 @@ priv fn run_multi_stream_pipeline(
                 }
                 (oc, ss0, sm0)
             } else {
-                let oc = run_multi_deepstream_stage(
+                let oc = run_multi_stage(
                     stage_cfg, pgie_kind, vp_weights, tb_weights, graph_model, has_sgie, sgie_model,
                     zones, lines, mux_ready, in_free, sink_ready, sink_free,
                 )

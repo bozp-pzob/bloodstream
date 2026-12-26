@@ -1,4 +1,5 @@
 {
+  "color": true,
   "multi_in": [
     "cam0.mp4",
     "cam1.mp4",

@@ -1194,7 +1194,7 @@ pub fn run_aot_yolo_rgb_det_pool(
         )
         return
     }
-    std.sys.Stdio.eprintln("aot-yolo-rgb: unsupported .veinsy magic (expected VNY80006, VNY80007, VNY80004, or VNY80005)")
+    std.sys.Stdio.eprintln("aot-yolo-rgb: unsupported .bsy magic (expected VNY80006, VNY80007, VNY80004, or VNY80005)")
     fail StreamError {}
 }
 
@@ -1246,7 +1246,7 @@ pub fn run_aot_yolo_rgb_pool(
         write_infer_log(infer_log_path, move rows)?
         return (stats, metrics)
     }
-    std.sys.Stdio.eprintln("aot-yolo-rgb: unsupported .veinsy magic (expected VNY80006, VNY80007, VNY80004, or VNY80005)")
+    std.sys.Stdio.eprintln("aot-yolo-rgb: unsupported .bsy magic (expected VNY80006, VNY80007, VNY80004, or VNY80005)")
     fail StreamError {}
 }
 

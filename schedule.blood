@@ -212,6 +212,7 @@ pub struct PipelineConfig {
     pub count: u64
     pub has_output: bool
     pub output: str
+    pub color: bool
     pub decode_only: bool
     pub cuda: bool
     pub host_filter: bool
@@ -272,6 +273,7 @@ pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamE
             output = v
             has_output = true
         }
+        let color = root.bool_or("color", false)?
         let decode_only = root.bool_or("decode_only", false)?
         let cuda = root.bool_or("cuda", false)?
         let host_filter = root.bool_or("host_filter", false)?
@@ -402,6 +404,7 @@ pub fn parse_pipeline_config(json_bytes: [u8]) -> PipelineConfig fails { StreamE
             count,
             has_output,
             output,
+            color,
             decode_only,
             cuda,
             host_filter,

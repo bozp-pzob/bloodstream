@@ -39,7 +39,6 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     text.push("  --config FILE.json         Load full pipeline definition from JSON\n")
     text.push("  --color                    Run native end-to-end Rgb24 color pipeline\n")
     text.push("  --decode-only              Decode frames without filters, sinks, or AI\n")
-    text.push("  --cuda [--host-filter]     Hardware decode flag (not enabled in Pure-Blood CPU build)\n")
     text.push("  --latest                   Drop stale frames when consumer is busy\n")
     text.push("  --av-sync                  Sync video PTS against interleaved audio clock\n")
     text.push("  --reconnect N              Fault-isolated RTSP reconnect retries (1-100)\n")
@@ -52,7 +51,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     text.push("  --fakesink / --preview     Shortcuts for --sink fake / --sink preview\n")
     text.push("  --rtsp-sink URL            Shortcut for --sink rtsp://URL\n\n")
     text.push("AI INFERENCE, TRACKING & ANALYTICS:\n")
-    text.push("  --aot MODEL                Pure-Blood AOT model (.bsy/.bsm/.bsw or legacy .veins*)\n")
+    text.push("  --aot MODEL                Pure-Blood AOT model (.bsy/.bsm/.bsw)\n")
     text.push("  --sgie MODEL.bsm           Secondary ROI classifier cascade (PGIE -> SGIE)\n")
     text.push("  --onnx MODEL.onnx          Pure-Blood in-memory ONNX compiler & AVX2 engine\n")
     text.push("  --aot-size N               YOLO input resolution (64-2048, multiple of 32, default 640)\n")
@@ -63,6 +62,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     text.push("  --infer-log PATH           Write PTS-sorted JSONL detections/tracks/analytics\n")
     text.push("  --track                    Enable zero-alloc ByteTrack + Kalman multi-object tracking\n")
     text.push("  --osd                      Render zero-alloc SIMD boxes, labels, trails, and HUD\n")
+    text.push("  --no-hud                   Omit top-left FPS/object HUD bar from OSD output\n")
     text.push("  --zone NAME=COORDS[:CLS]   Spatial occupancy/dwell zone (x1,y1,x2,y2 or x1,y1;...)\n")
     text.push("  --line NAME=COORDS[:CLS]   Directional tripwire IN/OUT counter (x1,y1,x2,y2)\n\n")
     text.push("MULTI-CAMERA MODE:\n")
@@ -105,6 +105,7 @@ priv struct Options {
     infer_interval: u64
     track: bool
     osd: bool
+    no_hud: bool
     color: bool
     reconfigs: Vec<ReconfigRule>
     multi_inputs: Vec<str>
@@ -141,6 +142,7 @@ priv struct StreamMeta {
     infer_interval: u64
     track: bool
     osd: bool
+    no_hud: bool
     osd_ppm_clean: bool
     has_analytics: bool
     retries: u64
@@ -621,11 +623,20 @@ priv fn run_track_osd_stage(
     defer FrameEdge.close_ready(sink_ready)
 
     let has_sgie = !sgie_model_path.is_empty()
-    let sgie = if has_sgie { GraphModel.load(sgie_model_path)? } else { mp_empty_graph_model() }
+    let sgie = if has_sgie {
+        let sm = GraphModel.load(sgie_model_path)?
+        if sm.head_kind != GRAPH_HEAD_CLASSIFIER {
+            std.sys.Stdio.eprintln("--sgie requires a classifier .bsm model")
+            fail StreamError {}
+        }
+        sm
+    } else {
+        mp_empty_graph_model()
+    }
     let sgie_threads = if s.onnx_threads == 0 { 1u32 } else { s.onnx_threads }
     let raw_cap = if sgie_threads <= 1 { 1u64 } else if sgie_threads >= 4 { sgie_threads.to_u64() * 2 } else { sgie_threads.to_u64() }
     let pool_cap = if raw_cap > 8 { 8u64 } else { raw_cap }
-    let sgie_sc = if has_sgie { GraphScratch.new(sgie.slot_elems.view_of()) } else { GraphScratch.new([16u64]) }
+    let sgie_sc = if has_sgie { GraphScratch.for_model(sgie) } else { GraphScratch.new([16u64]) }
     defer GraphScratch.release(move sgie_sc)
     let sgie_ts = std.sync.Channel.new<GraphThreadScratch>(pool_cap)
     defer std.sync.Channel.release(move sgie_ts)
@@ -1293,6 +1304,7 @@ priv fn apply_config_file(mut opts: Options, path: str) needs { std.sys.Fs, std.
     if cfg.has_input { opts.has_input = true; opts.input = cfg.input }
     if cfg.has_count { opts.has_count = true; opts.count = cfg.count }
     if cfg.has_output { opts.has_output = true; opts.output = cfg.output }
+    if cfg.color { opts.color = true }
     if cfg.decode_only { opts.decode_only = true }
     if cfg.cuda { opts.cuda = true }
     if cfg.host_filter { opts.host_filter = true }
@@ -1408,6 +1420,7 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio
         infer_interval: 1,
         track: false,
         osd: false,
+        no_hud: false,
         color: false,
         reconfigs,
         multi_inputs,
@@ -1431,6 +1444,7 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio
         else if flag == "--metrics" { opts.metrics = true }
         else if flag == "--track" { opts.track = true }
         else if flag == "--osd" { opts.osd = true }
+        else if flag == "--no-hud" { opts.no_hud = true }
         else if flag == "--color" { opts.color = true }
         else if flag == "--fakesink" { opts.sink = .Fake }
         else if flag == "--preview" { opts.sink = .Preview { cols: 64, rows: 18 } }
@@ -1441,8 +1455,12 @@ priv fn options(mut args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio
             }
             let url = args[0].clone()
             args.drop_front(1)
-            if !url.starts_with("rtsp://") && !url.starts_with("rtsps://") {
-                std.sys.Stdio.eprintln("--rtsp-sink requires an rtsp:// or rtsps:// URL")
+            if url.starts_with("rtsps://") {
+                std.sys.Stdio.eprintln("rtsps:// (TLS) is not supported; use rtsp://")
+                fail StreamError {}
+            }
+            if !url.starts_with("rtsp://") {
+                std.sys.Stdio.eprintln("--rtsp-sink requires an rtsp:// URL")
                 fail StreamError {}
             }
             opts.sink = .Rtsp { url }
@@ -1772,6 +1790,7 @@ priv fn run_multi_stream(mut opts: Options, args: [str])
             opts.infer_interval,
             opts.track,
             opts.osd,
+            opts.no_hud,
             opts.metrics,
             opts.batch_size,
             opts.batch_timeout_us,
@@ -1802,6 +1821,7 @@ priv fn run_multi_stream(mut opts: Options, args: [str])
             opts.infer_interval,
             opts.track,
             opts.osd,
+            opts.no_hud,
             opts.metrics,
             opts.batch_size,
             opts.batch_timeout_us,
@@ -2005,8 +2025,12 @@ priv fn run(move args: Vec<str>) needs { std.sys.Net, std.sys.Dns, std.os.Libc, 
         std.sys.Stdio.eprintln("usage: bloodstream [OPTIONS] INPUT [COUNT [OUTPUT.mp4|.pgm|.ppm]] (run --help for all options)")
         fail StreamError {}
     }
-    if opts.retries > 0 && !opts.input.starts_with("rtsp://") && !opts.input.starts_with("rtsps://") {
-        std.sys.Stdio.eprintln("--reconnect requires an RTSP URL")
+    if opts.input.starts_with("rtsps://") {
+        std.sys.Stdio.eprintln("rtsps:// (TLS) is not supported; use rtsp://")
+        fail StreamError {}
+    }
+    if opts.retries > 0 && !opts.input.starts_with("rtsp://") {
+        std.sys.Stdio.eprintln("--reconnect requires an rtsp:// URL")
         fail StreamError {}
     }
     if opts.has_output && opts.input == opts.output {
@@ -2094,6 +2118,7 @@ priv fn run(move args: Vec<str>) needs { std.sys.Net, std.sys.Dns, std.os.Libc, 
                 infer_interval: opts.infer_interval,
                 track: opts.track,
                 osd: opts.osd,
+                no_hud: opts.no_hud,
                 osd_ppm_clean: opts.osd && opts.has_output && opts.output.ends_with(".ppm"),
                 has_analytics,
                 retries: opts.retries,
@@ -2360,15 +2385,17 @@ priv fn run_color_track_osd_stage(
                 analytics.update(active_tracks.view_of())
             }
             if log_enabled {
+                let wall_us_now = (std.sys.Clock.now() - stage_start) / 1000
                 let raw_line = if s.track {
                     format_tracked_log_line(fpts, fw, fh, item.pre_ns / 1000, item.inf_ns / 1000, active_tracks.view_of())
                 } else {
                     format_det_log_line(fpts, fw, fh, item.pre_ns / 1000, item.inf_ns / 1000, item.dets.view_of())
                 }
+                let with_wall = inject_wall_us_json(raw_line, wall_us_now)
                 let line = if has_analytics {
-                    inject_analytics_json(raw_line, analytics.format_json())
+                    inject_analytics_json(with_wall, analytics.format_json())
                 } else {
-                    raw_line
+                    with_wall
                 }
                 log_rows.push(InferLogRow { pts_us: fpts, line })
             }
@@ -2378,11 +2405,13 @@ priv fn run_color_track_osd_stage(
                 analytics.update(active_tracks.view_of())
             }
             if log_enabled {
+                let wall_us_now = (std.sys.Clock.now() - stage_start) / 1000
                 let raw_line = format_tracked_log_line(fpts, fw, fh, 0, 0, active_tracks.view_of())
+                let with_wall = inject_wall_us_json(raw_line, wall_us_now)
                 let line = if has_analytics {
-                    inject_analytics_json(raw_line, analytics.format_json())
+                    inject_analytics_json(with_wall, analytics.format_json())
                 } else {
-                    raw_line
+                    with_wall
                 }
                 log_rows.push(InferLogRow { pts_us: fpts, line })
             }
@@ -2399,7 +2428,8 @@ priv fn run_color_track_osd_stage(
         }
 
         if s.osd {
-            Osd.draw_rgb24(mut item.frame, active_tracks.view_of(), fps_tenths)
+            let hud_fps = if s.no_hud { 0xFFFF_FFFF_FFFF_FFFFu64 } else { fps_tenths }
+            Osd.draw_rgb24(mut item.frame, active_tracks.view_of(), hud_fps)
             if has_analytics {
                 analytics.draw_rgb24(mut item.frame)
             }
@@ -2678,6 +2708,22 @@ priv fn run_color_pipeline(move opts: Options)
         std.sys.Stdio.eprintln("--color cannot be combined with --decode-only")
         fail StreamError {}
     }
+    if opts.filter_set {
+        std.sys.Stdio.eprintln("--color does not support Gray8 --filter chains")
+        fail StreamError {}
+    }
+    if opts.tee_enabled {
+        std.sys.Stdio.eprintln("--color does not support --tee")
+        fail StreamError {}
+    }
+    if opts.reconfigs.len() > 0 {
+        std.sys.Stdio.eprintln("--color does not support --reconfig")
+        fail StreamError {}
+    }
+    if !opts.sgie_model.is_empty() {
+        std.sys.Stdio.eprintln("--color single-stream does not support --sgie (use --color --multi-in)")
+        fail StreamError {}
+    }
     if opts.onnx_enabled && !opts.onnx_aot {
         std.sys.Stdio.eprintln("--color inference requires --aot (.bsy or .bsm)")
         fail StreamError {}
@@ -2695,8 +2741,19 @@ priv fn run_color_pipeline(move opts: Options)
     let start = std.sys.Clock.now()
 
     let cancel_flag = std.sync.Atomic.new<bool>(false)
-    let .Some(dec) = PureDecoder.open(opts.input, if opts.cuda { 1u32 } else { 0u32 }, cancel_flag) else {
-        fail StreamError {}
+    let open_retries = 0u64
+    let open_delay_ms = 250i64
+    let dec: PureDecoder = loop {
+        if PureDecoder.open(opts.input, if opts.cuda { 1u32 } else { 0u32 }, cancel_flag) is .Some(d) {
+            break d
+        }
+        if open_retries >= opts.retries {
+            fail StreamError {}
+        }
+        open_retries += 1
+        std.sys.Stdio.eprintln("reconnect=${open_retries}/${opts.retries} delay_ms=${open_delay_ms}")
+        std.sys.Clock.sleep(std.time.millis(open_delay_ms))
+        if open_delay_ms < 4000 { open_delay_ms *= 2 }
     }
     let opened = std.sys.Clock.now()
 
@@ -2724,9 +2781,10 @@ priv fn run_color_pipeline(move opts: Options)
         infer_interval: opts.infer_interval,
         track: opts.track,
         osd: opts.osd,
+        no_hud: opts.no_hud,
         osd_ppm_clean: false,
         has_analytics,
-        retries: 0,
+        retries: opts.retries,
     }
 
     let pool = FramePool.new(Rgb24 {})

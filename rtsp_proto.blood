@@ -295,7 +295,7 @@ priv fn base64_decode_into(src: [u8], mut dst: [u8], start_pos: u64) -> i64 {
 
 // --- 1. RTSP URL Parser ---
 
-priv fn bloodstream_rtsp_parse_url(
+pub fn bloodstream_rtsp_parse_url(
     url: [u8],
     mut host_out: [u8],
     mut path_out: [u8],
@@ -416,7 +416,7 @@ priv fn method_name(method_id: u32) -> [u8] {
     ""
 }
 
-priv fn bloodstream_rtsp_build_request(
+pub fn bloodstream_rtsp_build_request(
     method_id: u32,
     req_uri: [u8],
     cseq: u32,
@@ -537,7 +537,7 @@ priv fn find_crlf(buf: [u8], start: u64, end: u64) -> i64 {
     -1
 }
 
-priv fn bloodstream_rtsp_parse_response(
+pub fn bloodstream_rtsp_parse_response(
     buf: [u8],
     mut session_out: [u8],
     mut control_out: [u8],
@@ -700,7 +700,7 @@ priv fn decode_b64_nals_csv(sdp: [u8], start: u64, end: u64, mut extradata_out: 
     pos.to_i64()
 }
 
-priv fn bloodstream_sdp_parse_video(
+pub fn bloodstream_sdp_parse_video(
     sdp: [u8],
     mut control_out: [u8],
     mut extradata_out: [u8],
@@ -944,7 +944,7 @@ priv fn extract_sps_pps_annexb(extradata: [u8]) -> (u64, u64, u64, u64) {
 
 // --- 5. SDP H.264 Builder (for RTSP ANNOUNCE) ---
 
-priv fn bloodstream_sdp_build_h264(
+pub fn bloodstream_sdp_build_h264(
     extradata: [u8],
     width: u32,
     height: u32,
@@ -1022,7 +1022,7 @@ priv fn append_annexb_start_code(mut au_buf: [u8], pos: u64) -> i64 {
     (pos + 4).to_i64()
 }
 
-priv fn bloodstream_rtp_h264_depacketize(
+pub fn bloodstream_rtp_h264_depacketize(
     rtp_pkt: [u8],
     expected_pt: u32,
     mut au_buf: [u8],
@@ -1393,7 +1393,7 @@ priv fn packetize_one_nal(
     pos.to_i64()
 }
 
-priv fn bloodstream_rtp_h264_packetize_interleaved(
+pub fn bloodstream_rtp_h264_packetize_interleaved(
     au_data: [u8],
     rtp_channel: u32,
     payload_type: u32,

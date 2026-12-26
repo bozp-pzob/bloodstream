@@ -2386,7 +2386,7 @@ pub fn run_aot_yolo_batch_pool(
         write_infer_log(infer_log_path, move rows)?
         return (stats, metrics)
     }
-    std.sys.Stdio.eprintln("aot-yolo-batch: expected VNY80004 (turbo) or VNY80005 (vpmadd) .veinsy model")
+    std.sys.Stdio.eprintln("aot-yolo-batch: expected VNY80004 (turbo) or VNY80005 (vpmadd) .bsy model")
     fail StreamError {}
 }
 

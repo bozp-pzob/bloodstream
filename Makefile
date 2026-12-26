@@ -4,12 +4,12 @@ export PATH := $(CURDIR)/.deps:$(CURDIR)/.deps/usr/bin:$(PATH)
 export LD_LIBRARY_PATH := $(CURDIR)/.deps/lib$(if $(LD_LIBRARY_PATH),:$(LD_LIBRARY_PATH))
 endif
 
-.PHONY: build clean test rtsp bench multi latency cuda reconnect soak rtspsink onnx
+.PHONY: build clean test rtsp bench multi latency reconnect soak rtspsink onnx
 build:
 	blood build --release -o bloodstream
 
 clean:
-	rm -f bloodstream veins
+	rm -f bloodstream
 
 test: build
 	blood lint
@@ -35,5 +35,5 @@ latency: build
 	@test -x "$(BASELINE)" || { echo "Use make latency BASELINE=/path/to/previous-bloodstream"; exit 1; }
 	python3 tests/pipeline.py latency
 
-cuda reconnect soak rtspsink onnx: build
+reconnect soak rtspsink onnx: build
 	python3 tests/pipeline.py $@

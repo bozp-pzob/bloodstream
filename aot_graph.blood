@@ -6343,7 +6343,7 @@ priv fn run_aot_graph_worker(
         let _ = ts_pool.try_send(GraphThreadScratch.new(model.max_im2col, model.max_wino))
     }
 
-    let sgie_sc = if has_sgie { GraphScratch.new(sgie.slot_elems.view_of()) } else { GraphScratch.new([16u64]) }
+    let sgie_sc = if has_sgie { GraphScratch.for_model(sgie) } else { GraphScratch.new([16u64]) }
     defer GraphScratch.release(move sgie_sc)
     let sgie_ts = std.sync.Channel.new<GraphThreadScratch>(pool_cap)
     defer std.sync.Channel.release(move sgie_ts)
@@ -6542,7 +6542,7 @@ priv fn run_yolo_pgie_sgie_worker(
         let _ = pgie_ts.try_send(TurboThreadScratch.new(size))
     }
 
-    let sgie_sc = GraphScratch.new(sgie.slot_elems.view_of())
+    let sgie_sc = GraphScratch.for_model(sgie)
     defer GraphScratch.release(move sgie_sc)
     let sgie_ts = std.sync.Channel.new<GraphThreadScratch>(pool_cap)
     defer std.sync.Channel.release(move sgie_ts)
@@ -6716,7 +6716,7 @@ pub fn run_aot_yolo_sgie_pool(
         write_infer_log(infer_log_path, move rows)?
         return (stats, metrics)
     }
-    std.sys.Stdio.eprintln("aot-sgie: --sgie with .veinsy requires VNY80004 (turbo) or VNY80005 (vpmadd) PGIE")
+    std.sys.Stdio.eprintln("aot-sgie: --sgie with .bsy requires VNY80004 (turbo) or VNY80005 (vpmadd) PGIE")
     fail StreamError {}
 }
 
@@ -6914,7 +6914,7 @@ test "aot_graph PGIE->SGIE ROI crop cascade allocates zero heap" {
         DetBox { cls: 2, score_milli: 800, x1: 16, y1: 16, x2: 32, y2: 32 },
     ]
     let sgie = make_tiny_sgie_model()
-    let sc = GraphScratch.new(sgie.slot_elems.view_of())
+    let sc = GraphScratch.for_model(sgie)
     defer GraphScratch.release(move sc)
     let ts_pool = std.sync.Channel.new<GraphThreadScratch>(1)
     defer std.sync.Channel.release(move ts_pool)
