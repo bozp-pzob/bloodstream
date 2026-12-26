@@ -1365,7 +1365,7 @@ priv fn run_aot_graph_rgb_worker(
     ready: std.sync.Channel<Video<Rgb24>>,
     free: std.sync.Channel<Video<Rgb24>>,
 ) -> (InferStats, StageMetrics, Vec<InferLogRow>) needs { std.sys.Clock, std.tasks.Tasks } {
-    let sc = GraphScratch.new(model.slot_elems.view_of())
+    let sc = GraphScratch.for_model(model)
     defer GraphScratch.release(move sc)
     let raw_cap = if threads <= 1 { 1u64 } else if threads >= 4 { threads.to_u64() * 2 } else { threads.to_u64() }
     let pool_cap = if raw_cap > 8 { 8u64 } else { raw_cap }

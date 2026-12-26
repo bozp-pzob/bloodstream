@@ -117,7 +117,7 @@ priv fn run_aot_graph_det_worker(
     det_ready: std.sync.Channel<InferJob>,
     post_ready: std.sync.Channel<DetResult>,
 ) needs { std.sys.Clock, std.tasks.Tasks } {
-    let sc = GraphScratch.new(model.slot_elems.view_of())
+    let sc = GraphScratch.for_model(model)
     defer GraphScratch.release(move sc)
     let raw_cap = if threads <= 1 { 1u64 } else if threads >= 4 { threads.to_u64() * 2 } else { threads.to_u64() }
     let pool_cap = if raw_cap > 8 { 8u64 } else { raw_cap }
@@ -536,7 +536,7 @@ priv fn run_multi_deepstream_stage(
     }
 
     // Pre-allocate general `.veinsm` PGIE workspace only when needed.
-    let g_sc = if use_graph { GraphScratch.new(graph_model.slot_elems.view_of()) } else { GraphScratch.new([16u64]) }
+    let g_sc = if use_graph { GraphScratch.for_model(graph_model) } else { GraphScratch.new([16u64]) }
     defer GraphScratch.release(move g_sc)
     let g_ts = std.sync.Channel.new<GraphThreadScratch>(pool_cap)
     defer std.sync.Channel.release(move g_ts)

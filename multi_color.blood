@@ -982,7 +982,7 @@ priv fn run_multi_color_deepstream_stage(
         }
     }
 
-    let g_sc = if use_graph { GraphScratch.new(graph_model.slot_elems.view_of()) } else { GraphScratch.new([16u64]) }
+    let g_sc = if use_graph { GraphScratch.for_model(graph_model) } else { GraphScratch.new([16u64]) }
     defer GraphScratch.release(move g_sc)
     let g_ts = std.sync.Channel.new<GraphThreadScratch>(pool_cap)
     defer std.sync.Channel.release(move g_ts)
