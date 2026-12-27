@@ -9,19 +9,19 @@
 </p>
 
 <p align="center">
-  Zero C &bull; Zero FFmpeg &bull; Zero ONNX Runtime &bull; Zero GC &bull; Links <strong>only <code>libc.so.6</code></strong>
+  Single <strong>&lt;4 MB</strong> binary &bull; Zero external dependencies &bull; Zero C &bull; Zero FFmpeg &bull; Zero ONNX Runtime &bull; Zero GC
 </p>
 
 ---
 
-Bloodstream is a general-purpose, real-time CPU video processing and AI inference pipeline written **100% in Blood** (`67,288` lines across `36` `.blood` files, `0` lines of C). It packs an H.264 decoder/encoder, MP4 demuxer/muxer, RTSP/TCP client & publisher, ONNX-to-AVX2 compiler, ByteTrack + Kalman tracker, SIMD OSD, and polygon/tripwire analytics into a single **3.77 MiB** binary (`1.77 MiB` tarball) with **zero external library dependencies beyond `libc.so.6`**:
+Bloodstream is a general-purpose, real-time CPU video processing and AI inference pipeline written **100% in Blood** (`67,288` lines across `36` `.blood` files, `0` lines of C). It packs an H.264 decoder/encoder, MP4 demuxer/muxer, RTSP/TCP client & publisher, ONNX-to-AVX2 compiler, object tracking, SIMD overlays, and polygon/tripwire analytics into a **single `<4 MB` binary** (`3.77 MiB`, `1.77 MiB` tarball) with **zero external dependencies** (no FFmpeg, no GStreamer, no ONNX Runtime, no Python):
 
 - **H.264 Codec & Media Stack in Blood** — 8-bit 4:2:0 progressive ITU-T H.264 Baseline/Main/High Profile decoder (`h264_bitstream.blood`, `h264_recon.blood`, `h264_decode.blood`, bit-exact vs FFmpeg), H.264 Constrained Baseline encoder (`h264_encode.blood`), ISOBMFF MP4/MOV demuxer & `+faststart` muxer (`mp4_demux.blood`, `mp4_mux.blood`), RTSP/1.0 + SDP + RFC 6184 H.264 RTP TCP client & publisher (`rtsp_proto.blood`, `native_io.blood`), BMP/PGM/PPM decoding, and zero-alloc AVX2 `vpmaddwd` YUV↔RGB conversion (`color_simd.blood`).
 - **ONNX Compiler & AVX2 Inference Engines in Blood** — Compile supported stock `.onnx` vision models directly with `bloodstream compile` (`onnx_compile.blood`) or run `.onnx` models in-memory with `--onnx` (`pure_onnx_infer.blood`), or execute precompiled `.bsy` / `.bsm` binaries via AVX2 FMA + 256-bit `vpmaddwd` with **no ONNX Runtime, no PyTorch, no Python, and no C inference code**.
 - **Full-Color Multi-Camera Orchestration** — Concurrent RTSP/file decoding, lockstep `StreamMux` micro-batching with per-camera fault-isolated reconnect, batched inference, optional `PGIE → SGIE` ROI classification cascades, per-stream ByteTrack + Kalman tracking (`--infer-interval N`), AVX2 `StreamTiler` grid composition, and 2-pass anti-colliding zero-alloc SIMD OSD (`--osd`, `--no-hud`).
 - **Spatial Analytics & Direct Sinks** — Zero-allocation polygon/rectangle occupancy & dwell zones (`--zone`), oriented debounced IN/OUT virtual tripwires (`--line`), playable H.264 `yuv420p` `.mp4` (`+faststart`) recording, live H.264 RTSP/TCP republishing, 24-bit truecolor terminal preview (`--preview`), and `--fakesink`.
 
-> **Verify the binary yourself:** `readelf -d ./bloodstream | grep NEEDED` reports strictly **one** shared library: **`libc.so.6`**. Zero C sources, zero `libavcodec`/`libavformat`/`libavutil`/`libswscale`, zero `libx264`, zero `libonnxruntime`, and MIT licensed throughout.
+> **Zero external dependencies, verified:** Everything runs out of one self-contained `<4 MB` executable using only the standard Linux OS C library (`libc.so.6`). Want to verify? `readelf -d ./bloodstream | grep NEEDED` lists zero `libavcodec`/`libgstreamer`/`libx264`/`libonnxruntime` entries — MIT licensed throughout.
 
 ---
 
@@ -35,7 +35,6 @@ Requires any Linux x86-64 CPU with **AVX2 + FMA + F16C** (`x86-64-v3`, Intel Has
 curl -fsSLO https://github.com/bozp-pzob/bloodstream/releases/download/v0.1.0/bloodstream-v0.1.0-linux-x86_64.tar.gz
 tar -xzf bloodstream-v0.1.0-linux-x86_64.tar.gz
 cd bloodstream-v0.1.0-linux-x86_64
-readelf -d ./bloodstream | grep NEEDED   # -> Shared library: [libc.so.6] ONLY
 ./bloodstream --version
 ./scripts/demo.sh                        # Encodes a playable H.264 MP4 with zero FFmpeg
 ```
@@ -48,7 +47,6 @@ Prerequisites: Clang 18 + LLD 18 (`sudo apt-get install clang-18 lld-18` with `c
 git clone https://github.com/bozp-pzob/bloodstream.git
 cd bloodstream
 make build
-readelf -d ./bloodstream | grep NEEDED   # -> ONLY libc.so.6
 ./scripts/demo.sh
 ```
 
@@ -69,14 +67,14 @@ Full methodology, hardware details, variance notes, and honest competitor wins (
 ### Pinned 4-Core 3-Way End-to-End Comparison (`taskset -c 0-3`)
 Same `768×432` H.264 wildlife clip (`90` frames), stock `YOLOv8n-640` weights, **every frame inferred (`infer-interval=1`, zero skipping)**, `--fakesink`/no-encode scope, Intel Core i7-4790K (2014 4C/8T Haswell, pinned to 4 physical cores, zero GPU). Both competitors use a native `-O3 -march=native` C harness against ONNX Runtime `1.20.1` FP32 (ORT's fastest mode on non-VNNI Haswell):
 
-| Pipeline | Threading | Median Loop | Speedup vs GSt / FF | Accuracy vs ORT FP32 | Shared Libs |
+| Pipeline | Threading | Median Loop | Speedup vs GSt / FF | Accuracy vs ORT FP32 | External Libs |
 |---|---|---:|---:|---|---|
-| **GStreamer 1.20.3 + ORT 1.20.1 FP32** (`C -O3`) | `1w×4T` (`4w×1T`) | `6,279 ms` (`5,758 ms`) | `1.00×` (`1.09×`) | reference | `163+` transitive (`4`+`1`+plugin) |
-| **FFmpeg `libav*` + ORT 1.20.1 FP32** (`C -O3`) | `1w×4T` (`4w×1T`) | `5,587 ms` (`6,802 ms`) | `1.12×` (`0.92×`) | reference | `127` transitive (`6` direct `NEEDED`) |
-| **Bloodstream `v0.1.0` YOLOv8n FP32 RGB** (0 quant) | `4w×1T` | **`2,337 ms`** | **`2.69×` vs GSt · `2.39×` vs FF** | `360/364`, `0.991 IoU` | **`1` (`libc.so.6` ONLY)** |
-| **Bloodstream `v0.1.0` YOLOv8n INT16 RGB + Track + OSD** | `4w×1T` | **`1,854 ms`** (`2,023 ms` logged) | **`3.39×` vs GSt · `3.01×` vs FF** | `360/364`, `0.990 IoU` | **`1` (`libc.so.6` ONLY)** |
+| **GStreamer 1.20.3 + ORT 1.20.1 FP32** (`C -O3`) | `1w×4T` (`4w×1T`) | `6,279 ms` (`5,758 ms`) | `1.00×` (`1.09×`) | reference | `160+` transitive (`libgstlibav` + ORT) |
+| **FFmpeg `libav*` + ORT 1.20.1 FP32** (`C -O3`) | `1w×4T` (`4w×1T`) | `5,587 ms` (`6,802 ms`) | `1.12×` (`0.92×`) | reference | `126` transitive (`5` direct external) |
+| **Bloodstream `v0.1.0` YOLOv8n FP32 RGB** (0 quant) | `4w×1T` | **`2,347 ms`** | **`2.68×` vs GSt · `2.38×` vs FF** | `360/364`, `0.991 IoU` | **`0`** *(standard OS libc only)* |
+| **Bloodstream `v0.1.0` YOLOv8n INT16 RGB + Track + OSD** | `4w×1T` | **`1,854 ms`** (`2,023 ms` logged) | **`3.39×` vs GSt · `3.01×` vs FF** | `360/364`, `0.990 IoU` | **`0`** *(standard OS libc only)* |
 
-*(Ubuntu's apt `libavcodec` is built with `--enable-everything`, inflating transitive `ldd` counts; a custom stripped static FFmpeg build would shrink `.so` count while still requiring C/asm + `libonnxruntime.so`. Bloodstream has `1` shared library both direct and transitive.)*
+*(Ubuntu's apt `libavcodec` is built with `--enable-everything`, inflating transitive `ldd` counts; a custom stripped static FFmpeg build would shrink `.so` count while still requiring C/asm + `libonnxruntime.so`. Bloodstream has `0` external libraries both direct and transitive — only standard OS `libc.so.6`.)*
 
 ### Additional Workloads (2014 Intel i7-4790K, 4C/8T Haswell, Zero GPU)
 

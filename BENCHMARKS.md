@@ -8,7 +8,7 @@ All numbers in `README.md` and the release showcase videos come from real, repea
 
 - **CPU:** Intel Core i7-4790K (2014 4-core / 8-thread Haswell, AVX2 + FMA + F16C, **no AVX-512 / no VNNI**)
 - **OS:** Linux x86-64 (Ubuntu 22.04, glibc ≥ `2.34`)
-- **Bloodstream Binary:** `bloodstream v0.1.0` (`3,954,960` bytes / `3.77 MiB`, `readelf -d ./bloodstream | grep NEEDED` → **`libc.so.6` ONLY**)
+- **Bloodstream Binary:** `bloodstream v0.1.0` (`3,954,960` bytes / `<4 MB` / `3.77 MiB` — **0 external libraries**, standard OS `libc.so.6` only)
 - **Competitor Stack:**
   - **GStreamer `1.20.3`** (`gst-launch-1.0 filesrc ! qtdemux ! avdec_h264 max-threads=4 ! videoconvert ! video/x-raw,format=RGB ! fdsink`)
   - **FFmpeg `libavformat`/`libavcodec`/`libswscale`** (in-process C API, `dec->thread_count = 4`, `SWS_BILINEAR`, zero pipe copy)
@@ -24,25 +24,25 @@ All numbers in `README.md` and the release showcase videos come from real, repea
 - **Pinning:** Every process strictly pinned to 4 physical cores via `taskset -c 0-3` (eliminating hyperthread bleed). Warmed up prior to measurement; median of 3 runs reported.
 - **Steelmanned threading:** Tested ORT in BOTH standard **`1w×4T`** (1 session, `intra_op=4`) AND **`4w×1T`** (4 parallel pthread worker sessions, `intra_op=1` each). On 4 pinned Haswell cores, `1w×4T` was FFmpeg+ORT's fastest mode (`5,587 ms` vs `6,802 ms` for `4w×1T`, due to L3 cache contention across 4 ORT session arenas), while `4w×1T` slightly helped GStreamer+ORT (`5,758 ms` vs `6,279 ms`).
 
-| Pipeline | Precision | Concurrency | Open (ms) | Loop (ms) | FPS | vs GSt `1w×4T` | vs FF `1w×4T` | Shared Libs |
+| Pipeline | Precision | Concurrency | Open (ms) | Loop (ms) | FPS | vs GSt `1w×4T` | vs FF `1w×4T` | External Libs |
 |---|---|---|---:|---:|---:|---:|---:|---|
-| **GStreamer 1.20.3 + ORT 1.20.1** (`C -O3`) | FP32 | `1w×4T` | `65.0` | `6,278.8` | `14.33` | `1.00×` | `0.89×` | `163+` transitive (`libgstlibav`+ORT) |
-| **GStreamer 1.20.3 + ORT 1.20.1** (`C -O3`) | FP32 | `4w×1T` (median of 3) | `153.9` | `5,758.3` | `15.63` | `1.09×` | `0.97×` | `163+` transitive |
-| **FFmpeg `libav*` + ORT 1.20.1** (`C -O3`) | FP32 | `1w×4T` | `96.9` | `5,587.3` | `16.11` | `1.12×` | `1.00×` | `127` transitive (`6` direct `NEEDED`) |
-| **FFmpeg `libav*` + ORT 1.20.1** (`C -O3`) | FP32 | `4w×1T` (median of 3) | `234.4` | `6,802.0` | `13.23` | `0.92×` | `0.82×` | `127` transitive (`6` direct `NEEDED`) |
-| **Bloodstream `v0.1.0` Turbo RGB** (0 quant) | **FP32** | `4w×1T` (median of 3) | **`0.54`** | **`2,346.9`** | **`38.35`** | **`2.68×`** | **`2.38×`** | **`1` (`libc.so.6` ONLY)** |
-| **Bloodstream `v0.1.0` W11A12 RGB + Track + OSD** | **INT16** (`41` `vpmaddwd` + `22` FP32) | `4w×1T` (median of 3) | **`0.57`** | **`1,853.6`** | **`48.55`** | **`3.39×`** | **`3.01×`** | **`1` (`libc.so.6` ONLY)** |
-| **Bloodstream `v0.1.0` W11A12 RGB + Track + OSD** *(logged JSONL receipt used in video)* | **INT16** | `4w×1T` (with `--infer-log`) | **`0.53`** | **`2,022.9`** | **`44.49`** | **`3.10×`** | **`2.76×`** | **`1` (`libc.so.6` ONLY)** |
-| **Bloodstream `v0.1.0` W11A12 RGB + H.264 MP4 Encode** | **INT16** | `4w×1T` (`--sink file:.mp4`) | **`0.59`** | **`2,156.1`** | **`41.74`** | **`2.91×`** | **`2.59×`** | **`1` (`libc.so.6` ONLY)** |
+| **GStreamer 1.20.3 + ORT 1.20.1** (`C -O3`) | FP32 | `1w×4T` | `65.0` | `6,278.8` | `14.33` | `1.00×` | `0.89×` | `160+` transitive (`libgstlibav`+ORT) |
+| **GStreamer 1.20.3 + ORT 1.20.1** (`C -O3`) | FP32 | `4w×1T` (median of 3) | `153.9` | `5,758.3` | `15.63` | `1.09×` | `0.97×` | `160+` transitive |
+| **FFmpeg `libav*` + ORT 1.20.1** (`C -O3`) | FP32 | `1w×4T` | `96.9` | `5,587.3` | `16.11` | `1.12×` | `1.00×` | `126` transitive (`5` direct external) |
+| **FFmpeg `libav*` + ORT 1.20.1** (`C -O3`) | FP32 | `4w×1T` (median of 3) | `234.4` | `6,802.0` | `13.23` | `0.92×` | `0.82×` | `126` transitive (`5` direct external) |
+| **Bloodstream `v0.1.0` Turbo RGB** (0 quant) | **FP32** | `4w×1T` (median of 3) | **`0.54`** | **`2,346.9`** | **`38.35`** | **`2.68×`** | **`2.38×`** | **`0`** *(OS `libc` only)* |
+| **Bloodstream `v0.1.0` W11A12 RGB + Track + OSD** | **INT16** (`41` `vpmaddwd` + `22` FP32) | `4w×1T` (median of 3) | **`0.57`** | **`1,853.6`** | **`48.55`** | **`3.39×`** | **`3.01×`** | **`0`** *(OS `libc` only)* |
+| **Bloodstream `v0.1.0` W11A12 RGB + Track + OSD** *(logged JSONL receipt used in video)* | **INT16** | `4w×1T` (with `--infer-log`) | **`0.53`** | **`2,022.9`** | **`44.49`** | **`3.10×`** | **`2.76×`** | **`0`** *(OS `libc` only)* |
+| **Bloodstream `v0.1.0` W11A12 RGB + H.264 MP4 Encode** | **INT16** | `4w×1T` (`--sink file:.mp4`) | **`0.59`** | **`2,156.1`** | **`41.74`** | **`2.91×`** | **`2.59×`** | **`0`** *(OS `libc` only)* |
 
 ### Accuracy Parity on `horse_walk.mp4` (Raw Detections vs ORT FP32, `conf ≥ 0.45`)
 - **Bloodstream Turbo FP32 RGB vs ORT FP32:** `360 / 364` detections matched (`IoU ≥ 0.5`), **mean matched IoU = `0.9909`** (differences come solely from `swscale` bilinear vs Bloodstream integer YUV→RGB + nearest letterbox; on identical input pixels at 1088p Gray8, mean IoU = **`0.9996`** with `105/105` matched).
 - **Bloodstream W11A12 INT16 RGB vs ORT FP32:** `360 / 364` detections matched (`IoU ≥ 0.5`), **mean matched IoU = `0.9899`** (on identical input pixels at 1088p Gray8, V5 `vpmadd` INT16 mean IoU = **`0.9934`** with `105/105` matched).
 
-### Shared-Library Disclosure (`ldd` vs `readelf -d`)
-- `./bloodstream`: **`1`** direct `NEEDED` (`libc.so.6`), **`1`** transitive `=>` entry in `ldd`.
-- `ort_bench` (`libavformat` + `libavcodec` + `libswscale` + `libavutil` + `libonnxruntime` + `libm`): **`6`** direct `NEEDED`, **`127`** transitive `=>` entries on Ubuntu 22.04 (Ubuntu's distro `libavcodec` enables optional codecs like `libx265`/`libvpx`/`libpulse`/`libvulkan`; a custom stripped static FFmpeg build would significantly reduce transitive `.so` count while still requiring C/asm + `libonnxruntime.so`).
-- `gst-launch-1.0` + `libgstlibav.so` + `libonnxruntime.so`: **`163+`** transitive `=>` entries.
+### External Library Disclosure (`ldd` vs `readelf -d`, excluding standard OS `libc.so.6`)
+- `./bloodstream`: **`0`** external shared libraries (`1` total `NEEDED` / `ldd` entry: standard OS `libc.so.6`).
+- `ort_bench` (`libavformat` + `libavcodec` + `libswscale` + `libavutil` + `libonnxruntime` + `libm`): **`5`** direct external libraries (`6` total `NEEDED` including `libc`), **`126`** external transitive `=>` entries (`127` total) on Ubuntu 22.04 (Ubuntu's distro `libavcodec` enables optional codecs like `libx265`/`libvpx`/`libpulse`/`libvulkan`; a custom stripped static FFmpeg build would significantly reduce transitive `.so` count while still requiring C/asm + `libonnxruntime.so`).
+- `gst-launch-1.0` + `libgstlibav.so` + `libonnxruntime.so`: **`160+`** external transitive `=>` entries (`163+` total).
 
 ---
 

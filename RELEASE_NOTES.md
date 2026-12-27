@@ -2,7 +2,7 @@
 
 **A real-time CPU video streaming, H.264 codec, AI inference, tracking, and spatial analytics engine — written 100% in [Blood](https://github.com/anomalyco/blood).**
 
-Zero C. Zero FFmpeg. Zero ONNX Runtime. Zero GC pauses. Links **only `libc.so.6`**.
+Single `<4 MB` binary. Zero external dependencies. Zero C. Zero FFmpeg. Zero ONNX Runtime. Zero GC pauses.
 
 ---
 
@@ -14,13 +14,13 @@ curl -fsSLO https://github.com/bozp-pzob/bloodstream/releases/download/v0.1.0/SH
 sha256sum -c SHA256SUMS.txt
 tar -xzf bloodstream-v0.1.0-linux-x86_64.tar.gz
 cd bloodstream-v0.1.0-linux-x86_64
-readelf -d ./bloodstream | grep NEEDED   # -> Shared library: [libc.so.6] ONLY
+./bloodstream --version
 ./scripts/demo.sh
 ```
 
 ---
 
-## What's Inside This 3.77 MiB Binary (`1.77 MiB` Tarball)
+## What's Inside This Single `<4 MB` Binary (`3.77 MiB`, `1.77 MiB` Tarball)
 
 - **Pure-Blood H.264 Codec:** 8-bit 4:2:0 progressive Baseline / Main / High Profile H.264 decoder (CAVLC + 460-context CABAC, B-frames, 8×8, weighted pred, deblocking) + Constrained Baseline H.264 encoder.
 - **Pure-Blood Media & RTSP/TCP Stack:** ISOBMFF MP4/MOV demuxer & `+faststart` muxer, RTSP/1.0 + SDP + RFC 6184 H.264 RTP TCP client & publisher, BMP/PGM/PPM decode, and zero-alloc AVX2 YUV↔RGB conversion.
@@ -36,5 +36,5 @@ readelf -d ./bloodstream | grep NEEDED   # -> Shared library: [libc.so.6] ONLY
 ## Verification Gate
 - `blood check` & `blood lint` (`0` findings)
 - `blood test --release`: `161 / 161` passed (`0` failed)
-- `readelf -d ./bloodstream | grep NEEDED`: strictly `libc.so.6`
+- Zero external runtime dependencies (`readelf -d ./bloodstream | grep NEEDED` reports only standard OS `libc.so.6`)
 - `git ls-files '*.c' '*.h' '*.cpp'`: `0` files (`67,288` LOC across `36` `.blood` files)

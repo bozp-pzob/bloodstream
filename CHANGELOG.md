@@ -4,11 +4,11 @@ All notable changes to **Bloodstream** are documented in this file.
 
 ## [0.1.0] - 2026-12-26
 
-Initial public release of **Bloodstream** — a **100% Pure-Blood** CPU video streaming, H.264 codec, AI inference, multi-camera orchestration, and spatial analytics engine linking **only `libc.so.6`**.
+Initial public release of **Bloodstream** — a **100% Pure-Blood** CPU video streaming, H.264 codec, AI inference, multi-camera orchestration, and spatial analytics engine in a **single `<4 MB` binary with zero external dependencies**.
 
 ### Highlights
 - **100% Pure-Blood Binary (Zero C, Zero FFmpeg, Zero ONNX Runtime)**:
-  - **67,288 lines of Blood** across 36 `.blood` files (35 source modules + `package.blood`), **0 C files**, **0 external shared libraries** (`readelf -d ./bloodstream | grep NEEDED` → `libc.so.6` only), **3.77 MiB** release binary (`1.77 MiB` tarball), MIT license throughout.
+  - **67,288 lines of Blood** across 36 `.blood` files (35 source modules + `package.blood`), **0 C files**, **0 external runtime dependencies** (standard OS `libc.so.6` only), single **`<4 MB`** release binary (`3.77 MiB`, `1.77 MiB` tarball), MIT license throughout.
 - **Pure-Blood ITU-T H.264 Codec (`h264_bitstream.blood`, `h264_recon.blood`, `h264_decode.blood`, `h264_encode.blood`)**:
   - 8-bit 4:2:0 progressive Baseline / Main / High Profile H.264 decoder (SPS/PPS, CAVLC & all 460 CABAC contexts, 4×4 & 8×8 IDCT/Hadamard, all Intra modes, quarter-pel Luma / eighth-pel Chroma MC, weighted uni/bipred, DPB + POC B-frame reordering, Section 8.7 deblocking, and explicit rejection of unsupported 10-bit/4:2:2/interlaced/FMO/SP-SI streams), verified bit-exact against FFmpeg across High-Profile B-frame streams.
   - Pure-Blood H.264 Constrained Baseline encoder (`H264Encoder`, I+P+`P_Skip`, AVX2 diamond motion estimation, CAVLC, zero-drift local reconstruction, non-mod-16 cropping), verified bit-exact against FFmpeg.
